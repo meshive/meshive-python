@@ -3,6 +3,8 @@ serving-deploy/scale/pause/resume/delete, task-submit/stop, logs, task-logs.
 Also models, hf-tokens, model-detect, model-register, model-delete (model registration for serving), asset-import, civitai-keys.
 Pods: pod-exec runs a command in a running pod (pod-exec-status reads a background one); asset-upload uploads a
 local file or folder as an asset.
+SSH: ssh runs ssh with the account's key when the pod takes it (else prints a one-time password); ssh-key lists, adds
+and removes the account's public keys; ssh-config writes Host blocks for a pod (see _ssh.py).
 Port locks: port-lock / port-unlock switch one public port's lock; port-preflight lets CORS preflight requests to a
 locked port through without a key; port-keys, port-key-create, port-key-roll and port-key-revoke manage the port's
 access keys; pod-browser-sessions-revoke signs out the browser sessions on a pod's locked ports, and
@@ -46,13 +48,15 @@ from typing import Any, Callable
 import httpx
 
 from . import _format as fmt
+from . import _ssh as ssh_cli
+from .. import _write as _write_body
 from .._client import LONG_RUNNING_READ_TIMEOUT, _NOT_STARTED_EXCEPTIONS, Meshive
-from ..exceptions import (ConflictError, EndpointLockUnavailableError, MeshiveAPIError, MeshiveError,
+from ..exceptions import (ConflictError, EndpointLockUnavailableError, MeshiveAPIError, MeshiveError, NotFoundError,
                           PodCreationFailedError, PortNotLockedError, WaitTimeoutError)
 from ..models import (AccessKey, AccessKeyCreated, ListingResult, Logs, MachineClients, MachineDeleteCheck,
                       MachineDeleted, MaintenanceAction,
                       MaintenanceEstimate, Pod, PodEstimate, PodUpdated, PodUpdateEstimate, PortLock, PreviousRun,
-                      ResourceAction,
+                      ResourceAction, SshConnection,
                       StorageConnection, StorageEstimate, StorageUpdateEstimate, TaskEstimate, WorkspaceDeleteCheck,
                       WorkspaceEstimate, WorkspaceUpdateEstimate)
 
@@ -548,8 +552,63 @@ def _pod_input_asset(value: str) -> Any:
     return {"asset": asset.strip(), "target_dir": target.strip()} if sep and target.strip() else asset.strip()
 
 
+def _key_access_problem(connection: SshConnection) -> str | None:
+    """Why the pod can't be reached with the account's key right now, or None when it can."""
+    access = connection.key_access
+    if connection.handle is None:
+        return "This pod can't be reached with an SSH key."
+    if access is None or not access.enabled:
+        return "SSH key access isn't available for this pod."
+    if not access.node_ready:
+        return "This pod's machine doesn't take SSH keys yet."
+    if not access.user_key_count:
+        return "Your account has no SSH key (add one with `meshive ssh-key add`)."
+    return None
+
+
+def _ssh_with_key(client: Meshive, args: argparse.Namespace) -> tuple[int | None, str | None]:
+    """Connects with the account's key when the pod is ready for it: (ssh's exit code, None). Otherwise (None, why
+    not). It never retries: repeated failed logins get this computer's address refused for a while."""
+    try:
+        connection = client.get_ssh_connection(args.pod_name, args.workspace)
+    except NotFoundError as err:
+        if err.title is None:   # a server without key access; a missing pod is reported by the password path too
+            return None, "This server doesn't offer SSH key access yet."
+        raise
+    problem = _key_access_problem(connection)
+    if problem:
+        return None, problem
+    try:
+        target = ssh_cli.check(connection)
+    except ValueError:
+        return None, "The server sent connection details this version of meshive doesn't accept."
+    ssh = ssh_cli.find_ssh()
+    if ssh is None:
+        return None, ssh_cli.NO_SSH
+    if sys.stderr.isatty():
+        print(fmt.clean(f"Connecting as {target.handle}@{target.host} with your SSH key. If the key is refused, "
+                        "`meshive ssh-key list` shows the registered keys; `meshive ssh --password` gives a one-time "
+                        "password instead."), file=sys.stderr)
+    return ssh_cli.run(ssh_cli.ssh_argv(ssh, target, args.cmd)), None
+
+
 def cmd_ssh(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
-    """Prints only the connect command and one-time password — does not run ssh for you."""
+    """With a command, or on a terminal with table output: connects with the account's SSH key when the pod is ready
+    for it, and exits with ssh's exit code. Otherwise (and with --password) prints the connect command and a one-time
+    password — it does not run ssh with a password."""
+    args.cmd = list(getattr(args, "cmd", None) or [])
+    if args.password and args.cmd:
+        print("Error: a command needs an SSH key; --password only prints a one-time password.", file=sys.stderr)
+        return 2
+    interactive = sys.stdin.isatty() and sys.stdout.isatty() and output == "table"
+    if not args.password and (args.cmd or interactive):
+        code, problem = _ssh_with_key(client, args)
+        if code is not None:
+            return code
+        if args.cmd:
+            print(fmt.clean(f"Error: {problem} The command was not run."), file=sys.stderr)
+            return 1
+        print(fmt.clean(f"{problem} Using a one-time password."), file=sys.stderr)
     access = client.ssh_access(args.pod_name, args.workspace)
 
     def show() -> None:
@@ -558,6 +617,130 @@ def cmd_ssh(client: Meshive, args: argparse.Namespace, output: str, color: bool)
         print(fmt.paint("One-time password — run the command and paste it when asked.", "dim", color))
 
     _emit(output, access.raw, [access.command], show)
+    return 0
+
+
+_DEFAULT_PUBLIC_KEYS = ("id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub")
+
+
+def _read_public_key(source: str | None) -> tuple[str, str]:
+    """(the key's text, where it came from). `-` reads standard input; no source takes the first of
+    ~/.ssh/id_ed25519.pub, id_ecdsa.pub and id_rsa.pub. A private key is refused before anything is sent."""
+    if source == "-":
+        text, origin = sys.stdin.read(), "standard input"
+    else:
+        if source is None:
+            ssh_dir = Path.home() / ".ssh"
+            path = next((ssh_dir / name for name in _DEFAULT_PUBLIC_KEYS if (ssh_dir / name).is_file()), None)
+            if path is None:
+                raise ValueError(f"no public key found in {ssh_dir} ({', '.join(_DEFAULT_PUBLIC_KEYS)}); pass the "
+                                 "file, or make a key with `ssh-keygen -t ed25519`")
+        else:
+            path = Path(source).expanduser()
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as err:
+            raise ValueError(f"can't read {path}: {err.strerror or err}") from None
+        origin = str(path)
+    if _write_body.looks_like_private_key(text):
+        raise ValueError(f"{origin} holds a private key, which must never leave this computer; pass the public key "
+                         "(the .pub file next to it) instead")
+    lines = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    if len(lines) != 1:
+        raise ValueError(f"{origin} must hold exactly one public key line (found {len(lines)})")
+    return lines[0], origin
+
+
+def cmd_ssh_key(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
+    """list | add [FILE|-] | remove ID — the public keys on the account. A registered key opens a shell in every pod
+    the account can open one in, so add and remove ask first."""
+    if args.action == "list":
+        if args.target is not None:
+            raise ValueError("`ssh-key list` takes no argument")
+        keys = client.list_ssh_keys()
+
+        def show() -> None:
+            if not keys:
+                print("No SSH keys. Add one with `meshive ssh-key add` (it reads ~/.ssh/id_ed25519.pub).")
+                return
+            rows = [[str(k.id), k.name or "-", k.key_type or "-", k.fingerprint or "-",
+                     fmt.utc_time(k.created_at) if k.created_at else "-"] for k in keys]
+            fmt.render_table(["ID", "NAME", "TYPE", "FINGERPRINT", "ADDED"], rows, aligns=["r", "l", "l", "l", "l"],
+                             enabled=color)
+
+        _emit(output, [k.raw for k in keys], [str(k.id) for k in keys], show)
+        return 0
+    if args.action == "remove":
+        if args.target is None:
+            raise ValueError("`ssh-key remove` needs the key ID, as `meshive ssh-key list` shows it")
+        if not _confirm(args, f"Remove SSH key {fmt.clean(args.target)}? New connections with it will be refused."):
+            return 2
+        result = client.delete_ssh_key(args.target)
+
+        def show_removed() -> None:
+            print(f"SSH key {result.id} removed. Open sessions stay open; new ones are refused within a few minutes.")
+
+        _emit(output, result.raw, [result.id], show_removed)
+        return 0
+    key, origin = _read_public_key(args.target)
+    shown = key if len(key) <= 48 else key[:48] + "…"
+    print(fmt.clean(f"Adding the public key from {origin}: {shown}"), file=sys.stderr)
+    if not _confirm(args, "Add this key? It opens a shell in every pod your account can open one in."):
+        return 2
+    added = client.add_ssh_key(key, args.name)
+
+    def show_added() -> None:
+        _kv([("id", str(added.id)), ("name", added.name or "-"), ("type", added.key_type or "-"),
+             ("fingerprint", added.fingerprint or "-")])
+        print(fmt.paint("Pods take the key within a few minutes. The account owner gets an email about it.", "dim",
+                        color))
+
+    _emit(output, added.raw, [str(added.id)], show_added)
+    return 0
+
+
+def cmd_ssh_config(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
+    """Writes the pod's Host blocks into ~/.ssh/meshive_config and makes ~/.ssh/config include that file."""
+    connection = client.get_ssh_connection(args.pod_name, args.workspace)
+    if connection.handle is None:
+        print("Error: this pod can't be reached with an SSH key, so there is nothing to write.", file=sys.stderr)
+        return 1
+    try:
+        target = ssh_cli.check(connection)
+    except ValueError:
+        print("Error: the server sent connection details this version of meshive doesn't accept; nothing was "
+              "written.", file=sys.stderr)
+        return 1
+    plan = ssh_cli.plan_config(Path.home())
+    add_include = plan.needs_include and not plan.config_is_link
+    if add_include and plan.config_path.exists():
+        print(f"{plan.config_path} gets one line at the top: `{ssh_cli.INCLUDE_LINE}`. Nothing else in it changes.",
+              file=sys.stderr)
+        if not _confirm(args, f"Add the line to {plan.config_path}?"):
+            return 2
+    proxy = ssh_cli.proxy_ssh(found=ssh_cli.find_ssh())
+    try:
+        alias = ssh_cli.write_config(plan, target, proxy, add_include=add_include)
+    except ValueError as err:
+        print(fmt.clean(f"Error: {err}. Nothing was written."), file=sys.stderr)
+        return 1
+    raw = {**connection.raw, "hostAlias": alias, "configFile": str(plan.managed_path)}
+
+    def show() -> None:
+        _kv([("host", alias), ("vs code host", f"{alias}-vscode"), ("file", str(plan.managed_path))])
+        if plan.needs_include and plan.config_is_link:
+            print(f"{plan.config_path} is a symbolic link, so it was left alone. Add `{ssh_cli.INCLUDE_LINE}` at its "
+                  "top yourself.")
+        print(fmt.paint(f"Connect with `ssh {alias}`; in VS Code, Remote-SSH: Connect to Host… {alias}-vscode. Run "
+                        "this again if the pod moves to another machine.", "dim", color))
+        problem = _key_access_problem(connection)
+        if problem:
+            print(fmt.clean(f"Note: {problem}"))
+        elif connection.tools is False:
+            print("Note: this pod was started before scp, sftp and VS Code were supported. Restart it once to use "
+                  f"{alias}-vscode.")
+
+    _emit(output, raw, [alias], show)
     return 0
 
 
@@ -2230,8 +2413,34 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
             _yes(p)
 
     # --- storages ---
-    p = sub.add_parser("ssh", parents=[common], help="Print a one-time SSH command and password for a pod (read & write key).")
+    p = sub.add_parser("ssh", parents=[common],
+                       help="SSH into a pod. When your account has an SSH key and the pod takes keys, runs ssh with "
+                            "your key (a command after -- runs on the pod, and ssh's exit code is returned). "
+                            "Otherwise, and with --password, prints a one-time SSH command and password "
+                            "(read & write key).",
+                       epilog="A command to run on the pod goes after -- (needs an SSH key): "
+                              "meshive ssh WS POD -- ls -la.")
     p.add_argument("workspace"); p.add_argument("pod_name")
+    # No COMMAND positional: main() takes the words after `--` as the command before parsing, so a stray word
+    # without `--` stays a usage error instead of running on the pod.
+    p.set_defaults(cmd=[])
+    p.add_argument("--password", action="store_true",
+                   help="Print a one-time SSH command and password, even when your SSH key would work.")
+    p = sub.add_parser("ssh-key", parents=[common],
+                       help="Manage the SSH public keys of your account: list, add [FILE|-] (default: "
+                            "~/.ssh/id_ed25519.pub, id_ecdsa.pub or id_rsa.pub; - reads standard input), remove ID. "
+                            "A registered key opens a shell in every pod your account can open one in.")
+    p.add_argument("action", choices=["list", "add", "remove"])
+    p.add_argument("target", nargs="?", metavar="FILE|ID",
+                   help="add: the public key file, or - for standard input. remove: the key ID.")
+    p.add_argument("--name", default=None, help="add: a name for the key (default: the key's comment).")
+    _yes(p)
+    p = sub.add_parser("ssh-config", parents=[common],
+                       help="Write SSH config Host blocks for a pod (for ssh, scp and VS Code Remote-SSH) into "
+                            "~/.ssh/meshive_config, and add `Include meshive_config` at the top of ~/.ssh/config if "
+                            "it isn't there (asks first).")
+    p.add_argument("workspace"); p.add_argument("pod_name")
+    _yes(p)
     p = sub.add_parser("pod-exec", parents=[common],
                        help="Run a command in a running pod (read & write key). Exits with the command's exit code.")
     p.add_argument("workspace"); p.add_argument("pod_name")
@@ -2538,6 +2747,8 @@ HANDLERS: dict[str, Handler] = {
     "pod-delete": _pod_action("delete_pod", True, "Delete pod {pod}?"),
     "pod-watch": cmd_pod_watch,
     "ssh": cmd_ssh,
+    "ssh-key": cmd_ssh_key,
+    "ssh-config": cmd_ssh_config,
     "pod-exec": cmd_pod_exec,
     "pod-exec-status": cmd_pod_exec_status,
     "port-lock": cmd_port_lock,

@@ -497,6 +497,79 @@ class SshAccess:
 
 
 @dataclass
+class SshKey:
+    """GET /v1/sdk/ssh-keys item — a public key registered on the account. Any of these keys opens a shell in every
+    pod the account can open one in. The public key itself isn't returned, only its fingerprint."""
+
+    id: int
+    name: str
+    key_type: str                  # e.g. "ssh-ed25519"
+    fingerprint: str               # "SHA256:…", as `ssh-keygen -lf` prints it
+    created_at: datetime | None = None
+    raw: dict = field(default_factory=dict, repr=False)
+    replayed: bool = False         # add_ssh_key only; see ResourceAction.replayed
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "SshKey":
+        return cls(id=_as_int(d.get("id")), name=str(d.get("name") or ""), key_type=str(d.get("keyType") or ""),
+                   fingerprint=str(d.get("fingerprint") or ""), created_at=_parse_dt(d.get("createdAt")), raw=d,
+                   replayed=bool(d.get("replayed", False)))
+
+
+@dataclass
+class SshKeyAccess:
+    """Whether a pod can be reached with the account's own SSH key now. Each is None from a server that doesn't
+    report it."""
+
+    enabled: bool | None = None          # the server offers key access for this pod
+    node_ready: bool | None = None       # the pod's machine takes keys
+    user_key_count: int | None = None    # how many keys the account has registered
+
+    @property
+    def ready(self) -> bool:
+        """All three hold: `ssh -p <port> <handle>@<host>` should get in with a registered key."""
+        return bool(self.enabled and self.node_ready and (self.user_key_count or 0) > 0)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "SshKeyAccess":
+        return cls(enabled=_optional_bool(d.get("enabled")), node_ready=_optional_bool(d.get("nodeReady")),
+                   user_key_count=_optional_int_or_none(d.get("userKeyCount")))
+
+
+@dataclass
+class SshConnection:
+    """GET /v1/sdk/pods/{pod}/ssh-access response — how to reach a pod with the account's own SSH key. Nothing here
+    is a secret: getting in needs a private key whose public key is registered (see SshKey).
+
+    `host` can change when the pod moves to another machine, so read it again instead of keeping it. `handle` is None
+    for a pod that can't take keys; then the command and blocks are None too. The command and the two config blocks
+    are the strings the console shows; a program that writes them into an SSH config should build its own from
+    `host`, `port`, `handle` and `alias` after checking them."""
+
+    host: str
+    port: int
+    handle: str | None = None            # SSH user name, "p-<16 hex>"
+    alias: str = ""                      # suggested Host name for an SSH config, e.g. "meshive-1a2b3c4d"
+    key_access: SshKeyAccess | None = None
+    # False: the pod was started before scp, sftp and VS Code were supported (restart it once). None if not reported.
+    tools: bool | None = None
+    ssh_command: str | None = None
+    config_block: str | None = None
+    inner_config_block: str | None = None
+    raw: dict = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "SshConnection":
+        key_access = d.get("keyAccess")
+        return cls(host=str(d.get("host") or ""), port=_as_int(d.get("port")), handle=_optional_str(d.get("handle")),
+                   alias=str(d.get("alias") or ""),
+                   key_access=SshKeyAccess.from_dict(key_access) if isinstance(key_access, dict) else None,
+                   tools=_optional_bool(d.get("tools")), ssh_command=_optional_str(d.get("sshCommand")),
+                   config_block=_optional_str(d.get("configBlock")),
+                   inner_config_block=_optional_str(d.get("innerConfigBlock")), raw=d)
+
+
+@dataclass
 class PortLock:
     """PATCH /v1/sdk/pods/{pod}/ports/{port}/lock response — the lock the port now has."""
 

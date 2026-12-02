@@ -163,7 +163,10 @@ except WaitTimeoutError:
 | Serve a Hugging Face model behind an API | `meshive model-register <workspace> Qwen/Qwen3-0.6B`, then `meshive serving-deploy` |
 | Bring in a model or dataset from Hugging Face, CivitAI or a URL | `meshive asset-import <workspace> <repo or URL>` |
 | Download files or task outputs | `meshive asset-download <asset>`, `meshive task-outputs <task> --download ./out` |
-| SSH into a pod | `meshive ssh <workspace> <pod>` |
+| SSH into a pod (with your SSH key once it is added; otherwise it prints a one-time password) | `meshive ssh <workspace> <pod>` |
+| Add, list or remove the SSH keys of your account | `meshive ssh-key add ~/.ssh/id_ed25519.pub`, `meshive ssh-key list`, `meshive ssh-key remove <id>` |
+| Run a command in a pod over SSH, with its exit code | `meshive ssh <workspace> <pod> -- nvidia-smi` |
+| Use `ssh <host>`, scp and VS Code Remote-SSH with a pod | `meshive ssh-config <workspace> <pod>` (writes `~/.ssh/meshive_config` and includes it from `~/.ssh/config`) |
 | Run a command in a running pod (add `--background` for long work) | `meshive pod-exec <workspace> <pod> -- nvidia-smi` |
 | Upload a file or folder from your computer as an asset | `meshive asset-upload <workspace> ./my-data` |
 | Change a pod's GPU, ports, environment or storage | `meshive pod-update <workspace> <pod> --gpu "RTX 4090"` |

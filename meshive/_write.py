@@ -567,6 +567,26 @@ def access_key_roll_body(overlap_seconds: Any) -> dict[str, Any]:
     return {"overlapSeconds": overlap_seconds}
 
 
+def looks_like_private_key(text: str) -> bool:
+    """True for the text of a private key file: OpenSSH, PEM (RSA, EC, PKCS#8) or PuTTY (.ppk)."""
+    return "PRIVATE KEY" in text or "PuTTY-User-Key-File" in text or "Private-Lines:" in text
+
+
+def ssh_key_body(public_key: Any, name: Any = None) -> dict[str, Any]:
+    """POST /ssh-keys body. Only the shape is checked: one line of text, and never a private key (refused before
+    anything is sent, so a private key can't reach the server by mistake). Which key types and sizes are accepted is
+    the server's rule."""
+    key = _require_str(public_key, "public_key")
+    if looks_like_private_key(key):
+        raise ValueError("public_key is a private key; pass the public key (the .pub file) instead")
+    if "\n" in key or "\r" in key:
+        raise ValueError("public_key must be a single line (one public key)")
+    body: dict[str, Any] = {"publicKey": key}
+    if name is not None:
+        body["name"] = _require_str(name, "name")
+    return body
+
+
 def placement(value: str | None) -> str | None:
     """start_pod placement, normalized (" Any_Node " → "any_node"). None stays None: the server then picks what the
     console would. Which placements exist is the server's call (an unknown one comes back as a 422), so only an empty

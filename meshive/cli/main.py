@@ -2273,9 +2273,23 @@ def _run_command(args: argparse.Namespace) -> int:
         client.close()
 
 
+# Commands whose words after `--` are a command for the pod, taken as they are. argparse's own handling of `--` with
+# nargs="*" differs between Python versions (some drop a second `--` inside the command, some refuse options between
+# the pod name and `--`), so the part after the first `--` is set aside before parsing; the parser has no COMMAND
+# positional, so a word before `--` is still a usage error.
+_COMMAND_TAIL = ("ssh",)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    tail: list[str] | None = None
+    if argv and argv[0] in _COMMAND_TAIL and "--" in argv:
+        cut = argv.index("--")
+        argv, tail = argv[:cut], argv[cut + 1:]
     args = parser.parse_args(argv)
+    if tail is not None:
+        args.cmd = tail
 
     if not args.command:
         parser.print_help()

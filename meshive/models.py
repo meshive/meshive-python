@@ -5782,10 +5782,20 @@ class SharedEarnings:
 
 @dataclass
 class Referral:
-    """GET /v1/sdk/referral response: your referral link and what it earned (USD). When someone signs up with
-    `referral_link` and makes their first top-up, you get `reward_percent` percent of it, up to `reward_cap` per
-    person, as credit that doesn't expire. `total_earned` is net of rewards taken back after a refund. Amounts are None
-    when the server didn't send them."""
+    """GET /v1/sdk/referral response: your referral link and what it earned (USD), as credit that doesn't expire.
+    `total_earned` is net of rewards taken back after a refund.
+
+    `mode` says how rewards are earned:
+
+    - "usage": when someone signs up with `referral_link`, you get `reward_percent` percent of what they spend, for
+      `reward_months` months after they sign up. Only spending paid with money they topped up counts, a refunded
+      payment takes its reward back, and referrals between accounts that belong to the same person don't earn
+      rewards. `reward_cap` is None.
+    - "first_topup", or None from a server that doesn't send `mode`: when someone signs up with `referral_link` and
+      makes their first top-up, you get `reward_percent` percent of it, up to `reward_cap` per person.
+      `reward_months` is None.
+
+    Amounts are None when the server didn't send them."""
 
     referral_code: str
     referral_link: str = ""
@@ -5793,6 +5803,8 @@ class Referral:
     total_earned: Decimal | None = None
     reward_percent: Decimal | None = None
     reward_cap: Decimal | None = None
+    mode: str | None = None
+    reward_months: int | None = None
     raw: dict = field(default_factory=dict, repr=False)
 
     @classmethod
@@ -5800,7 +5812,9 @@ class Referral:
         return cls(referral_code=str(d.get("referralCode") or ""), referral_link=str(d.get("referralLink") or ""),
                    total_referred=_as_int(d.get("totalReferred")), total_earned=_decimal(d.get("totalEarned")),
                    reward_percent=_decimal(d.get("rewardPercent", d.get("referralRewardPercent"))),
-                   reward_cap=_decimal(d.get("rewardCap", d.get("referralRewardCap"))), raw=d)
+                   reward_cap=_decimal(d.get("rewardCap", d.get("referralRewardCap"))),
+                   mode=_optional_str(d.get("mode")), reward_months=_optional_int_or_none(d.get("rewardMonths")),
+                   raw=d)
 
 
 @dataclass

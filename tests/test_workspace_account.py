@@ -336,6 +336,16 @@ def test_get_referral():
         ("ABC123", "https://console.example/signup?ref=ABC123", 2)
     assert (referral.total_earned, referral.reward_percent, referral.reward_cap) == \
         (Decimal("7.5"), Decimal("10"), Decimal("20.00"))
+    # A server that doesn't send the rule's mode: the first-top-up rule, with no months.
+    assert (referral.mode, referral.reward_months) == (None, None)
+
+
+def test_get_referral_usage_rule():
+    usage = {"referralCode": "ABC123", "referralLink": "https://console.example/signup?ref=ABC123", "totalReferred": 1,
+             "totalEarned": 0, "mode": "usage", "rewardPercent": 5.0, "rewardMonths": 9, "rewardCap": None}
+    referral = sync_client(Api({("GET", f"{SDK}/referral"): (200, usage)})).get_referral()
+    assert (referral.mode, referral.reward_percent, referral.reward_months, referral.reward_cap) == \
+        ("usage", Decimal("5"), 9, None)
 
 
 def test_get_email_preferences():

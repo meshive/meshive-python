@@ -13,7 +13,7 @@ the [README](README.md).
 | `meshive/exceptions.py` | `MeshiveError` and its subclasses, one per kind of HTTP error. |
 | `meshive/formatting.py` | `format_hourly` / `format_usd`: amounts rounded the same way the web console rounds them. |
 | `meshive/_config.py`, `meshive/_credentials.py` | API key and base URL resolution, and the credentials file written by `meshive login`. |
-| `meshive/cli/` | The `meshive` command: `main.py` (parser and read commands), `_write.py` (write commands), `_format.py` (tables, colors, units), `_forward.py` (`meshive port-forward`, the local forwarder for locked ports; standard library only). |
+| `meshive/cli/` | The `meshive` command: `main.py` (parser and read commands), `_write.py` (write commands), `_format.py` (tables, colors, units), `_forward.py` (`meshive port-forward`, the local forwarder for locked ports; standard library only), `_ssh.py` (running ssh with the account's key and writing `~/.ssh/meshive_config` for `meshive ssh` and `meshive ssh-config`; standard library only). |
 | `scripts/release-notes.sh` | Prints one version's section of `CHANGELOG.md` for the GitHub Release. |
 
 ## Setup and tests

@@ -156,6 +156,8 @@ from .models import (
     Serving,
     ServingModel,
     SshAccess,
+    SshConnection,
+    SshKey,
     Storage,
     StorageConnection,
     Transaction,
@@ -215,6 +217,9 @@ def _paths_param(paths: str | Iterable[str] | None) -> dict[str, Any] | None:
         return None
     values = [paths] if isinstance(paths, str) else [p for p in paths if p]
     return {"path": values} if values else None
+
+
+_SSH_KEYS_FEATURE = "SSH key access"
 
 
 def _not_supported(err: MeshiveAPIError, what: str) -> MeshiveAPIError:
@@ -2612,6 +2617,52 @@ class Meshive(_BaseClient):
         except MeshiveAPIError as err:
             raise _not_supported(err, "SSH access") from None
         return SshAccess.from_dict(data)
+
+    def get_ssh_connection(self, pod_name: str, workspace: str) -> SshConnection:
+        """How to reach a pod with the account's own SSH key: host, port, user name (`handle`) and whether key access
+        works now (`key_access`). Nothing is issued and nothing here is a secret. Read it again before each connection:
+        the host changes when the pod moves to another machine."""
+        try:
+            data = self._get(f"/pods/{_path_segment(pod_name, 'pod_name')}/ssh-access",
+                             params={"workspace": _query_value(workspace, "workspace")})
+        except MeshiveAPIError as err:
+            raise _not_supported(err, _SSH_KEYS_FEATURE) from None
+        return SshConnection.from_dict(data if isinstance(data, dict) else {})
+
+    # --- SSH keys of the account --------------------------------------------------------------------
+
+    def list_ssh_keys(self) -> list[SshKey]:
+        """The public keys registered on the account (name, type, fingerprint; never the key itself)."""
+        try:
+            data = self._get("/ssh-keys")
+        except MeshiveAPIError as err:
+            raise _not_supported(err, _SSH_KEYS_FEATURE) from None
+        return [SshKey.from_dict(d) for d in _items(data, "keys") if isinstance(d, dict)]
+
+    def add_ssh_key(self, public_key: str, name: str | None = None, *,
+                    idempotency_key: str | None = None) -> SshKey:
+        """Register a public key on the account (write scope). The key then opens a shell in every pod the account can
+        open one in, and the account owner gets an email about it. `public_key` is one line, as in a `.pub` file; a
+        private key is refused before anything is sent. Without `name` the server uses the key's comment. A key that is
+        registered already (on any account) is refused with ConflictError."""
+        body = _write.ssh_key_body(public_key, name)
+        try:
+            data = self._send("POST", "/ssh-keys", json=body, idempotency_key=idempotency_key)
+        except MeshiveAPIError as err:
+            raise _not_supported(err, _SSH_KEYS_FEATURE) from None
+        return SshKey.from_dict(data if isinstance(data, dict) else {})
+
+    def delete_ssh_key(self, key_id: int | str, *, idempotency_key: str | None = None) -> ResourceAction:
+        """Remove a public key from the account (write scope). New connections with it are refused once the change has
+        reached the machines (within minutes); sessions that are already open stay open."""
+        key = _int_segment(key_id, "key_id")
+        try:
+            data = self._send("DELETE", f"/ssh-keys/{key}", idempotency_key=idempotency_key)
+        except MeshiveAPIError as err:
+            raise _not_supported(err, _SSH_KEYS_FEATURE) from None
+        data = data if isinstance(data, dict) else {}
+        return ResourceAction(resource="ssh_key", id=key, action="delete", raw=data,
+                              replayed=bool(data.get("replayed", False)))
 
     # --- Commands in a pod (write scope) ------------------------------------------------------------
 
@@ -5365,6 +5416,46 @@ class AsyncMeshive(_BaseClient):
         except MeshiveAPIError as err:
             raise _not_supported(err, "SSH access") from None
         return SshAccess.from_dict(data)
+
+    async def get_ssh_connection(self, pod_name: str, workspace: str) -> SshConnection:
+        """How to reach a pod with the account's own SSH key (see Meshive.get_ssh_connection)."""
+        try:
+            data = await self._get(f"/pods/{_path_segment(pod_name, 'pod_name')}/ssh-access",
+                                   params={"workspace": _query_value(workspace, "workspace")})
+        except MeshiveAPIError as err:
+            raise _not_supported(err, _SSH_KEYS_FEATURE) from None
+        return SshConnection.from_dict(data if isinstance(data, dict) else {})
+
+    # --- SSH keys of the account --------------------------------------------------------------------
+
+    async def list_ssh_keys(self) -> list[SshKey]:
+        """The public keys registered on the account (see Meshive.list_ssh_keys)."""
+        try:
+            data = await self._get("/ssh-keys")
+        except MeshiveAPIError as err:
+            raise _not_supported(err, _SSH_KEYS_FEATURE) from None
+        return [SshKey.from_dict(d) for d in _items(data, "keys") if isinstance(d, dict)]
+
+    async def add_ssh_key(self, public_key: str, name: str | None = None, *,
+                          idempotency_key: str | None = None) -> SshKey:
+        """Register a public key on the account (write scope; see Meshive.add_ssh_key)."""
+        body = _write.ssh_key_body(public_key, name)
+        try:
+            data = await self._send("POST", "/ssh-keys", json=body, idempotency_key=idempotency_key)
+        except MeshiveAPIError as err:
+            raise _not_supported(err, _SSH_KEYS_FEATURE) from None
+        return SshKey.from_dict(data if isinstance(data, dict) else {})
+
+    async def delete_ssh_key(self, key_id: int | str, *, idempotency_key: str | None = None) -> ResourceAction:
+        """Remove a public key from the account (write scope; see Meshive.delete_ssh_key)."""
+        key = _int_segment(key_id, "key_id")
+        try:
+            data = await self._send("DELETE", f"/ssh-keys/{key}", idempotency_key=idempotency_key)
+        except MeshiveAPIError as err:
+            raise _not_supported(err, _SSH_KEYS_FEATURE) from None
+        data = data if isinstance(data, dict) else {}
+        return ResourceAction(resource="ssh_key", id=key, action="delete", raw=data,
+                              replayed=bool(data.get("replayed", False)))
 
     # --- Commands in a pod (write scope) ------------------------------------------------------------
 

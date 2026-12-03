@@ -12,6 +12,64 @@ Upgrade with:
 pip install -U meshive
 ```
 
+## v1.12.0
+
+You can reach your pods with your own SSH key. Register the public keys of your account with the SDK or
+`meshive ssh-key`, and `meshive ssh` logs in with your key instead of a one-time password, runs a command on the pod
+and returns its exit code. `meshive ssh-config` sets a pod up for `ssh`, scp and VS Code Remote-SSH. `Referral` also
+describes the usage-based referral reward. Code written for 1.11 keeps running. The new calls need a Meshive API
+server that has them; an older server answers with an error that says so, and `meshive ssh` then prints a one-time
+password as before.
+
+### New
+
+- **SSH keys on your account.** `list_ssh_keys()` lists the public keys registered on the account (`SshKey`: `id`,
+  `name`, `key_type`, `fingerprint` as `ssh-keygen -lf` prints it, and `created_at`; never the key itself).
+  `add_ssh_key(public_key, name=None)` registers one key, given as the single line of a `.pub` file; without `name`
+  the key's comment is used. A private key raises `ValueError` before anything is sent, and a key that is registered
+  already is a `ConflictError`. `delete_ssh_key(key_id)` removes one and returns a `ResourceAction`. Adding and
+  removing need a key with write access. A registered key opens a shell in every pod your account can open one in,
+  and the account owner gets an email whenever a key is added. Pods take a new key within a few minutes; once a key
+  is removed, new connections with it are refused within minutes, and sessions that are already open stay open.
+  `AsyncMeshive` has all three. You can also manage keys in the console under Credentials › SSH keys.
+- **How to reach a pod with your key.** `get_ssh_connection(pod_name, workspace)` returns an `SshConnection`: `host`,
+  `port`, the SSH user name `handle`, a suggested Host name `alias`, and `key_access` (`SshKeyAccess` with `enabled`,
+  `node_ready` and `user_key_count`; its `ready` property is True when `ssh -p <port> <handle>@<host>` should get in
+  with a registered key). `tools` is False for a pod started before scp, sftp and VS Code were supported: restart it
+  once. `ssh_command`, `config_block` and `inner_config_block` are the strings the console shows. Nothing in it is a
+  secret. `host` changes when the pod moves to another machine, so read it again before each connection.
+- **`meshive ssh-key`.** `meshive ssh-key list` prints the keys of your account and works with a read-only key.
+  `meshive ssh-key add [FILE|-] [--name LABEL]` adds a public key: without `FILE` it reads `~/.ssh/id_ed25519.pub`,
+  `id_ecdsa.pub` or `id_rsa.pub`, and `-` reads standard input. It refuses a private key file and a file with more
+  than one key. `meshive ssh-key remove ID` removes one. `add` and `remove` ask first; `--yes` skips the question.
+- **`meshive ssh-config <workspace> <pod>`.** Writes the pod's Host entries into `~/.ssh/meshive_config`: `<alias>`
+  for `ssh` and scp, and `<alias>-vscode` for VS Code Remote-SSH. It adds `Include meshive_config` at the top of
+  `~/.ssh/config` if the line isn't there, and asks first when that file exists. Run it again when the pod moves to
+  another machine. With an OpenSSH client older than 9.0, `scp` needs `scp` in the pod's image: use
+  `sftp`, or update OpenSSH.
+- **Run a command on a pod over SSH.** `meshive ssh <workspace> <pod> -- <command>` runs the command with your key
+  and exits with its exit code (`255` when ssh couldn't connect or log in). When key access isn't ready, the command
+  is not run and the exit code is `1`.
+- **The referral reward rule.** `Referral` gains `mode` and `reward_months`. With `mode` `"usage"`, you get
+  `reward_percent` percent of what each referred person spends for `reward_months` months after they sign up, with
+  no cap (`reward_cap` is None). With `"first_topup"`, or None from a server that doesn't send it, you get
+  `reward_percent` percent of their first top-up, up to `reward_cap`. Both fields are None when the server doesn't
+  send them.
+
+### Changed
+
+- **`meshive ssh` uses your SSH key when it can.** On a terminal with table output, `meshive ssh` now runs `ssh`
+  with your key when your account has a key and the pod takes it, and exits with ssh's exit code. It tries the key
+  once and doesn't retry, because repeated failed logins get your address refused for a while. Otherwise it says
+  why and prints a one-time SSH command and password, as before. `--password` prints the one-time password, and so
+  does a run whose output isn't a terminal or uses `--output json` or `name`, so scripts that read the password keep
+  working. Connecting with a key needs an OpenSSH client (`ssh`) on your computer.
+- **`meshive ssh` tells you when a pod can't be logged in to.** For a stopped pod, or one still waiting for a
+  machine, no one can log in, so `meshive ssh` issues no password and runs no command: it says what has to happen
+  first (start the pod with `meshive pod-start`, or wait until `meshive pods` shows it running) and exits with `1`.
+  Nothing is printed to standard output; the one line goes to standard error. This also applies with `--password`
+  and `--output json`. Before, it issued a password that couldn't be used.
+
 ## v1.11.0
 
 Assets can be renamed, retyped and deleted, whole or file by file, and asset reads say much more: where an asset

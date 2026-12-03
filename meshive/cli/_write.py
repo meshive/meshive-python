@@ -566,6 +566,27 @@ def _key_access_problem(connection: SshConnection) -> str | None:
     return None
 
 
+# A pod in these states has no running container: neither the key nor a password can log in, so `meshive ssh` says
+# what has to happen first instead of issuing a password.
+_NO_LOGIN = {
+    "stopped": "The pod is stopped, so no one can log in to it. Start it with `meshive pod-start {ws} {pod}`, then "
+               "try again.",
+    "waiting": "The pod is waiting for a machine, so no one can log in to it yet. Try again once `meshive pods {ws}` "
+               "shows it running.",
+}
+
+
+def _no_login_reason(client: Meshive, args: argparse.Namespace) -> str | None:
+    """Why no one can log in to the pod right now, or None. A failed read is None: the login steps that follow report
+    a missing pod or an unreachable server themselves."""
+    try:
+        status = client.get_pod(args.pod_name, args.workspace).status
+    except Exception:  # noqa: BLE001
+        return None
+    reason = _NO_LOGIN.get(status)
+    return reason.format(ws=shlex.quote(args.workspace), pod=shlex.quote(args.pod_name)) if reason else None
+
+
 def _ssh_with_key(client: Meshive, args: argparse.Namespace) -> tuple[int | None, str | None]:
     """Connects with the account's key when the pod is ready for it: (ssh's exit code, None). Otherwise (None, why
     not). It never retries: repeated failed logins get this computer's address refused for a while."""
@@ -600,6 +621,10 @@ def cmd_ssh(client: Meshive, args: argparse.Namespace, output: str, color: bool)
     if args.password and args.cmd:
         print("Error: a command needs an SSH key; --password only prints a one-time password.", file=sys.stderr)
         return 2
+    reason = _no_login_reason(client, args)
+    if reason:
+        print(fmt.clean(f"Error: {reason}"), file=sys.stderr)
+        return 1
     interactive = sys.stdin.isatty() and sys.stdout.isatty() and output == "table"
     if not args.password and (args.cmd or interactive):
         code, problem = _ssh_with_key(client, args)

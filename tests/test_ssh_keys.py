@@ -36,6 +36,9 @@ PASSWORD = {"password": "pw-123", "sshUrl": "ssh -p 2222 gateway@m.example", "ss
             "expiredAt": 4_000_000_000}
 OLD_SERVER = (404, {"detail": "Not Found"})
 ACCESS_PATH, KEYS_PATH, PASSWORD_PATH = "/v1/sdk/pods/p-0/ssh-access", "/v1/sdk/ssh-keys", "/v1/sdk/pods/p-0/ssh"
+POD_PATH = "/v1/sdk/pods/p-0"
+POD = {"podName": "p-0", "namespaceName": "ws", "userAlias": "mine", "status": "running", "rentalType": "demand"}
+STATUS = ("GET", POD_PATH)   # `meshive ssh` reads the pod's status before anything else
 
 
 class Api:
@@ -43,6 +46,7 @@ class Api:
 
     def __init__(self, routes=None):
         self.routes = {("GET", ACCESS_PATH): (200, ACCESS), ("POST", PASSWORD_PATH): (200, PASSWORD),
+                       ("GET", POD_PATH): (200, POD),
                        ("GET", KEYS_PATH): (200, [KEY_ROW]), ("POST", KEYS_PATH): (201, KEY_ROW),
                        ("DELETE", KEYS_PATH + "/7"): (200, {"title": "Success", "message": "SSH key deleted."}),
                        **(routes or {})}
@@ -219,7 +223,7 @@ def test_ssh_on_a_terminal_runs_ssh_with_the_key(monkeypatch, capsys, ran):
     ran.code = 0
     assert cli.main(["ssh", "ws", "p-0"]) == 0
     assert ran.argv == ["/usr/bin/ssh", "-p", "2222", f"{HANDLE}@{HOST}"]
-    assert api.paths() == [("GET", ACCESS_PATH)]          # no password is issued
+    assert api.paths() == [STATUS, ("GET", ACCESS_PATH)]          # no password is issued
     assert "pw-123" not in capsys.readouterr().out
 
 
@@ -236,7 +240,7 @@ def test_ssh_with_a_command_runs_it_without_a_terminal_and_keeps_every_word(monk
     ran.code = 3
     assert cli.main(["ssh", "ws", "p-0", "--", "rm", "--", "-rf", "a b"]) == 3
     assert ran.argv == ["/usr/bin/ssh", "-p", "2222", f"{HANDLE}@{HOST}", "--", "rm", "--", "-rf", "a b"]
-    assert api.paths() == [("GET", ACCESS_PATH)]
+    assert api.paths() == [STATUS, ("GET", ACCESS_PATH)]
 
 
 def test_ssh_options_between_the_pod_and_the_command(monkeypatch, ran):
@@ -268,7 +272,7 @@ def test_ssh_falls_back_to_the_password_with_one_line_why(monkeypatch, capsys, r
     captured = capsys.readouterr()
     assert "pw-123" in captured.out
     assert reason in captured.err and "one-time password" in captured.err
-    assert api.paths() == [("GET", ACCESS_PATH), ("POST", PASSWORD_PATH)]
+    assert api.paths() == [STATUS, ("GET", ACCESS_PATH), ("POST", PASSWORD_PATH)]
 
 
 def test_ssh_falls_back_on_an_older_server(monkeypatch, capsys, ran):
@@ -293,7 +297,7 @@ def test_ssh_a_missing_pod_is_an_error_not_a_fallback(monkeypatch, capsys, ran):
     api = Api({("GET", ACCESS_PATH): (404, {"detail": {"title": "Pod Not Found", "message": "No such pod."}})})
     _use(monkeypatch, api)
     assert cli.main(["ssh", "ws", "p-0"]) == 1
-    assert "No such pod" in capsys.readouterr().err and api.paths() == [("GET", ACCESS_PATH)]
+    assert "No such pod" in capsys.readouterr().err and api.paths() == [STATUS, ("GET", ACCESS_PATH)]
 
 
 def test_ssh_with_a_command_and_no_key_access_runs_nothing(monkeypatch, capsys, ran):
@@ -302,7 +306,7 @@ def test_ssh_with_a_command_and_no_key_access_runs_nothing(monkeypatch, capsys, 
     _use(monkeypatch, api)
     assert cli.main(["ssh", "ws", "p-0", "--", "ls"]) == 1
     assert "The command was not run" in capsys.readouterr().err
-    assert ran.argv is None and api.paths() == [("GET", ACCESS_PATH)]   # no password issued for nothing
+    assert ran.argv is None and api.paths() == [STATUS, ("GET", ACCESS_PATH)]   # no password issued for nothing
 
 
 @pytest.mark.parametrize("argv", [["ssh", "ws", "p-0", "--password"], ["ssh", "ws", "p-0", "-o", "json"],
@@ -312,7 +316,7 @@ def test_ssh_password_and_script_output_keep_the_old_behaviour(monkeypatch, caps
     api = Api()
     _use(monkeypatch, api)
     assert cli.main(argv) == 0
-    assert ran.argv is None and api.paths() == [("POST", PASSWORD_PATH)]
+    assert ran.argv is None and api.paths() == [STATUS, ("POST", PASSWORD_PATH)]
     assert "ssh -p 2222 gateway@m.example" in capsys.readouterr().out
 
 
@@ -320,7 +324,7 @@ def test_ssh_without_a_terminal_keeps_the_old_behaviour(monkeypatch, capsys, ran
     api = Api()
     _use(monkeypatch, api)
     assert cli.main(["ssh", "ws", "p-0"]) == 0
-    assert ran.argv is None and api.paths() == [("POST", PASSWORD_PATH)]
+    assert ran.argv is None and api.paths() == [STATUS, ("POST", PASSWORD_PATH)]
 
 
 def test_ssh_password_and_a_command_dont_mix(monkeypatch, capsys, ran):
@@ -328,6 +332,33 @@ def test_ssh_password_and_a_command_dont_mix(monkeypatch, capsys, ran):
     _use(monkeypatch, api)
     assert cli.main(["ssh", "ws", "p-0", "--password", "--", "ls"]) == 2
     assert api.requests == [] and ran.argv is None
+
+
+@pytest.mark.parametrize("status, says", [
+    ("stopped", "The pod is stopped, so no one can log in to it. Start it with `meshive pod-start ws p-0`"),
+    ("waiting", "The pod is waiting for a machine, so no one can log in to it yet."),
+])
+@pytest.mark.parametrize("argv, tty", [(["ssh", "ws", "p-0"], True), (["ssh", "ws", "p-0"], False),
+                                       (["ssh", "ws", "p-0", "--password"], True),
+                                       (["ssh", "ws", "p-0", "-o", "json"], False),
+                                       (["ssh", "ws", "p-0", "--", "ls"], False)])
+def test_ssh_to_a_pod_without_a_running_container_issues_nothing(monkeypatch, capsys, ran, status, says, argv, tty):
+    if tty:
+        _tty(monkeypatch)
+    api = Api({STATUS: (200, {**POD, "status": status})})
+    _use(monkeypatch, api)
+    assert cli.main(argv) == 1
+    captured = capsys.readouterr()
+    assert says in captured.err and "pw-123" not in captured.out + captured.err
+    assert "one-time password" not in captured.err and "isn't available" not in captured.err
+    assert ran.argv is None and api.paths() == [STATUS]       # no password issued, no ssh run
+
+
+def test_ssh_a_failed_status_read_keeps_the_login(monkeypatch, capsys, ran):
+    api = Api({STATUS: (500, {"detail": "boom"})})
+    _use(monkeypatch, api)
+    assert cli.main(["ssh", "ws", "p-0", "--password"]) == 0
+    assert "pw-123" in capsys.readouterr().out and ("POST", PASSWORD_PATH) in api.paths()
 
 
 @pytest.mark.parametrize("argv", [["ssh", "ws", "p-0", "extra"], ["ssh", "ws", "p-0", "extra", "--", "ls"]])

@@ -104,6 +104,9 @@ class Workspace:
     member_role: str | None = None
     # Current billing members. A billing-role transfer changes this display information; [] means no owner is known.
     owner_emails: list[str] = field(default_factory=list)
+    # True for the account's Personal space — the one private space every account gets (no members, can't be renamed or
+    # deleted). Tools use it when no workspace is given. False on servers that don't send it.
+    is_personal: bool = False
 
     @classmethod
     def from_dict(cls, d: dict) -> "Workspace":
@@ -119,6 +122,7 @@ class Workspace:
             updated_at=_parse_dt(d.get("updatedAt")),
             member_role=d.get("memberRole"),
             owner_emails=list(d.get("ownerEmails") or []),
+            is_personal=bool(d.get("isPersonal")),
             raw=d,
         )
 

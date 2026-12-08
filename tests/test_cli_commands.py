@@ -453,9 +453,24 @@ def test_pods_all_respects_filters(capsys):
     assert "pod-stop" not in out and "pod-err" not in out
 
 
-def test_pods_requires_workspace_or_all(capsys):
-    assert cli.main(["pods"]) == 2
-    assert "provide a workspace" in capsys.readouterr().err
+def test_pods_without_workspace_lists_the_personal_space(capsys, monkeypatch):
+    monkeypatch.setattr(FakeClient, "personal_workspace", lambda self: "ns2", raising=False)
+    assert cli.main(["pods"]) == 0
+    out = capsys.readouterr().out
+    assert "pod-other" in out and "pod-run" not in out           # only the Personal space's pods
+
+
+def test_workspace_given_is_not_replaced_by_personal(capsys, monkeypatch):
+    def personal(self):  # pragma: no cover - must not be called
+        raise AssertionError("looked up Personal although a workspace was given")
+    monkeypatch.setattr(FakeClient, "personal_workspace", personal, raising=False)
+    assert cli.main(["pods", "ns"]) == 0
+    assert "pod-run" in capsys.readouterr().out
+
+
+def test_commands_on_an_existing_resource_still_need_the_workspace(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["pod", "pod-run"])                              # `pod WORKSPACE POD_NAME` — no default
 
 
 def test_pods_workspace_and_all_conflict(capsys):
@@ -1355,3 +1370,12 @@ def test_task_outputs_lists_and_downloads(tmp_path, capsys):
     assert "result.csv" in out and "2.0 KiB" in out
     assert cli.main(["task-outputs", "task_a", "--download", str(tmp_path)]) == 0
     assert "result.csv" in capsys.readouterr().out and (tmp_path / "result.csv").read_bytes() == b"ok"
+
+
+def test_create_commands_keep_the_workspace_and_any_option_order():
+    """Create commands still take WORKSPACE first, and an option between it and the name still parses."""
+    parser = cli.build_parser()
+    args = parser.parse_args(["pod-create", "ws", "--template", "5", "mypod"])
+    assert (args.workspace, args.name) == ("ws", "mypod")
+    args = parser.parse_args(["task-submit", "ws", "--script", "f.py", "train"])
+    assert (args.workspace, args.name) == ("ws", "train")

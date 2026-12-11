@@ -1858,9 +1858,30 @@ def cmd_pod_exec_status(client: Meshive, args: argparse.Namespace, output: str, 
     return 1 if run.state in ("lost", "unknown") else 0
 
 
+UPLOAD_PROGRESS_SECONDS = 30
+
+
+def _upload_progress(every: float = UPLOAD_PROGRESS_SECONDS) -> Callable[[int, int], None]:
+    """A progress callback that writes 'Uploaded 2.10 of 6.80 GiB (30%), 7.8 MiB/s' to stderr at most every
+    `every` seconds and once at the end, so a long upload in a script or a log shows where it is."""
+    start = last = time.monotonic()
+
+    def report(sent: int, total: int) -> None:
+        nonlocal last
+        now = time.monotonic()
+        if sent < total and now - last < every:
+            return
+        last = now
+        percent = sent * 100 // total if total else 100
+        rate = fmt.bytes_human(sent / max(now - start, 1e-3))
+        print(f"Uploaded {fmt.bytes_of(sent, total)} ({percent}%), {rate}/s", file=sys.stderr, flush=True)
+    return report
+
+
 def cmd_asset_upload(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
     # Like an upload in the console: no confirmation. Storage is billed per GiB-month (meshive asset-storage).
-    a = client.upload_asset(args.path, workspace=args.workspace, name=args.name, asset_type=args.type)
+    a = client.upload_asset(args.path, workspace=args.workspace, name=args.name, asset_type=args.type,
+                            progress=_upload_progress())
 
     def show() -> None:
         _kv([("asset", f"{a.name} ({a.asset_id})"), ("status", a.status),

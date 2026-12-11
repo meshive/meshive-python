@@ -28,7 +28,7 @@ import threading
 import time
 import uuid
 import warnings
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -2735,14 +2735,24 @@ class Meshive(_BaseClient):
         self._send("POST", f"/assets/uploads/{_path_segment(upload_id, 'upload_id')}/abort")
 
     def upload_asset(self, path: str | os.PathLike[str], *, workspace: str, name: str | None = None,
-                     asset_type: str | None = None) -> UploadedAsset:
+                     asset_type: str | None = None,
+                     progress: Callable[[int, int], None] | None = None) -> UploadedAsset:
         """Upload a local file, or a folder with everything in it, as a new Asset Hub asset (storage is billed).
-        Big files go up in parts. On failure the upload is cancelled. Pods and tasks then use it as an input asset."""
+        Big files go up in parts. On failure the upload is cancelled. Pods and tasks then use it as an input asset.
+        `progress(sent, total)` is called each time a file or part has reached storage, with the bytes stored so far
+        and the bytes to upload in all; a part that is sent again after an error counts once."""
         plan, kind, default_name, empty = _upload_plan(path)
         hashes = {rel: _sha256_file(local) for rel, local, _ in plan}
         session = self.start_asset_upload(
             workspace, [{"relative_path": rel, "size_bytes": size, "sha256": hashes[rel]} for rel, _, size in plan],
             name=name or default_name, asset_type=asset_type, kind=kind)
+        total, sent = sum(size for _, _, size in plan), 0
+
+        def stored(length: int) -> None:
+            nonlocal sent
+            sent += length
+            if progress:
+                progress(sent, total)
 
         def part_urls(file_id, numbers=()):
             return self.asset_upload_part_urls(session.upload_id, file_id, numbers)
@@ -2752,9 +2762,10 @@ class Meshive(_BaseClient):
                 sha = hashes.get(target.relative_path) or _sha256_file(local)
                 if target.mode == "multipart":
                     done.append({"file_id": target.file_id, "sha256": sha,
-                                 "parts": self._put_parts(part_urls, target, local, size)})
+                                 "parts": self._put_parts(part_urls, target, local, size, stored)})
                 else:
                     self._put_single(part_urls, target, local, size)
+                    stored(size)
                     done.append({"file_id": target.file_id, "sha256": sha})
             asset = self.complete_asset_upload(session.upload_id, done)
             asset.skipped_empty_files = empty
@@ -2821,7 +2832,8 @@ class Meshive(_BaseClient):
             raise MeshiveError(f"The server gave no link for part {number} of {target.relative_path}.")
         return parts[0]["url"]
 
-    def _put_parts(self, part_urls, target, local: Path, size: int) -> list[dict[str, Any]]:
+    def _put_parts(self, part_urls, target, local: Path, size: int,
+                   stored: Callable[[int], None] | None = None) -> list[dict[str, Any]]:
         part_size = int(target.part_size_bytes or 0)
         count = int(target.part_count or 0)
         if part_size <= 0 or count <= 0:
@@ -2840,6 +2852,8 @@ class Meshive(_BaseClient):
                                               lambda number=number: self._fresh_part_url(part_urls, target, number),
                                               local, offset, length, label)
                 parts.append({"part_number": number, "etag": response.headers.get("ETag", "").strip()})
+                if stored:
+                    stored(length)
         return parts
 
     # --- Watched folders (harvest folders of a running Pod) ------------------------------------

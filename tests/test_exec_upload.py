@@ -198,6 +198,93 @@ def test_expired_single_link_is_replaced_once(tmp_path):
     assert _json([r for r in router.requests if r.url.path.endswith("/part-urls")][0])["files"][0]["partNumbers"] == []
 
 
+def _multipart_router(put, parts=3):
+    def part_urls(request):
+        numbers = _json(request)["files"][0]["partNumbers"]
+        return httpx.Response(200, json={"presignExpiresIn": 900, "files": [
+            {"fileId": 5, "mode": "multipart", "parts": [{"partNumber": n, "url": f"https://r2.test/p{n}"}
+                                                         for n in numbers]}]})
+    return Router({
+        ("POST", "api.test", "/v1/sdk/assets/uploads/asset_abc/part-urls"): part_urls,
+        ("POST", "api.test", "/v1/sdk/assets/uploads/asset_abc/complete"): _done,
+        ("POST", "api.test", "/v1/sdk/assets/uploads/asset_abc/abort"): (200, {"status": "failed"}),
+        ("POST", "api.test", "/v1/sdk/assets/uploads"): (201, _session([
+            {"fileId": 5, "relativePath": "big.blend", "mode": "multipart", "partSizeBytes": 1000,
+             "partCount": parts}])),
+        ("PUT", "r2.test", "/p"): put,
+    })
+
+
+def test_storage_error_on_a_part_is_retried_with_a_fresh_link(tmp_path, slept):
+    local = tmp_path / "big.blend"
+    local.write_bytes(bytes(range(256)) * 10)
+    answers = {2: [httpx.Response(500)]}
+    bodies = {}
+
+    def put(request):
+        number = int(request.url.path[2:])
+        if answers.get(number):
+            return answers[number].pop(0)
+        bodies[number] = request.content
+        return httpx.Response(200, headers={"ETag": f'"etag-{number}"'})
+    router = _multipart_router(put)
+    asset = sync_client(router).upload_asset(local, workspace="ws")
+    assert asset.status == "ready"
+    assert b"".join(bodies[n] for n in (1, 2, 3)) == local.read_bytes()
+    batches = [_json(r)["files"][0]["partNumbers"] for r in router.requests if r.url.path.endswith("/part-urls")]
+    assert batches == [[1, 2, 3], [2]]
+    assert len(slept) == 1 and slept[0] > 0
+
+
+def test_dropped_connection_on_a_part_is_retried(tmp_path, slept):
+    local = tmp_path / "big.blend"
+    local.write_bytes(bytes(range(256)) * 10)
+    dropped = []
+
+    def put(request):
+        if request.url.path == "/p1" and not dropped:
+            dropped.append(1)
+            raise httpx.ReadError("Connection reset by peer", request=request)
+        return httpx.Response(200, headers={"ETag": '"e"'})
+    assert sync_client(_multipart_router(put)).upload_asset(local, workspace="ws").status == "ready"
+    assert dropped == [1] and len(slept) == 1
+
+
+def test_part_that_keeps_failing_stops_after_the_last_attempt(tmp_path, slept):
+    local = tmp_path / "big.blend"
+    local.write_bytes(bytes(range(256)) * 10)
+    tries = []
+
+    def put(request):
+        tries.append(request.url.path)
+        return httpx.Response(500)
+    router = _multipart_router(put)
+    with pytest.raises(MeshiveAPIError) as caught:
+        sync_client(router).upload_asset(local, workspace="ws")
+    assert caught.value.status_code == 500
+    assert "big.blend part 1" in str(caught.value) and "expire" not in str(caught.value)
+    assert tries == ["/p1"] * _client.UPLOAD_PUT_ATTEMPTS
+    assert len(slept) == _client.UPLOAD_PUT_ATTEMPTS - 1
+    assert router.requests[-1].url.path.endswith("/abort")
+
+
+def test_storage_error_on_a_single_file_is_retried(tmp_path, slept):
+    local = tmp_path / "a.txt"
+    local.write_bytes(b"hello")
+    answers = [httpx.Response(503), httpx.Response(200, headers={"ETag": '"e"'})]
+    router = Router({
+        ("POST", "api.test", "/v1/sdk/assets/uploads/asset_abc/part-urls"): (200, {"presignExpiresIn": 900, "files": [
+            {"fileId": 1, "mode": "single", "url": "https://r2.test/fresh", "parts": []}]}),
+        ("POST", "api.test", "/v1/sdk/assets/uploads/asset_abc/complete"): _done,
+        ("POST", "api.test", "/v1/sdk/assets/uploads"): (201, _session([
+            {"fileId": 1, "relativePath": "a.txt", "mode": "single", "url": "https://r2.test/old"}])),
+        ("PUT", "r2.test", "/"): lambda r: answers.pop(0),
+    })
+    assert sync_client(router).upload_asset(local, workspace="ws").status == "ready"
+    assert [r.url.path for r in router.requests if r.method == "PUT"] == ["/old", "/fresh"]
+    assert len(slept) == 1
+
+
 def test_start_upload_is_not_resent_after_a_gateway_error(tmp_path):
     local = tmp_path / "a.txt"
     local.write_bytes(b"hello")

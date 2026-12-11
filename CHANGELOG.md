@@ -12,6 +12,20 @@ Upgrade with:
 pip install -U meshive
 ```
 
+## v1.13.0
+
+Long uploads to Asset Hub now say how far they are. Code written for 1.12 keeps running.
+
+### Added
+
+- **`upload_asset` takes an optional `progress(sent, total)` callback.** It is called each time a file or part has
+  reached storage, with the bytes stored so far and the bytes to upload in all. A part that is sent again after an
+  error counts once, so the numbers only go up.
+- **`meshive asset-upload` reports progress on stderr.** While it uploads it writes a line such as
+  `Uploaded 2.10 of 6.80 GiB (30%), 7.8 MiB/s` at most every 30 seconds, and once at the end, so a script, a log or
+  an agent watching a long upload can tell how far it is and when it will finish. Its stdout is unchanged: with
+  `-o name` it still prints only the asset id.
+
 ## v1.12.1
 
 One fix: uploading a large file or folder to Asset Hub no longer starts over because storage or the network failed

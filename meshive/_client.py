@@ -843,6 +843,8 @@ def _check_port_locks(pod: Pod, port_locks: Any) -> Pod:
 
 COMMAND_MAX_TIMEOUT = 25        # seconds a foreground command may run (the server's limit)
 UPLOAD_PART_URL_BATCH = 8       # part URLs asked for at a time - each batch must be used before its URLs expire
+UPLOAD_PUT_ATTEMPTS = 5         # tries for one file or part when storage or the network fails for a moment
+_UPLOAD_PUT_BACKOFF_MAX = 30.0
 _UPLOAD_CHUNK = 1024 * 1024
 _UPLOAD_MAX_FILES = 1000
 
@@ -943,8 +945,17 @@ def _file_chunks(path: Path, offset: int, length: int) -> Iterable[bytes]:
 
 
 def _upload_put_failed(rel: str, status_code: int) -> MeshiveAPIError:
-    return MeshiveAPIError(status_code, f"Uploading {rel} failed (HTTP {status_code}). Upload links expire; "
-                                        "start the upload again.")
+    if status_code == 403:
+        return MeshiveAPIError(status_code, f"Uploading {rel} failed (HTTP 403). Upload links expire; "
+                                            "start the upload again.")
+    return MeshiveAPIError(status_code, f"Uploading {rel} failed (HTTP {status_code}).")
+
+
+_UPLOAD_PUT_NETWORK_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
+
+
+def _upload_put_backoff(attempt: int) -> float:
+    return min(2.0 * 2 ** attempt, _UPLOAD_PUT_BACKOFF_MAX)
 
 
 def _match_targets(plan: list[tuple[str, Path, int]], session: UploadSession):
@@ -2814,15 +2825,40 @@ class Meshive(_BaseClient):
             raise MeshiveError(f"The server gave no upload link for {target.relative_path}.")
         return url
 
+    def _put_retrying(self, url: str, fresh_url, local: Path, offset: int, length: int, rel: str) -> httpx.Response:
+        # A 403 means the link expired (a slow uplink or a long folder upload outlives it): one fresh link. A 429, a
+        # 5xx or a dropped connection usually passes: wait, take a fresh link and try again, UPLOAD_PUT_ATTEMPTS in all.
+        expired_once = False
+        for attempt in range(UPLOAD_PUT_ATTEMPTS):
+            last = attempt == UPLOAD_PUT_ATTEMPTS - 1
+            try:
+                return self._put(url, local, offset, length, rel)
+            except MeshiveAPIError as err:
+                if err.status_code == 403:
+                    if expired_once or last:
+                        raise
+                    expired_once = True
+                elif err.status_code not in _RETRY_STATUSES or last:
+                    raise
+                else:
+                    time.sleep(_upload_put_backoff(attempt))
+            except _UPLOAD_PUT_NETWORK_ERRORS:
+                if last:
+                    raise
+                time.sleep(_upload_put_backoff(attempt))
+            url = fresh_url()
+        raise MeshiveError(f"Uploading {rel} failed.")
+
     def _put_single(self, part_urls, target, local: Path, size: int) -> None:
         url = target.url or self._fresh_single_url(part_urls, target)
-        try:
-            self._put(url, local, 0, size, target.relative_path)
-        except MeshiveAPIError as err:
-            if err.status_code != 403:
-                raise
-            # Links expire a few minutes after they were issued (a long folder upload outlives them): get a new one.
-            self._put(self._fresh_single_url(part_urls, target), local, 0, size, target.relative_path)
+        self._put_retrying(url, lambda: self._fresh_single_url(part_urls, target), local, 0, size,
+                           target.relative_path)
+
+    def _fresh_part_url(self, part_urls, target, number: int) -> str:
+        parts = (part_urls(target.file_id, [number]).get("files") or [{}])[0].get("parts") or []
+        if not parts or not parts[0].get("url"):
+            raise MeshiveError(f"The server gave no link for part {number} of {target.relative_path}.")
+        return parts[0]["url"]
 
     def _put_parts(self, part_urls, target, local: Path, size: int) -> list[dict[str, Any]]:
         part_size = int(target.part_size_bytes or 0)
@@ -2839,17 +2875,9 @@ class Meshive(_BaseClient):
                     raise MeshiveError(f"The server gave no link for part {number} of {target.relative_path}.")
                 offset = (number - 1) * part_size
                 length, label = min(part_size, size - offset), f"{target.relative_path} part {number}"
-                try:
-                    response = self._put(urls[number], local, offset, length, label)
-                except MeshiveAPIError as err:
-                    if err.status_code != 403:
-                        raise
-                    # The batch's links expired before this part (a slow uplink): get a new link for it.
-                    again = part_urls(target.file_id, [number])
-                    parts_again = (again.get("files") or [{}])[0].get("parts") or []
-                    if not parts_again:
-                        raise
-                    response = self._put(parts_again[0]["url"], local, offset, length, label)
+                response = self._put_retrying(urls[number],
+                                              lambda number=number: self._fresh_part_url(part_urls, target, number),
+                                              local, offset, length, label)
                 parts.append({"part_number": number, "etag": response.headers.get("ETag", "").strip()})
         return parts
 

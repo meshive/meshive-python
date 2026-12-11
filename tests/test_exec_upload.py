@@ -370,8 +370,11 @@ class FakeCli:
     def get_command_run(self, pod, ws, run_id, *, tail):
         return CommandRun.from_dict({"runId": run_id, "state": "exited", "exitCode": 4, "output": "bye"})
 
-    def upload_asset(self, path, *, workspace, name, asset_type):
+    def upload_asset(self, path, *, workspace, name, asset_type, progress=None):
         self.calls.append(("upload_asset", path, workspace, name, asset_type))
+        if progress:
+            progress(1024, 2048)
+            progress(2048, 2048)
         return UploadedAsset.from_dict({"assetExternalId": "asset_abc", "name": "bundle", "status": "ready",
                                         "totalSizeBytes": 2048, "fileCount": 1})
 
@@ -428,5 +431,23 @@ def test_cli_pod_exec_background_and_status(fake_cli, capsys):
 
 def test_cli_asset_upload(fake_cli, capsys, tmp_path):
     assert cli.main(["asset-upload", "ws", str(tmp_path), "--name", "bundle", "-o", "name"]) == 0
-    assert capsys.readouterr().out.strip() == "asset_abc"
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "asset_abc"            # stdout stays the asset id alone, for scripts
+    assert captured.err.splitlines()[-1].startswith("Uploaded 2.0 of 2.0 KiB (100%), ")
+    assert "(50%)" not in captured.err                    # the halfway call came within the 30 s interval
     assert fake_cli.last.calls[0] == ("upload_asset", str(tmp_path), "ws", "bundle", None)
+
+
+def test_upload_progress_counts_stored_parts_once(tmp_path, slept):
+    local = tmp_path / "big.blend"
+    local.write_bytes(bytes(range(256)) * 10)            # parts of 1000, 1000, 560
+    failed = []
+
+    def put(request):
+        if request.url.path == "/p2" and not failed:
+            failed.append(1)
+            return httpx.Response(500)
+        return httpx.Response(200, headers={"ETag": '"e"'})
+    seen = []
+    sync_client(_multipart_router(put)).upload_asset(local, workspace="ws", progress=lambda s, t: seen.append((s, t)))
+    assert seen == [(1000, 2560), (2000, 2560), (2560, 2560)]  # the retried part 2 is counted once

@@ -12,6 +12,22 @@ Upgrade with:
 pip install -U meshive
 ```
 
+## v1.12.1
+
+One fix: uploading a large file or folder to Asset Hub no longer starts over because storage or the network failed
+for a moment. Code written for 1.12 keeps running.
+
+### Fixes
+
+- **`upload_asset`, `add_asset_files` and `meshive asset-upload` retry a file or part that fails for a moment.**
+  A file over 200 MiB is sent in 100 MiB parts. Until now one HTTP 500 from storage on any part, or a dropped
+  connection, stopped the upload and cancelled it, so the parts already sent were lost and a long upload over a
+  slow link had to start again from the first byte. Each file or part now gets up to 5 tries: after a 429, a 5xx or
+  a dropped connection the client waits 2, 4, 8 and then 16 seconds and sends it again on a fresh link. An expired
+  link (HTTP 403) still gets one fresh link, as before. If every try fails, the upload is cancelled as before and
+  the error names the file or part and the status. The error says the upload link expired only when storage
+  answered 403.
+
 ## v1.12.0
 
 You can reach your pods with your own SSH key. Register the public keys of your account with the SDK or

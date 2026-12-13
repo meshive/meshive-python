@@ -105,8 +105,11 @@ class Workspace:
     # Current billing members. A billing-role transfer changes this display information; [] means no owner is known.
     owner_emails: list[str] = field(default_factory=list)
     # True for the account's Personal space — the one private space every account gets (no members, can't be renamed or
-    # deleted). Tools use it when no workspace is given. False on servers that don't send it.
+    # deleted). False on servers that don't send it.
     is_personal: bool = False
+    # The name a Personal space had before Meshive renamed it to "Personal" (an unnamed workspace used alone became the
+    # account's Personal space). None for every other workspace and on servers that don't send it.
+    previous_name: str | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "Workspace":
@@ -123,6 +126,7 @@ class Workspace:
             member_role=d.get("memberRole"),
             owner_emails=list(d.get("ownerEmails") or []),
             is_personal=bool(d.get("isPersonal")),
+            previous_name=d.get("previousName") or None,
             raw=d,
         )
 

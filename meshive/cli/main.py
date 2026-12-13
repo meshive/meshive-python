@@ -180,19 +180,21 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Show the current API key's owner.")
 
     # --- workspaces -----------------------------------------------------------
-    sub.add_parser("workspaces", parents=[common], aliases=["ws"],
-                   help="List your workspaces.")
+    p_workspaces = sub.add_parser("workspaces", parents=[common], aliases=["ws"],
+                                  help="List your workspaces.")
+    p_workspaces.add_argument("--include-personal", action="store_true",
+                              help="Also list a Personal space that is left out until something is created in it.")
 
     p_workspace = sub.add_parser("workspace", parents=[common],
                                  help="Show a single workspace (cost & resource summary).")
     p_workspace.add_argument("workspace", help="Workspace ID (namespace name). See ID column of `meshive workspaces`.")
 
     p_members = sub.add_parser("members", parents=[common], help="List members of a workspace.")
-    p_members.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit to use your Personal space.")
+    p_members.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit if you have only one workspace.")
 
     # --- pods -----------------------------------------------------------------
     p_pods = sub.add_parser("pods", parents=[common], help="List pods in a workspace (or all).")
-    p_pods.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit to use your Personal space; --all lists every workspace.")
+    p_pods.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit if you have only one workspace; --all lists every workspace.")
     p_pods.add_argument("--all", action="store_true", dest="all_workspaces",
                         help="List pods across every workspace (adds a WORKSPACE column).")
     # Client-side filter (the server takes no filter parameters).
@@ -233,7 +235,7 @@ def build_parser() -> argparse.ArgumentParser:
     # --- transactions ---------------------------------------------------------
     p_txn = sub.add_parser("transactions", parents=[common], aliases=["txn"],
                            help="Show in-flight pod operations (why a pod is still creating).")
-    p_txn.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit to use your Personal space.")
+    p_txn.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit if you have only one workspace.")
 
     p_txn_one = sub.add_parser("transaction", parents=[common],
                                help="Show one pod operation by ID: status, steps and why it failed (no time limit).")
@@ -244,7 +246,7 @@ def build_parser() -> argparse.ArgumentParser:
     # --- storages -------------------------------------------------------------
     p_storages = sub.add_parser("storages", parents=[common],
                                 help="List storages (volumes) in a workspace.")
-    p_storages.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit to use your Personal space.")
+    p_storages.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit if you have only one workspace.")
     p_storages.add_argument(
         "--type", choices=STORAGE_TYPES, type=str.lower, default=None, dest="storage_type",
         help="Filter by storage type (case-insensitive).",
@@ -366,7 +368,7 @@ def build_parser() -> argparse.ArgumentParser:
     # --- serverless -----------------------------------------------------------
     p_servings = sub.add_parser("servings", parents=[common],
                                 help="List serverless serving deployments in a workspace.")
-    p_servings.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit to use your Personal space.")
+    p_servings.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit if you have only one workspace.")
     p_servings.add_argument(
         "--status", action="append", metavar="STATUS",
         help="Filter by status (repeatable or comma-separated). "
@@ -380,7 +382,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tasks = sub.add_parser("tasks", parents=[common],
                              help="List serverless tasks in a workspace (newest first).")
-    p_tasks.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit to use your Personal space.")
+    p_tasks.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit if you have only one workspace.")
     p_tasks.add_argument(
         "--status", action="append", metavar="STATUS",
         help="Filter by status (server-side; repeatable or comma-separated). "
@@ -403,7 +405,7 @@ def build_parser() -> argparse.ArgumentParser:
     # --- assets (Asset Hub) ---------------------------------------------------
     p_assets = sub.add_parser("assets", parents=[common],
                               help="List assets in a workspace (datasets, models, outputs, ...).")
-    p_assets.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit to use your Personal space.")
+    p_assets.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit if you have only one workspace.")
     p_assets.add_argument("--type", choices=ASSET_TYPES, type=str.lower, default=None, dest="asset_type",
                           help="Filter by asset type.")
     p_assets.add_argument("--status", choices=ASSET_STATUSES, type=str.lower, default=None,
@@ -1724,7 +1726,7 @@ def _cmd_me(client: Meshive, args: argparse.Namespace, output: str, color: bool)
 
 
 def _cmd_workspaces(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
-    workspaces = client.list_workspaces()
+    workspaces = client.list_workspaces(include_personal=getattr(args, "include_personal", False))
     _emit(output, [w.raw for w in workspaces], [w.namespace_name for w in workspaces],
           lambda: _print_workspaces(workspaces, color))
     return 0
@@ -2238,10 +2240,10 @@ def _cmd_logout(args: argparse.Namespace) -> int:
     return 0
 
 
-# List commands whose workspace argument may be left out: they then list the caller's Personal space. Commands that
-# create something keep the workspace required: an optional positional in front of another one would break the
-# `pod-create WORKSPACE --template N NAME` order that scripts use. The SDK's create methods default to Personal.
-_PERSONAL_DEFAULT_COMMANDS = frozenset({"members", "pods", "transactions", "txn", "storages", "servings", "tasks", "assets"})
+# List commands whose workspace argument may be left out: they then list the caller's only workspace (an error naming
+# the workspaces when there are several). Commands that create something keep the workspace required: an optional
+# positional in front of another one would break the `pod-create WORKSPACE --template N NAME` order that scripts use.
+_OPTIONAL_WORKSPACE_COMMANDS = frozenset({"members", "pods", "transactions", "txn", "storages", "servings", "tasks", "assets"})
 
 
 def _run_command(args: argparse.Namespace) -> int:
@@ -2262,10 +2264,10 @@ def _run_command(args: argparse.Namespace) -> int:
     color = fmt.color_enabled() and output == "table"
     client = Meshive(api_key=args.api_key, base_url=args.base_url, timeout=args.timeout)
     try:
-        if (args.command in _PERSONAL_DEFAULT_COMMANDS and getattr(args, "workspace", None) is None
+        if (args.command in _OPTIONAL_WORKSPACE_COMMANDS and getattr(args, "workspace", None) is None
                 and not getattr(args, "all_workspaces", False)):
-            # The workspace was left out: these commands create in or list the caller's Personal space.
-            args.workspace = client.personal_workspace()
+            # The workspace was left out: list the caller's only workspace (MeshiveError naming them if several).
+            args.workspace = client._workspace_or_default(None)
         return handler(client, args, output, color)
     except ValueError as err:
         # SDK argument validation failed (date format, --limit range, empty ID, ...) — a usage error before reaching the server.

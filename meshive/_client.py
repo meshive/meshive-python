@@ -1115,13 +1115,30 @@ def _personal_of(workspaces: list[Workspace]) -> str:
     for workspace in workspaces:
         if workspace.is_personal:
             return workspace.namespace_name
-    raise MeshiveError("This account has no Personal space, so a workspace can't be picked for you: pass `workspace` "
-                       "(see list_workspaces).")
+    raise MeshiveError("This account has no Personal space: pass `workspace` (see list_workspaces).")
+
+
+def _only_workspace(workspaces: list[Workspace]) -> str:
+    """The workspace that methods use when `workspace` is left out: the account's only one in list_workspaces().
+    With several, none is picked — a resource must not land in a workspace the caller didn't choose."""
+    if len(workspaces) == 1:
+        return workspaces[0].namespace_name
+    if not workspaces:
+        raise MeshiveError("This account has no workspace yet: pass `workspace`, or create one with create_workspace.")
+    names = ", ".join(f"'{w.workspace_name}' ({w.namespace_name})" for w in workspaces)
+    raise MeshiveError(f"This account has several workspaces, so one can't be picked for you: pass `workspace`, "
+                       f"one of {names}.")
+
+
+def _workspaces_params(include_personal: bool) -> dict | None:
+    return {"includePersonal": "true"} if include_personal else None
 
 
 class _BaseClient:
-    # The caller's Personal space id once looked up — methods that take an optional `workspace` default to it.
+    # Looked up once per client: the caller's Personal space id, and the workspace that methods taking an optional
+    # `workspace` use when it is left out (the account's only workspace).
     _personal_workspace: str | None = None
+    _default_workspace: str | None = None
 
     def __init__(
         self,
@@ -1436,20 +1453,28 @@ class Meshive(_BaseClient):
         """Info about the owner of the current API key (GET /me)."""
         return WhoAmI.from_dict(self._get("/me"))
 
-    def list_workspaces(self) -> list[Workspace]:
-        """My workspaces (GET /workspaces)."""
-        return [Workspace.from_dict(d) for d in self._get("/workspaces")]
+    def list_workspaces(self, *, include_personal: bool = False) -> list[Workspace]:
+        """My workspaces (GET /workspaces).
+
+        A Personal space that Meshive added next to workspaces you already used is left out until something is
+        created in it (then it comes last), so code that picks the first workspace keeps working. Pass
+        `include_personal=True` to list it anyway."""
+        return [Workspace.from_dict(d) for d in self._get("/workspaces", params=_workspaces_params(include_personal))]
 
     def personal_workspace(self) -> str:
-        """The id of your Personal space — the workspace that creating and listing methods use when `workspace` is
-        omitted. Every account has one; it is private to you and has no members. Looked up once per client.
-        Raises MeshiveError if the account has none (a server without Personal spaces)."""
+        """The id of your Personal space — private to you, no members, can't be renamed or deleted. Looked up once
+        per client. Raises MeshiveError if the account has none (a server without Personal spaces)."""
         if self._personal_workspace is None:
-            self._personal_workspace = _personal_of(self.list_workspaces())
+            self._personal_workspace = _personal_of(self.list_workspaces(include_personal=True))
         return self._personal_workspace
 
-    def _workspace_or_personal(self, workspace: str | None) -> str:
-        return self.personal_workspace() if workspace is None else workspace
+    def _workspace_or_default(self, workspace: str | None) -> str:
+        """`workspace`, or when it is left out the account's only workspace (MeshiveError if it has none or several)."""
+        if workspace is not None:
+            return workspace
+        if self._default_workspace is None:
+            self._default_workspace = _only_workspace(self.list_workspaces())
+        return self._default_workspace
 
     def list_pods(self, workspace: str | None = None, *, name: str | None = None) -> list[Pod]:
         """Pods in a workspace (GET /pods?workspace=).
@@ -1457,7 +1482,7 @@ class Meshive(_BaseClient):
         With `name` (a display name; case and surrounding spaces don't count) only that pod: the live pod with the
         name, else a pod with that name that is being created or whose creation failed in the last 24 hours (status
         terminated, with `creation_failure`). [] when there is none."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         if name is None or not name.strip():
             data = self._get("/pods", params={"workspace": workspace})
             return [Pod.from_dict(d) for d in data.get("pods", [])]
@@ -1605,13 +1630,13 @@ class Meshive(_BaseClient):
 
     def list_members(self, workspace: str | None = None) -> list[Member]:
         """Workspace members (GET /members?workspace=)."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         data = self._get("/members", params={"workspace": workspace})
         return [Member.from_dict(d) for d in data.get("members", [])]
 
     def list_storages(self, workspace: str | None = None) -> list[Storage]:
         """Storage (volumes) in a workspace (GET /storages?workspace=)."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         data = self._get("/storages", params={"workspace": workspace})
         return [Storage.from_dict(d) for d in data.get("storages", [])]
 
@@ -1621,7 +1646,7 @@ class Meshive(_BaseClient):
         When a pod stays in `creating` for long, see why here — image pull progress,
         asset fetch, failure diagnostics. Finished operations drop out of the list, so **an empty list means "nothing in progress"**,
         not "no failures"."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         return [Transaction.from_dict(d)
                 for d in self._get("/transactions", params={"workspace": workspace})]
 
@@ -1641,7 +1666,7 @@ class Meshive(_BaseClient):
         deleted. Like list_transactions it shows recent ones only (a create or grow for its first 3 minutes, a failed
         one for 3 minutes after it failed, a delete while it runs), so an empty list means "nothing in progress".
         Poll get_storage_transaction with an id to follow one to the end."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         try:
             data = self._get("/storage-transactions", params={"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
@@ -1762,7 +1787,7 @@ class Meshive(_BaseClient):
         a login whose server is the image's registry (400 'Registry Mismatch' otherwise). `platform` is "os/arch".
         An image that can't be read is refused with the server's title ('Image Not Found' and similar). The values
         come from whoever built the image: treat them as data."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         body = _write.image_inspect_body(image, registry_login_id=registry_login_id, platform=platform)
         try:
             data = self._send("POST", "/images/inspect", params={"workspace": _query_value(workspace, "workspace")},
@@ -1790,7 +1815,7 @@ class Meshive(_BaseClient):
         volume_mounts: [{"path", "name"}]; semantic_paths: [{"role", "path", ...}] (see TemplateSemanticPath).
         A private image needs `registry_login_id` from list_registry_logins. Duplicate env keys, ports or mount paths
         raise ValueError before anything is sent."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         body = _write.template_body(name=name, image=image, description=description, command=command, envs=envs,
                                     ports=ports, volume_mounts=volume_mounts, semantic_paths=semantic_paths,
                                     registry_login_id=_write.UNSET if registry_login_id is None else registry_login_id,
@@ -1875,7 +1900,7 @@ class Meshive(_BaseClient):
 
     def list_servings(self, workspace: str | None = None) -> list[Serving]:
         """Serverless serving deployments in a workspace (GET /servings?workspace=)."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         return [Serving.from_dict(d) for d in self._get("/servings", params={"workspace": workspace})]
 
     def get_serving(self, serving_id: int | str) -> Serving:
@@ -1885,7 +1910,7 @@ class Meshive(_BaseClient):
     def list_tasks(self, workspace: str | None = None, *, status: str | Iterable[str] | None = None,
                    limit: int = 50, offset: int = 0) -> list[Task]:
         """Serverless tasks in a workspace, newest first (GET /tasks?workspace=&status=&limit=&offset=)."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         data = self._get("/tasks", params=_tasks_params(workspace, status, limit, offset))
         return [Task.from_dict(d) for d in data]
 
@@ -1921,7 +1946,7 @@ class Meshive(_BaseClient):
         include_catalog=True; page 1 counts them in `catalog_hidden`. `pod` (a pod name, also of a deleted pod) keeps
         the assets that pod uploaded from its watched folders; an unknown pod is a NotFoundError ('Pod Not Found').
         An older server ignores these filters and returns the unfiltered list."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         data = self._get("/assets", params=_assets_params(workspace, asset_type, status, page, page_size,
                                                           collection, include_catalog, pod))
         return AssetPage.from_dict(data, namespace_name=workspace)
@@ -2010,6 +2035,7 @@ class Meshive(_BaseClient):
             data = self._send("POST", "/workspaces", json=body, idempotency_key=idempotency_key)
         except MeshiveAPIError as err:
             raise _not_supported(err, "workspace creation") from None
+        self._default_workspace = None  # the account has one more workspace: re-check what an omitted one means
         return WorkspaceCreated.from_dict(data)
 
     def estimate_workspace_update(self, workspace: str, *, name: str) -> WorkspaceUpdateEstimate:
@@ -2061,6 +2087,7 @@ class Meshive(_BaseClient):
                               idempotency_key=idempotency_key)
         except MeshiveAPIError as err:
             raise _not_supported(err, "workspace deletion") from None
+        self._default_workspace = None  # the remembered default may be the deleted workspace
         return ResourceAction.from_dict(data, resource="workspace")
 
     # --- Writes: pods (write scope) ---------------------------------------------------
@@ -2080,7 +2107,7 @@ class Meshive(_BaseClient):
         new local_volumes (breakdown "local_storage"), and `model_set` describes the model set when one is given.
         `port_locks` lists the lock each public port would get, and a lock the server can't give is refused here
         as it would be by create_pod (EndpointLockUnavailableError)."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         params = {"workspace": _query_value(workspace, "workspace")}
         body = _write.pod_body(name, template_id, gpu_model=gpu_model, gpu_count=gpu_count, gpu_vram_gb=gpu_vram_gb,
                                rental_type=rental_type, vcpu=vcpu, ram_gb=ram_gb, volumes=volumes,
@@ -2160,7 +2187,7 @@ class Meshive(_BaseClient):
         lists what was sent ({port: locked}); pass it to wait_for_new_pod to have the new pod checked.
         When the server can't lock ports (the platform has locking turned off, or the server predates it),
         EndpointLockUnavailableError is raised and nothing is created: the pod is never created open instead."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         params = {"workspace": _query_value(workspace, "workspace")}
         body = _write.pod_body(name, template_id, gpu_model=gpu_model, gpu_count=gpu_count, gpu_vram_gb=gpu_vram_gb,
                                rental_type=rental_type, vcpu=vcpu, ram_gb=ram_gb, volumes=volumes,
@@ -2507,7 +2534,7 @@ class Meshive(_BaseClient):
                          max_price_per_hour: Any = None, usage_warning: bool | None = None,
                          usage_warning_threshold: float | None = None) -> StorageEstimate:
         """Storage estimate — creates nothing. Same arguments as create_storage."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         body = _write.storage_body(name, size_gb, storage_type=storage_type, disk_type=disk_type, encrypted=encrypted,
                                    region=region, max_price_per_hour=max_price_per_hour, usage_warning=usage_warning,
                                    usage_warning_threshold=usage_warning_threshold)
@@ -2524,7 +2551,7 @@ class Meshive(_BaseClient):
         a pod: create_pod(local_volumes=...). usage_warning=True emails you when the storage fills past
         usage_warning_threshold (a fraction in (0, 1], default 0.9), as the console's usage warning does; both are
         sent only when given. disk_type and region are deprecated and ignored (storage is always NVMe)."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         body = _write.storage_body(name, size_gb, storage_type=storage_type, disk_type=disk_type, encrypted=encrypted,
                                    region=region, max_price_per_hour=max_price_per_hour, usage_warning=usage_warning,
                                    usage_warning_threshold=usage_warning_threshold)
@@ -2619,7 +2646,7 @@ class Meshive(_BaseClient):
         from one replica. `output_bucket_id` (a connected bucket,
         list_storage_credentials) is where an image or video serving stores its outputs; None = Meshive storage.
         share_idle_capacity=True turns idle-capacity sharing on: get the user's agreement to `SHARING_CONSENT` first."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         body = _write.serving_deploy_body(model_registration_id, price_cap_per_hour=price_cap_per_hour,
                                           min_replicas=min_replicas, max_replicas=max_replicas, autoscale=autoscale,
                                           max_context_tokens=max_context_tokens, share_idle_capacity=share_idle_capacity,
@@ -2779,7 +2806,7 @@ class Meshive(_BaseClient):
         Big files go up in parts. On failure the upload is cancelled. Pods and tasks then use it as an input asset.
         `progress(sent, total)` is called each time a file or part has reached storage, with the bytes stored so far
         and the bytes to upload in all; a part that is sent again after an error counts once."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         plan, kind, default_name, empty = _upload_plan(path)
         hashes = {rel: _sha256_file(local) for rel, local, _ in plan}
         session = self.start_asset_upload(
@@ -2927,7 +2954,7 @@ class Meshive(_BaseClient):
                      idempotency_key: str | None = None) -> AssetImported:
         """Register an HF repo (`owner/name` or URL), CivitAI URL or direct link as a linked asset (201, ready immediately). Bytes aren't copied, so
         there's no storage charge — Pods and tasks fetch from the source when they use it. For private/gated sources, pass the id of a token/key saved in the console."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         body = _write.asset_import_body(target, name=name, asset_type=asset_type, revision=revision, paths=paths,
                                         hf_token_id=hf_token_id, civitai_key_id=civitai_key_id)
         try:
@@ -2939,7 +2966,7 @@ class Meshive(_BaseClient):
 
     def list_civitai_keys(self, workspace: str | None = None) -> list[HfToken]:
         """The workspace's CivitAI key ids and names (GET /civitai-keys?workspace=). Keys are added in the console."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         try:
             return [HfToken.from_dict(d) for d in self._get("/civitai-keys", params={"workspace": workspace})]
         except MeshiveAPIError as err:
@@ -3017,7 +3044,7 @@ class Meshive(_BaseClient):
         """The S3-compatible buckets connected to a workspace (GET /storage-credentials?workspace=&includeDeleted=),
         by id, label, provider and bucket name, never the keys. Buckets are connected in the console. Removed
         connections are listed only with include_deleted=True. Any member can read it."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         params = _storage_credentials_params(workspace, include_deleted)
         try:
             data = self._get("/storage-credentials", params=params)
@@ -3051,7 +3078,7 @@ class Meshive(_BaseClient):
     def list_registry_logins(self, workspace: str | None = None) -> list[RegistryLogin]:
         """The container registry logins saved in a workspace (GET /registry-logins?workspace=): id, label, registry
         server and user name, never the password. They are added in the console. Any member can read it."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         try:
             data = self._get("/registry-logins", params={"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
@@ -3066,7 +3093,7 @@ class Meshive(_BaseClient):
         name) keeps files saved from that pod, `task_id` ("task_...") that task's outputs. Files of catalog-added
         assets are left out unless include_catalog=True (the first page counts them in `catalog_hidden`). Pass
         next_cursor back as `cursor` while has_more. File paths can come from what a pod wrote."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         params = _asset_files_params(workspace, view, search, pod, task_id, ingest_source, include_catalog, cursor,
                                      limit)
         try:
@@ -3207,7 +3234,7 @@ class Meshive(_BaseClient):
         """The whole open-asset catalog (GET /open-assets?workspace=): single files (`entries`, with the role to pass
         and `existing_asset_id` when the workspace has one already) and every model set. Import them as assets with
         import_open_assets; list_model_sets shows the sets one template takes."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         try:
             data = self._get("/open-assets", params={"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
@@ -3223,7 +3250,7 @@ class Meshive(_BaseClient):
         OpenAssetImport.failed); calling again retries only those. Gated Hugging Face files need `hf_token_id` of an
         account that accepted the license. Admin or billing role. The assets are hidden from list_assets unless
         include_catalog=True."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         body = _write.open_asset_import_body(entries=entries, model_set=model_set, hf_token_id=hf_token_id)
         try:
             data = self._send("POST", "/open-assets/materialize",
@@ -3341,7 +3368,7 @@ class Meshive(_BaseClient):
         folder keeps its path below it, others are stored under their last segment. `name` is required (a taken name
         gets a suffix). Admin or billing role. A key the bucket doesn't have is a NotFoundError ('Object Not Found');
         keys the bucket can't be read with are a MeshiveAPIError 400 ('Storage Credential Error')."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         segment = _int_segment(credential_id, "credential_id")
         body = _write.bucket_register_body(object_keys, name=name, asset_type=asset_type, base_prefix=base_prefix)
         try:
@@ -3362,7 +3389,7 @@ class Meshive(_BaseClient):
         register_bucket_objects, whose asset can be. The bucket's root can't be
         linked. Without `name` the server names it after the folder. Admin or billing role. An empty folder is a
         NotFoundError ('Prefix Is Empty')."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         segment = _int_segment(credential_id, "credential_id")
         body = _write.bucket_register_prefix_body(prefix, name=name, asset_type=asset_type)
         try:
@@ -3506,7 +3533,7 @@ class Meshive(_BaseClient):
 
     def list_models(self, workspace: str | None = None) -> list[ServingModel]:
         """Serving models registered by the workspace (GET /models?workspace=) — the registration id for deploy_serving."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         try:
             return [ServingModel.from_dict(d) for d in self._get("/models", params={"workspace": workspace})]
         except MeshiveAPIError as err:
@@ -3514,7 +3541,7 @@ class Meshive(_BaseClient):
 
     def list_hf_tokens(self, workspace: str | None = None) -> list[HfToken]:
         """The workspace's Hugging Face token ids and names (GET /hf-tokens?workspace=). Tokens are added in the console."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         try:
             return [HfToken.from_dict(d) for d in self._get("/hf-tokens", params={"workspace": workspace})]
         except MeshiveAPIError as err:
@@ -3522,7 +3549,7 @@ class Meshive(_BaseClient):
 
     def detect_model(self, huggingface_repo: str, *, workspace: str | None = None, hf_token_id: int | None = None) -> ModelDetection:
         """Detect whether an HF repo can be served (POST /models/detect). Creates nothing (read scope)."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         body = _write.model_body(huggingface_repo, hf_token_id=hf_token_id)
         try:
             data = self._send("POST", "/models/detect", params={"workspace": _query_value(workspace, "workspace")},
@@ -3541,7 +3568,7 @@ class Meshive(_BaseClient):
         Text models are served with vLLM, so leave `framework` out or pass "vllm"; the server refuses "sglang" with a
         400 (`MeshiveAPIError`) that says so. When the repo doesn't say what the model takes, the server answers 422
         ('Modality Required'): call again with input_modalities=["text"] or ["text", "image"]."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         body = _write.model_body(huggingface_repo, hf_token_id=hf_token_id, name=name, framework=framework,
                                  context_length=context_length, input_modalities=input_modalities)
         try:
@@ -3596,7 +3623,7 @@ class Meshive(_BaseClient):
                       max_price_per_hour: Any = None,
                       output_include: str | Iterable[str] | None = None, project: Mapping[str, Any] | None = None,
                       registry_login_id: int | None = None, output_bucket: int | str | None = None) -> TaskEstimate:
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         body = _write.task_body(name, script, image=image, template_id=template_id, requirements=requirements, env=env,
                                 secret_keys=secret_keys, args=args, gpu_model=gpu_model, gpu_count=gpu_count,
                                 gpu_vram_gb=gpu_vram_gb, cpu_preset=cpu_preset, max_duration=max_duration,
@@ -3631,7 +3658,7 @@ class Meshive(_BaseClient):
         or a bucket id from list_storage_credentials. An `input_assets` item can pick files with "paths" and
         "strip_prefix", as in create_pod.
         """
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         body = _write.task_body(name, script, image=image, template_id=template_id, requirements=requirements, env=env,
                                 secret_keys=secret_keys, args=args, gpu_model=gpu_model, gpu_count=gpu_count,
                                 gpu_vram_gb=gpu_vram_gb, cpu_preset=cpu_preset, max_duration=max_duration,
@@ -3690,7 +3717,7 @@ class Meshive(_BaseClient):
         """A workspace's inference requests, newest first (GET /inference-requests?workspace=&status=&modality=&limit=).
         `status` is one of INFERENCE_REQUEST_STATUSES, `modality` text, image, video, embedding or audio; `limit` is at
         most 200 (the server's rule). Any member can read them. Download links come only with get_inference_request."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         try:
             data = self._get("/inference-requests", _inference_requests_params(workspace, status, modality, limit))
         except MeshiveAPIError as err:
@@ -3720,7 +3747,7 @@ class Meshive(_BaseClient):
 
     def list_webhooks(self, workspace: str | None = None) -> list[WebhookEndpoint]:
         """The workspace's webhook endpoints (GET /webhooks?workspace=). Needs the admin or billing role."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         try:
             data = self._get("/webhooks", {"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
@@ -3732,7 +3759,7 @@ class Meshive(_BaseClient):
         """Events sent, or tried, to the workspace's webhook endpoints, newest first (GET
         /webhooks/deliveries?workspace=&endpointId=&requestId=&limit=), optionally of one endpoint or one inference
         request. `limit` is at most 200 (the server's rule). Needs the admin or billing role."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         params = _webhook_deliveries_params(workspace, webhook_id, request_id, limit)
         try:
             data = self._get("/webhooks/deliveries", params)
@@ -3806,7 +3833,7 @@ class Meshive(_BaseClient):
         """The workspace's inference keys (GET /inference-keys?workspace=): your own, or every key of the workspace for
         an admin or billing member. A key's value is never listed; it is shown once, by create_inference_key or
         roll_inference_key. These are not port access keys (list_access_keys) nor Meshive API keys."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         try:
             data = self._get("/inference-keys", {"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
@@ -3823,7 +3850,7 @@ class Meshive(_BaseClient):
         Not idempotent: every call creates another key, so a failed call is resent only when the server surely never
         started on it. After a timeout, check list_inference_keys before calling again, and revoke a key you can't
         use."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         body = _write.inference_key_body(name, expires_in_days)
         try:
             data = self._send("POST", "/inference-keys", params={"workspace": _query_value(workspace, "workspace")},
@@ -3909,7 +3936,7 @@ class Meshive(_BaseClient):
     def list_invites(self, workspace: str | None = None) -> list[Invite]:
         """The workspace's invitations sent in the last 24 hours (GET /invites?workspace=), newest first; older ones
         are not listed. Any member. Cancel one with cancel_invite. Inviting people is done in the console."""
-        workspace = self._workspace_or_personal(workspace)
+        workspace = self._workspace_or_default(workspace)
         try:
             data = self._get("/invites", {"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
@@ -4508,24 +4535,28 @@ class AsyncMeshive(_BaseClient):
         """Info about the owner of the current API key (GET /me)."""
         return WhoAmI.from_dict(await self._get("/me"))
 
-    async def list_workspaces(self) -> list[Workspace]:
-        """My workspaces (GET /workspaces)."""
-        return [Workspace.from_dict(d) for d in await self._get("/workspaces")]
+    async def list_workspaces(self, *, include_personal: bool = False) -> list[Workspace]:
+        """My workspaces (GET /workspaces); same rules as the sync list_workspaces."""
+        return [Workspace.from_dict(d)
+                for d in await self._get("/workspaces", params=_workspaces_params(include_personal))]
 
     async def personal_workspace(self) -> str:
-        """The id of your Personal space — the workspace that creating and listing methods use when `workspace` is
-        omitted. Every account has one; it is private to you and has no members. Looked up once per client.
-        Raises MeshiveError if the account has none (a server without Personal spaces)."""
+        """The id of your Personal space (same as the sync personal_workspace)."""
         if self._personal_workspace is None:
-            self._personal_workspace = _personal_of(await self.list_workspaces())
+            self._personal_workspace = _personal_of(await self.list_workspaces(include_personal=True))
         return self._personal_workspace
 
-    async def _aworkspace_or_personal(self, workspace: str | None) -> str:
-        return await self.personal_workspace() if workspace is None else workspace
+    async def _aworkspace_or_default(self, workspace: str | None) -> str:
+        """`workspace`, or when it is left out the account's only workspace (MeshiveError if it has none or several)."""
+        if workspace is not None:
+            return workspace
+        if self._default_workspace is None:
+            self._default_workspace = _only_workspace(await self.list_workspaces())
+        return self._default_workspace
 
     async def list_pods(self, workspace: str | None = None, *, name: str | None = None) -> list[Pod]:
         """Pods in a workspace (GET /pods?workspace=); with `name`, only that pod (same rules as the sync list_pods)."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         if name is None or not name.strip():
             data = await self._get("/pods", params={"workspace": workspace})
             return [Pod.from_dict(d) for d in data.get("pods", [])]
@@ -4640,19 +4671,19 @@ class AsyncMeshive(_BaseClient):
 
     async def list_members(self, workspace: str | None = None) -> list[Member]:
         """Workspace members (GET /members?workspace=)."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         data = await self._get("/members", params={"workspace": workspace})
         return [Member.from_dict(d) for d in data.get("members", [])]
 
     async def list_storages(self, workspace: str | None = None) -> list[Storage]:
         """Storage (volumes) in a workspace (GET /storages?workspace=)."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         data = await self._get("/storages", params={"workspace": workspace})
         return [Storage.from_dict(d) for d in data.get("storages", [])]
 
     async def list_transactions(self, workspace: str | None = None) -> list[Transaction]:
         """In-progress pod operations (GET /transactions?workspace=). Same contract as the sync client."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         data = await self._get("/transactions", params={"workspace": workspace})
         return [Transaction.from_dict(d) for d in data]
 
@@ -4669,7 +4700,7 @@ class AsyncMeshive(_BaseClient):
     async def list_storage_transactions(self, workspace: str | None = None) -> list[StorageTransaction]:
         """Storage operations of a workspace (GET /storage-transactions?workspace=). Same contract as the sync
         client."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             data = await self._get("/storage-transactions",
                                    params={"workspace": _query_value(workspace, "workspace")})
@@ -4776,7 +4807,7 @@ class AsyncMeshive(_BaseClient):
                             platform: str = "linux/amd64") -> ImageConfig:
         """Read what a container image declares (POST /images/inspect?workspace=). Creates nothing. Same contract as
         the sync client."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.image_inspect_body(image, registry_login_id=registry_login_id, platform=platform)
         try:
             data = await self._send("POST", "/images/inspect",
@@ -4792,7 +4823,7 @@ class AsyncMeshive(_BaseClient):
                               idempotency_key: str | None = None) -> TemplateSaved:
         """Create a custom pod template in a workspace (POST /templates?workspace=). Same contract as the sync
         client."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.template_body(name=name, image=image, description=description, command=command, envs=envs,
                                     ports=ports, volume_mounts=volume_mounts, semantic_paths=semantic_paths,
                                     registry_login_id=_write.UNSET if registry_login_id is None else registry_login_id,
@@ -4868,7 +4899,7 @@ class AsyncMeshive(_BaseClient):
 
     async def list_servings(self, workspace: str | None = None) -> list[Serving]:
         """Serverless serving deployments in a workspace (GET /servings?workspace=)."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         data = await self._get("/servings", params={"workspace": workspace})
         return [Serving.from_dict(d) for d in data]
 
@@ -4880,7 +4911,7 @@ class AsyncMeshive(_BaseClient):
     async def list_tasks(self, workspace: str | None = None, *, status: str | Iterable[str] | None = None,
                          limit: int = 50, offset: int = 0) -> list[Task]:
         """Serverless tasks in a workspace, newest first (GET /tasks?...)."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         data = await self._get("/tasks", params=_tasks_params(workspace, status, limit, offset))
         return [Task.from_dict(d) for d in data]
 
@@ -4912,7 +4943,7 @@ class AsyncMeshive(_BaseClient):
                           pod: str | None = None, page: int = 1, page_size: int = 20) -> AssetPage:
         """One page of workspace assets (GET /assets?...; see Meshive.list_assets). Without status,
         deleted/purged/merged are excluded."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         data = await self._get("/assets", params=_assets_params(workspace, asset_type, status, page, page_size,
                                                                 collection, include_catalog, pod))
         return AssetPage.from_dict(data, namespace_name=workspace)
@@ -4996,6 +5027,7 @@ class AsyncMeshive(_BaseClient):
             data = await self._send("POST", "/workspaces", json=body, idempotency_key=idempotency_key)
         except MeshiveAPIError as err:
             raise _not_supported(err, "workspace creation") from None
+        self._default_workspace = None  # the account has one more workspace: re-check what an omitted one means
         return WorkspaceCreated.from_dict(data)
 
     async def estimate_workspace_update(self, workspace: str, *, name: str) -> WorkspaceUpdateEstimate:
@@ -5035,6 +5067,7 @@ class AsyncMeshive(_BaseClient):
                                     idempotency_key=idempotency_key)
         except MeshiveAPIError as err:
             raise _not_supported(err, "workspace deletion") from None
+        self._default_workspace = None  # the remembered default may be the deleted workspace
         return ResourceAction.from_dict(data, resource="workspace")
 
     # --- Writes: pods (write scope) ---------------------------------------------------
@@ -5054,7 +5087,7 @@ class AsyncMeshive(_BaseClient):
         new local_volumes (breakdown "local_storage"), and `model_set` describes the model set when one is given.
         `port_locks` lists the lock each public port would get, and a lock the server can't give is refused here
         as it would be by create_pod (EndpointLockUnavailableError)."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         params = {"workspace": _query_value(workspace, "workspace")}
         body = _write.pod_body(name, template_id, gpu_model=gpu_model, gpu_count=gpu_count, gpu_vram_gb=gpu_vram_gb,
                                rental_type=rental_type, vcpu=vcpu, ram_gb=ram_gb, volumes=volumes,
@@ -5129,7 +5162,7 @@ class AsyncMeshive(_BaseClient):
         the sync create_pod: per-port "locked", the template author's choice for the template's ports,
         lock_public_ports=False for open ports, `port_locks` on the result, and EndpointLockUnavailableError
         (nothing created) when the server can't lock ports."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         params = {"workspace": _query_value(workspace, "workspace")}
         body = _write.pod_body(name, template_id, gpu_model=gpu_model, gpu_count=gpu_count, gpu_vram_gb=gpu_vram_gb,
                                rental_type=rental_type, vcpu=vcpu, ram_gb=ram_gb, volumes=volumes,
@@ -5399,7 +5432,7 @@ class AsyncMeshive(_BaseClient):
                          max_price_per_hour: Any = None, usage_warning: bool | None = None,
                          usage_warning_threshold: float | None = None) -> StorageEstimate:
         """Storage estimate — creates nothing. Same arguments as create_storage."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.storage_body(name, size_gb, storage_type=storage_type, disk_type=disk_type, encrypted=encrypted,
                                    region=region, max_price_per_hour=max_price_per_hour, usage_warning=usage_warning,
                                    usage_warning_threshold=usage_warning_threshold)
@@ -5416,7 +5449,7 @@ class AsyncMeshive(_BaseClient):
         a pod: create_pod(local_volumes=...). usage_warning=True emails you when the storage fills past
         usage_warning_threshold (a fraction in (0, 1], default 0.9), as the console's usage warning does; both are
         sent only when given. disk_type and region are deprecated and ignored (storage is always NVMe)."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.storage_body(name, size_gb, storage_type=storage_type, disk_type=disk_type, encrypted=encrypted,
                                    region=region, max_price_per_hour=max_price_per_hour, usage_warning=usage_warning,
                                    usage_warning_threshold=usage_warning_threshold)
@@ -5498,7 +5531,7 @@ class AsyncMeshive(_BaseClient):
         from one replica. `output_bucket_id` (a connected bucket,
         list_storage_credentials) is where an image or video serving stores its outputs; None = Meshive storage.
         share_idle_capacity=True turns idle-capacity sharing on: get the user's agreement to `SHARING_CONSENT` first."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.serving_deploy_body(model_registration_id, price_cap_per_hour=price_cap_per_hour,
                                           min_replicas=min_replicas, max_replicas=max_replicas, autoscale=autoscale,
                                           max_context_tokens=max_context_tokens, share_idle_capacity=share_idle_capacity,
@@ -5667,7 +5700,7 @@ class AsyncMeshive(_BaseClient):
                            paths: str | Iterable[str] | None = None, hf_token_id: int | None = None,
                            civitai_key_id: int | None = None, idempotency_key: str | None = None) -> AssetImported:
         """Register an HF repo, CivitAI URL or direct link as a linked asset (201, ready immediately)."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.asset_import_body(target, name=name, asset_type=asset_type, revision=revision, paths=paths,
                                         hf_token_id=hf_token_id, civitai_key_id=civitai_key_id)
         try:
@@ -5680,7 +5713,7 @@ class AsyncMeshive(_BaseClient):
 
     async def list_civitai_keys(self, workspace: str | None = None) -> list[HfToken]:
         """The workspace's CivitAI key ids and names (GET /civitai-keys?workspace=)."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             return [HfToken.from_dict(d) for d in await self._get("/civitai-keys", params={"workspace": workspace})]
         except MeshiveAPIError as err:
@@ -5740,7 +5773,7 @@ class AsyncMeshive(_BaseClient):
     async def list_storage_credentials(self, workspace: str | None = None, *,
                                        include_deleted: bool = False) -> list[StorageCredential]:
         """The S3-compatible buckets connected to a workspace, never the keys (see Meshive.list_storage_credentials)."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         params = _storage_credentials_params(workspace, include_deleted)
         try:
             data = await self._get("/storage-credentials", params=params)
@@ -5769,7 +5802,7 @@ class AsyncMeshive(_BaseClient):
 
     async def list_registry_logins(self, workspace: str | None = None) -> list[RegistryLogin]:
         """The container registry logins saved in a workspace, never the password (see Meshive.list_registry_logins)."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             data = await self._get("/registry-logins", params={"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
@@ -5781,7 +5814,7 @@ class AsyncMeshive(_BaseClient):
                                include_catalog: bool = False, cursor: str | None = None,
                                limit: int | None = None) -> AssetFilePage:
         """Files across the workspace's assets, like the console's file views (see Meshive.list_asset_files)."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         params = _asset_files_params(workspace, view, search, pod, task_id, ingest_source, include_catalog, cursor,
                                      limit)
         try:
@@ -5869,7 +5902,7 @@ class AsyncMeshive(_BaseClient):
 
     async def list_open_assets(self, workspace: str | None = None) -> OpenAssetCatalog:
         """The whole open-asset catalog: single files and every model set (see Meshive.list_open_assets)."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             data = await self._get("/open-assets", params={"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
@@ -5880,7 +5913,7 @@ class AsyncMeshive(_BaseClient):
                                  model_set: str | None = None, hf_token_id: int | None = None,
                                  idempotency_key: str | None = None) -> OpenAssetImport:
         """Make catalog entries or a whole model set linked assets of the workspace (see Meshive.import_open_assets)."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.open_asset_import_body(entries=entries, model_set=model_set, hf_token_id=hf_token_id)
         try:
             data = await self._send("POST", "/open-assets/materialize",
@@ -5968,7 +6001,7 @@ class AsyncMeshive(_BaseClient):
                                       name: str, asset_type: str | None = None, base_prefix: str | None = None,
                                       idempotency_key: str | None = None) -> BucketAssetRegistered:
         """Register objects of a connected bucket as one new asset (see Meshive.register_bucket_objects)."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         segment = _int_segment(credential_id, "credential_id")
         body = _write.bucket_register_body(object_keys, name=name, asset_type=asset_type, base_prefix=base_prefix)
         try:
@@ -5983,7 +6016,7 @@ class AsyncMeshive(_BaseClient):
                                      name: str | None = None, asset_type: str | None = None,
                                      idempotency_key: str | None = None) -> BucketAssetRegistered:
         """Link a folder of a connected bucket as one reference asset (see Meshive.register_bucket_prefix)."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         segment = _int_segment(credential_id, "credential_id")
         body = _write.bucket_register_prefix_body(prefix, name=name, asset_type=asset_type)
         try:
@@ -6106,7 +6139,7 @@ class AsyncMeshive(_BaseClient):
 
     async def list_models(self, workspace: str | None = None) -> list[ServingModel]:
         """Serving models registered by the workspace (GET /models?workspace=)."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             return [ServingModel.from_dict(d) for d in await self._get("/models", params={"workspace": workspace})]
         except MeshiveAPIError as err:
@@ -6114,7 +6147,7 @@ class AsyncMeshive(_BaseClient):
 
     async def list_hf_tokens(self, workspace: str | None = None) -> list[HfToken]:
         """The workspace's Hugging Face token ids and names (GET /hf-tokens?workspace=)."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             return [HfToken.from_dict(d) for d in await self._get("/hf-tokens", params={"workspace": workspace})]
         except MeshiveAPIError as err:
@@ -6123,7 +6156,7 @@ class AsyncMeshive(_BaseClient):
     async def detect_model(self, huggingface_repo: str, *, workspace: str | None = None,
                            hf_token_id: int | None = None) -> ModelDetection:
         """Detect whether an HF repo can be served (POST /models/detect)."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.model_body(huggingface_repo, hf_token_id=hf_token_id)
         try:
             data = await self._send("POST", "/models/detect",
@@ -6142,7 +6175,7 @@ class AsyncMeshive(_BaseClient):
         Text models are served with vLLM, so leave `framework` out or pass "vllm"; the server refuses "sglang" with a
         400 (`MeshiveAPIError`) that says so. When the repo doesn't say what the model takes, the server answers 422
         ('Modality Required'): call again with input_modalities=["text"] or ["text", "image"]."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.model_body(huggingface_repo, hf_token_id=hf_token_id, name=name, framework=framework,
                                  context_length=context_length, input_modalities=input_modalities)
         try:
@@ -6197,7 +6230,7 @@ class AsyncMeshive(_BaseClient):
                       max_price_per_hour: Any = None,
                       output_include: str | Iterable[str] | None = None, project: Mapping[str, Any] | None = None,
                       registry_login_id: int | None = None, output_bucket: int | str | None = None) -> TaskEstimate:
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.task_body(name, script, image=image, template_id=template_id, requirements=requirements, env=env,
                                 secret_keys=secret_keys, args=args, gpu_model=gpu_model, gpu_count=gpu_count,
                                 gpu_vram_gb=gpu_vram_gb, cpu_preset=cpu_preset, max_duration=max_duration,
@@ -6232,7 +6265,7 @@ class AsyncMeshive(_BaseClient):
         or a bucket id from list_storage_credentials. An `input_assets` item can pick files with "paths" and
         "strip_prefix", as in create_pod.
         """
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.task_body(name, script, image=image, template_id=template_id, requirements=requirements, env=env,
                                 secret_keys=secret_keys, args=args, gpu_model=gpu_model, gpu_count=gpu_count,
                                 gpu_vram_gb=gpu_vram_gb, cpu_preset=cpu_preset, max_duration=max_duration,
@@ -6291,7 +6324,7 @@ class AsyncMeshive(_BaseClient):
         """A workspace's inference requests, newest first (GET /inference-requests?workspace=&status=&modality=&limit=).
         `status` is one of INFERENCE_REQUEST_STATUSES, `modality` text, image, video, embedding or audio; `limit` is at
         most 200 (the server's rule). Any member can read them. Download links come only with get_inference_request."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             params = _inference_requests_params(workspace, status, modality, limit)
             data = await self._get("/inference-requests", params)
@@ -6323,7 +6356,7 @@ class AsyncMeshive(_BaseClient):
 
     async def list_webhooks(self, workspace: str | None = None) -> list[WebhookEndpoint]:
         """The workspace's webhook endpoints (GET /webhooks?workspace=). Needs the admin or billing role."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             data = await self._get("/webhooks", {"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
@@ -6335,7 +6368,7 @@ class AsyncMeshive(_BaseClient):
         """Events sent, or tried, to the workspace's webhook endpoints, newest first (GET
         /webhooks/deliveries?workspace=&endpointId=&requestId=&limit=), optionally of one endpoint or one inference
         request. `limit` is at most 200 (the server's rule). Needs the admin or billing role."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         params = _webhook_deliveries_params(workspace, webhook_id, request_id, limit)
         try:
             data = await self._get("/webhooks/deliveries", params)
@@ -6408,7 +6441,7 @@ class AsyncMeshive(_BaseClient):
         """The workspace's inference keys (GET /inference-keys?workspace=): your own, or every key of the workspace for
         an admin or billing member. A key's value is never listed; it is shown once, by create_inference_key or
         roll_inference_key. These are not port access keys (list_access_keys) nor Meshive API keys."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             data = await self._get("/inference-keys", {"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
@@ -6425,7 +6458,7 @@ class AsyncMeshive(_BaseClient):
         Not idempotent: every call creates another key, so a failed call is resent only when the server surely never
         started on it. After a timeout, check list_inference_keys before calling again, and revoke a key you can't
         use."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.inference_key_body(name, expires_in_days)
         try:
             data = await self._send("POST", "/inference-keys",
@@ -6511,7 +6544,7 @@ class AsyncMeshive(_BaseClient):
     async def list_invites(self, workspace: str | None = None) -> list[Invite]:
         """The workspace's invitations sent in the last 24 hours (GET /invites?workspace=), newest first; older ones
         are not listed. Any member. Cancel one with cancel_invite. Inviting people is done in the console."""
-        workspace = await self._aworkspace_or_personal(workspace)
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             data = await self._get("/invites", {"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:

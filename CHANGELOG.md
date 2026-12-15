@@ -14,8 +14,8 @@ pip install -U meshive
 
 ## Unreleased
 
-Workspace secrets: values saved once in a workspace that a pod, task or custom template uses by name. Code written
-for 1.13 keeps running.
+Workspace secrets: values saved once in a workspace that a pod, task or custom template uses by name. Flexible
+storage size: storage that grows as it fills. Code written for 1.13 keeps running.
 
 ### Added
 
@@ -36,6 +36,26 @@ for 1.13 keeps running.
   `HfToken.used_by_env` and `HfToken.used_by_models` count what points at a token.
 - **`Serving.scale_up_block_reason` can be `"hf_token_missing"`**: the saved Hugging Face token the model was
   registered with was deleted, so no new replica can start until the model is registered again with another token.
+- **Flexible storage size.** `create_storage(name, size_mode="flexible", max_size_gb=200)` creates storage that
+  starts at 10 GiB, grows as it fills and is billed at its current size; leave out `size_gb`, and leave
+  `max_size_gb` out (or None) for no max size. `update_storage(..., size_mode="flexible" | "fixed")` switches an
+  existing storage either way without changing its size, and `max_size_gb` changes the max size (None removes it;
+  leaving it out keeps it). A pod's new local storage takes the same `size_mode` and `max_size_gb` in
+  `local_volumes`, plus `delete_with_pod`, which the console uses to suggest deleting that storage with the pod.
+  Where the server doesn't offer flexible storage, it answers 400 with `code` `flexible_size_unavailable`.
+- **Size fields.** `Storage.size_mode`, `Storage.max_size_gb` and `Storage.delete_with_pod`, the same on
+  `PodStorage`, and `StorageEstimate.size_mode` / `flexible_max_size_gb` (also on `StorageUpdateEstimate`).
+  `StorageEstimate.max_size_gb` still means the largest size a storage node can take now.
+- **CLI.** `meshive storage-create <workspace> <name> --flexible [--max-size 200]`,
+  `meshive storage-update <workspace> <storage> --flexible | --fixed [--max-size N | --no-max-size]`, and
+  `--local-volume NAME:/PATH:flexible[/MAX_GB]`. `meshive storages` marks flexible storage `(flex)` and
+  `meshive storage` shows its size mode.
+
+### Changed
+
+- **The usage warning is on by default for new storage** (at 90% full), on servers that turn it on by default;
+  `usage_warning=False` (CLI: `storage-create --no-usage-warning`) turns it off. Flexible storage gets an email when
+  it can't grow instead.
 
 ## v1.13.0
 

@@ -130,20 +130,37 @@ def _parse_volumes(values: list[str] | None) -> list[tuple[str, str]]:
     return out
 
 
+def _local_volume_size(text: str) -> dict[str, Any] | None:
+    """SIZE_GB → {"size_gb"}; "flexible" or "flexible/MAX_GB" → a flexible volume (starts small, grows as it fills,
+    up to MAX_GB when given). None when it is neither."""
+    text = text.strip()
+    mode, sep, max_text = text.partition("/")
+    if mode.lower() == "flexible":
+        if not sep:
+            return {"size_mode": "flexible"}
+        try:
+            return {"size_mode": "flexible", "max_size_gb": int(max_text)}
+        except ValueError:
+            return None
+    try:
+        return {"size_gb": int(text)}
+    except ValueError:
+        return None
+
+
 def _parse_local_volumes(values: list[str] | None) -> list[dict[str, Any]]:
-    """NAME:/PATH:SIZE_GB[:encrypted] — new local storage created with the pod. Limits (such as the minimum size) are the server's."""
+    """NAME:/PATH:SIZE_GB[:encrypted] — new local storage created with the pod. SIZE_GB may be "flexible" (starts
+    small and grows as it fills) or "flexible/MAX_GB". Limits (such as the minimum size) are the server's."""
     out = []
     for item in values or []:
         parts = item.split(":")
         flag = parts[3].strip().lower() if len(parts) == 4 else ""
         valid = len(parts) in (3, 4) and parts[0].strip() and parts[1].startswith("/") and flag in ("", "encrypted")
-        try:
-            size = int(parts[2]) if valid else None
-        except ValueError:
-            size = None
+        size = _local_volume_size(parts[2]) if valid else None
         if size is None:
-            raise ValueError(f"--local-volume expects NAME:/PATH:SIZE_GB[:encrypted], got {item!r}")
-        entry: dict[str, Any] = {"name": parts[0].strip(), "mount_path": parts[1], "size_gb": size}
+            raise ValueError(f"--local-volume expects NAME:/PATH:SIZE_GB[:encrypted] (SIZE_GB may be flexible or "
+                             f"flexible/MAX_GB), got {item!r}")
+        entry: dict[str, Any] = {"name": parts[0].strip(), "mount_path": parts[1], **size}
         if flag:
             entry["encrypted"] = True
         out.append(entry)
@@ -350,7 +367,11 @@ def _volume_cell(volume: dict[str, Any]) -> str:
     """An attached storage as 'pv→/mount'; a local volume created with the pod as 'name (new local, 20 GiB)→/mount'."""
     if volume.get("new"):
         extra = ", encrypted" if volume.get("encrypted") else ""
-        return f"{volume.get('name')} (new local, {volume.get('size_gb')} GiB{extra})→{volume.get('mount_path')}"
+        size = f"{volume.get('size_gb')} GiB"
+        if volume.get("size_mode") == "flexible":
+            cap = volume.get("flexible_max_size_gb")
+            size += f", flexible up to {cap} GiB" if cap else ", flexible"
+        return f"{volume.get('name')} (new local, {size}{extra})→{volume.get('mount_path')}"
     if not volume.get("storage"):      # an edit's new local volume has no storage id yet
         return f"{volume.get('name') or '-'} (new local)→{volume.get('mount_path')}"
     return f"{volume.get('storage')}→{volume.get('mount_path')}"
@@ -1082,10 +1103,18 @@ def _pod_action(method: str, needs_confirm: bool, question: str):
 # Storage / serving / tasks
 # =============================================================================
 
+def _flexible_size_cell(start_gb: Any, cap_gb: int | None) -> str:
+    cap = f"up to {cap_gb} GiB" if cap_gb else "no max size"
+    return f"starts at {start_gb} GiB, grows as it fills ({cap}), billed at its current size"
+
+
 def _print_storage_estimate(est: StorageEstimate, color: bool) -> None:
-    _kv([("estimate", fmt.paint(f"{fmt.money_hourly(est.price_per_hour)}/hr", "green", color)),
-         ("per GiB·month", fmt.money(est.price_per_gb_month)), ("size", f"{est.size_gb} GiB"),
-         ("type", f"{est.storage_type} / {est.disk_type}"), ("max size", f"{est.max_size_gb} GiB")])
+    flexible = est.size_mode == "flexible"
+    size = _flexible_size_cell(est.size_gb, est.flexible_max_size_gb) if flexible else f"{est.size_gb} GiB"
+    _kv([("estimate", fmt.paint(f"{fmt.money_hourly(est.price_per_hour)}/hr" + (" to start" if flexible else ""),
+                                "green", color)),
+         ("per GiB·month", fmt.money(est.price_per_gb_month)), ("size", size),
+         ("type", f"{est.storage_type} / {est.disk_type}"), ("node space", f"{est.max_size_gb} GiB")])
     print(fmt.paint(est.note, "dim", color))
 
 
@@ -1093,16 +1122,32 @@ def cmd_storage_create(client: Meshive, args: argparse.Namespace, output: str, c
     # --disk and --region are accepted but not passed on: the server ignores both (storage is always NVMe).
     _deprecated_flag("--disk", args.disk, "storage is always NVMe")
     _deprecated_flag("--region", args.region, "storage is created without a region")
+    if args.flexible == (args.size is not None):
+        print("Error: pass either --size GiB or --flexible.", file=sys.stderr)
+        return 2
+    if args.max_size is not None and not args.flexible:
+        print("Error: --max-size applies only with --flexible.", file=sys.stderr)
+        return 2
     kwargs = dict(storage_type=args.type, encrypted=args.encrypted, max_price_per_hour=args.max_price,
                   **_usage_warning(args.usage_warning))
+    if args.no_usage_warning:
+        kwargs["usage_warning"] = False
+    if args.flexible:
+        kwargs.update(size_mode="flexible", max_size_gb=args.max_size)
     estimate = client.estimate_storage(args.name, args.size, workspace=args.workspace, **kwargs)
     if args.estimate:
         _emit_estimate(output, estimate, lambda: _print_storage_estimate(estimate, color))
         return 0
     if output == "table":
         _print_storage_estimate(estimate, color)
-    if not _confirm(args, f"Create {args.size} GiB {estimate.storage_type} storage '{args.name}' "
-                          f"at {fmt.money_hourly(estimate.price_per_hour)}/hr?"):
+    if args.flexible:
+        question = (f"Create flexible {estimate.storage_type} storage '{args.name}' starting at {estimate.size_gb} GiB "
+                    f"({fmt.money_hourly(estimate.price_per_hour)}/hr to start; billed at its current size as it "
+                    "grows)?")
+    else:
+        question = (f"Create {args.size} GiB {estimate.storage_type} storage '{args.name}' "
+                    f"at {fmt.money_hourly(estimate.price_per_hour)}/hr?")
+    if not _confirm(args, question):
         return 2
     created = client.create_storage(args.name, args.size, workspace=args.workspace, **kwargs)
     _emit(output, created.raw, [str(created.transaction_id)], lambda: _kv([
@@ -1139,6 +1184,9 @@ def _print_storage_update_estimate(est: StorageUpdateEstimate, color: bool) -> N
     size = f"{est.size_gb} GiB" if est.size_gb is not None else "-"
     if est.current_size_gb is not None and est.current_size_gb != est.size_gb:
         size += f" (now {est.current_size_gb} GiB)"
+    if est.size_mode == "flexible":
+        size += ", grows as it fills (" + (f"up to {est.flexible_max_size_gb} GiB" if est.flexible_max_size_gb
+                                            else "no max size") + ")"
     _kv([("estimate", fmt.paint(_price_change(est.price_per_hour, est.current_price_per_hour), "green", color)),
          ("storage", f"{est.name} ({est.pv_name})" if est.name else est.pv_name or "-"), ("size", size),
          ("usage warning", _usage_warning_cell(est.usage_warning, est.usage_warning_threshold))])
@@ -1152,6 +1200,14 @@ def _storage_update_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         kwargs["name"] = args.name
     if args.size is not None:
         kwargs["size_gb"] = args.size
+    if args.flexible:
+        kwargs["size_mode"] = "flexible"
+    elif args.fixed:
+        kwargs["size_mode"] = "fixed"
+    if args.max_size is not None:
+        kwargs["max_size_gb"] = args.max_size
+    elif args.no_max_size:
+        kwargs["max_size_gb"] = None
     if args.no_usage_warning:
         kwargs["usage_warning"] = False
     else:
@@ -1162,7 +1218,8 @@ def _storage_update_kwargs(args: argparse.Namespace) -> dict[str, Any]:
 def cmd_storage_update(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
     kwargs = _storage_update_kwargs(args)
     if not kwargs:
-        print("Error: nothing to change. Pass --name, --size, --usage-warning or --no-usage-warning.", file=sys.stderr)
+        print("Error: nothing to change. Pass --name, --size, --flexible, --fixed, --max-size, --no-max-size, "
+              "--usage-warning or --no-usage-warning.", file=sys.stderr)
         return 2
     estimate = client.estimate_storage_update(args.storage_name, args.workspace, **kwargs)
     if args.estimate:
@@ -2568,15 +2625,22 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     _yes(p)
     p = sub.add_parser("storage-create", parents=[common], help="Create a storage volume (shows the estimate first).")
     p.add_argument("workspace"); p.add_argument("name", help="Storage name (label).")
-    p.add_argument("--size", type=int, required=True, metavar="GiB", help="Size in GiB (at least 10).")
+    p.add_argument("--size", type=int, default=None, metavar="GiB", help="Size in GiB (at least 10).")
+    p.add_argument("--flexible", action="store_true",
+                   help="Instead of --size: start small (10 GiB), grow as it fills and bill at the current size.")
+    p.add_argument("--max-size", type=int, default=None, metavar="GiB",
+                   help="With --flexible: the most it may grow to (default: no max size).")
     p.add_argument("--type", default="nfs", metavar="TYPE",
                    help="Storage type (default: nfs, network storage). Local storage is created together with a pod: "
                         "`meshive pod-create --local-volume`.")
     p.add_argument("--disk", default=None, metavar="TYPE", help="Deprecated and ignored; storage is always NVMe.")
     p.add_argument("--encrypted", action="store_true", help="At-rest encryption.")
-    p.add_argument("--usage-warning", nargs="?", const=True, default=None, metavar="PERCENT",
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--usage-warning", nargs="?", const=True, default=None, metavar="PERCENT",
                    help="Email a warning when the storage is more than PERCENT full (1-100; default 90), like the "
-                        "console's usage warning. E.g. --usage-warning, or --usage-warning 80.")
+                        "console's usage warning. Servers that turn it on by default do so at 90%%. "
+                        "E.g. --usage-warning 80.")
+    g.add_argument("--no-usage-warning", action="store_true", help="Create it with the usage warning off.")
     p.add_argument("--region", default=None, metavar="CODE", help="Deprecated and ignored.")
     p.add_argument("--max-price", default=None, metavar="USD", help="Cap this volume's final initial USD/hour rate.")
     p.add_argument("--estimate", action="store_true", help="Only show the estimate; create nothing.")
@@ -2585,11 +2649,20 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     p.add_argument("workspace"); p.add_argument("storage_name", help="Storage ID (pv name).")
     _yes(p)
     p = sub.add_parser("storage-update", parents=[common],
-                       help="Rename a storage, grow it, or change its usage warning (shows the new price first).")
+                       help="Rename a storage, grow it, switch it between fixed and flexible size, or change its "
+                            "usage warning (shows the new price first).")
     p.add_argument("workspace", help="Workspace ID (namespace name).")
     p.add_argument("storage_name", help="Storage ID (pv name).")
     p.add_argument("--name", default=None, help="New name (label).")
     p.add_argument("--size", type=int, default=None, metavar="GiB", help="New size in GiB (storage can only grow).")
+    m = p.add_mutually_exclusive_group()
+    m.add_argument("--flexible", action="store_true",
+                   help="Let it grow as it fills from now on (billed at its current size).")
+    m.add_argument("--fixed", action="store_true", help="Stop growing; keep the size it has now.")
+    c = p.add_mutually_exclusive_group()
+    c.add_argument("--max-size", type=int, default=None, metavar="GiB",
+                   help="A flexible storage's max size (at least its current size).")
+    c.add_argument("--no-max-size", action="store_true", help="Remove a flexible storage's max size.")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--usage-warning", nargs="?", const=True, default=None, metavar="PERCENT",
                    help="Email a warning when the storage is more than PERCENT full (1-100; default 90).")

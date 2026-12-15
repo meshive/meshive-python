@@ -822,7 +822,8 @@ def _print_storages(storages: list[Storage], color: bool) -> None:
     for s in storages:
         rows.append([
             s.user_alias or "-", s.pv_name, s.storage_type or "-", fmt.status_cell(s.status),
-            fmt.gib(s.total_size), fmt.usage(s.usage_rate), fmt.money_hourly(s.price_per_hour),
+            fmt.gib(s.total_size) + (" (flex)" if s.size_mode == "flexible" else ""), fmt.usage(s.usage_rate),
+            fmt.money_hourly(s.price_per_hour),
             str(len(s.linked_pods)), fmt.relative_time(s.created_at),
         ])
         colors.append([None, None, None, fmt.status_color(s.status), None, None, None, None, "dim"])
@@ -845,6 +846,11 @@ def _print_storage(s: Storage, color: bool) -> None:
     print(f"type:      {fmt.clean(s.storage_type or '-')}")
     print(f"status:    {fmt.paint(fmt.clean(fmt.status_cell(s.status)), fmt.status_color(s.status), color)}")
     print(f"size:      {fmt.gib(s.total_size)}, {fmt.usage(s.usage_rate)} used ({fmt.gib(s.available_size)} free)")
+    if s.size_mode == "flexible":
+        cap = f"up to {s.max_size_gb} GiB" if s.max_size_gb else "no max size"
+        print(f"size mode: flexible — grows as it fills ({cap}), billed at its current size")
+    else:
+        print("size mode: fixed")
     print(f"price/hr:  {fmt.money_hourly(s.price_per_hour)}")
     pod_labels = ([p.user_alias or p.pod_name for p in s.linked_pod_details]
                   if s.linked_pod_details else s.linked_pods)

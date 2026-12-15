@@ -2532,32 +2532,39 @@ class Meshive(_BaseClient):
 
     # --- Writes: storage ---------------------------------------------------------------
 
-    def estimate_storage(self, name: str, size_gb: int, *, workspace: str | None = None, storage_type: str = "nfs",
+    def estimate_storage(self, name: str, size_gb: int | None = None, *, workspace: str | None = None, storage_type: str = "nfs",
                          disk_type: str = "NVMe", encrypted: bool = False, region: str | None = None,
                          max_price_per_hour: Any = None, usage_warning: bool | None = None,
-                         usage_warning_threshold: float | None = None) -> StorageEstimate:
+                         usage_warning_threshold: float | None = None, size_mode: str | None = None,
+                         max_size_gb: int | None = None) -> StorageEstimate:
         """Storage estimate — creates nothing. Same arguments as create_storage."""
         workspace = self._workspace_or_default(workspace)
         body = _write.storage_body(name, size_gb, storage_type=storage_type, disk_type=disk_type, encrypted=encrypted,
                                    region=region, max_price_per_hour=max_price_per_hour, usage_warning=usage_warning,
-                                   usage_warning_threshold=usage_warning_threshold)
+                                   usage_warning_threshold=usage_warning_threshold, size_mode=size_mode,
+                                   max_size_gb=max_size_gb)
         return StorageEstimate.from_dict(self._send("POST", "/storages/estimate",
                                                      params={"workspace": _query_value(workspace, "workspace")}, json=body))
 
-    def create_storage(self, name: str, size_gb: int, *, workspace: str | None = None, storage_type: str = "nfs",
+    def create_storage(self, name: str, size_gb: int | None = None, *, workspace: str | None = None, storage_type: str = "nfs",
                        disk_type: str = "NVMe", encrypted: bool = False, region: str | None = None,
                        max_price_per_hour: Any = None, idempotency_key: str | None = None,
                        usage_warning: bool | None = None,
-                       usage_warning_threshold: float | None = None) -> StorageCreated:
+                       usage_warning_threshold: float | None = None, size_mode: str | None = None,
+                       max_size_gb: int | None = None) -> StorageCreated:
         """Create network storage (PV) (202). Billed hourly by capacity while it exists; the server's minimum size is
         10 GiB. Local storage can't be created on its own (the server refuses storage_type "hostPath"); create it with
         a pod: create_pod(local_volumes=...). usage_warning=True emails you when the storage fills past
         usage_warning_threshold (a fraction in (0, 1], default 0.9), as the console's usage warning does; both are
-        sent only when given. disk_type and region are deprecated and ignored (storage is always NVMe)."""
+        sent only when given. disk_type and region are deprecated and ignored (storage is always NVMe).
+        size_mode="flexible" creates a storage that starts small (10 GiB), grows as it fills and is billed at its
+        current size: leave size_gb out, and set max_size_gb (GiB) to cap it or leave it None for no max. Where
+        flexible storage isn't offered, the server answers 400 (raw["detail"]["code"] == "flexible_size_unavailable")."""
         workspace = self._workspace_or_default(workspace)
         body = _write.storage_body(name, size_gb, storage_type=storage_type, disk_type=disk_type, encrypted=encrypted,
                                    region=region, max_price_per_hour=max_price_per_hour, usage_warning=usage_warning,
-                                   usage_warning_threshold=usage_warning_threshold)
+                                   usage_warning_threshold=usage_warning_threshold, size_mode=size_mode,
+                                   max_size_gb=max_size_gb)
         return StorageCreated.from_dict(self._send("POST", "/storages", params={"workspace": _query_value(workspace, "workspace")},
                                                     json=body, idempotency_key=idempotency_key))
 
@@ -2569,11 +2576,13 @@ class Meshive(_BaseClient):
 
     def estimate_storage_update(self, pv_name: str, workspace: str, *, name: str | None = None,
                                 size_gb: int | None = None, usage_warning: bool | None = None,
-                                usage_warning_threshold: float | None = None) -> StorageUpdateEstimate:
+                                usage_warning_threshold: float | None = None, size_mode: str | None = None,
+                                max_size_gb: Any = _write.UNSET) -> StorageUpdateEstimate:
         """What update_storage would do — the new size, price and usage warning next to the current ones. Changes
         nothing (read scope is enough). Same arguments as update_storage."""
         body = _write.storage_update_body(name=name, size_gb=size_gb, usage_warning=usage_warning,
-                                          usage_warning_threshold=usage_warning_threshold)
+                                          usage_warning_threshold=usage_warning_threshold, size_mode=size_mode,
+                                          max_size_gb=max_size_gb)
         try:
             data = self._send("POST", f"/storages/{_path_segment(pv_name, 'pv_name')}/estimate",
                               params={"workspace": _query_value(workspace, "workspace")}, json=body)
@@ -2583,15 +2592,22 @@ class Meshive(_BaseClient):
 
     def update_storage(self, pv_name: str, workspace: str, *, name: str | None = None,
                        size_gb: int | None = None, usage_warning: bool | None = None,
-                       usage_warning_threshold: float | None = None,
+                       usage_warning_threshold: float | None = None, size_mode: str | None = None,
+                       max_size_gb: Any = _write.UNSET,
                        idempotency_key: str | None = None) -> StorageUpdated:
         """Change a storage as the console does (202 accepted). Only what you pass changes: name renames it, size_gb
         grows it (GiB; storage can't shrink — 400 'Storage Cannot Shrink', raw["detail"]["currentSizeGb"]), and
         usage_warning / usage_warning_threshold turn its usage warning on or off as in create_storage. Growing is
         billed at the new size; check with estimate_storage_update first. A rename or a warning change alone is
-        applied at once, and transaction_id is then None (or the id of an earlier operation)."""
+        applied at once, and transaction_id is then None (or the id of an earlier operation).
+        size_mode switches between "fixed" and "flexible" (applied at once, the size doesn't change); a flexible
+        storage grows by itself, so size_gb is refused for it (400, raw["detail"]["code"] == "flexible_size_set").
+        max_size_gb sets a flexible storage's max size in GiB, at least its current size; None removes the max.
+        Leaving it out keeps the current one. On fixed storage a max size is refused (400, code
+        "max_size_needs_flexible"): pass size_mode="flexible" with it."""
         body = _write.storage_update_body(name=name, size_gb=size_gb, usage_warning=usage_warning,
-                                          usage_warning_threshold=usage_warning_threshold)
+                                          usage_warning_threshold=usage_warning_threshold, size_mode=size_mode,
+                                          max_size_gb=max_size_gb)
         try:
             data = self._send("PATCH", f"/storages/{_path_segment(pv_name, 'pv_name')}",
                               params={"workspace": _query_value(workspace, "workspace")}, json=body,
@@ -5474,32 +5490,39 @@ class AsyncMeshive(_BaseClient):
 
     # --- Writes: storage ---------------------------------------------------------------
 
-    async def estimate_storage(self, name: str, size_gb: int, *, workspace: str | None = None, storage_type: str = "nfs",
+    async def estimate_storage(self, name: str, size_gb: int | None = None, *, workspace: str | None = None, storage_type: str = "nfs",
                          disk_type: str = "NVMe", encrypted: bool = False, region: str | None = None,
                          max_price_per_hour: Any = None, usage_warning: bool | None = None,
-                         usage_warning_threshold: float | None = None) -> StorageEstimate:
+                         usage_warning_threshold: float | None = None, size_mode: str | None = None,
+                         max_size_gb: int | None = None) -> StorageEstimate:
         """Storage estimate — creates nothing. Same arguments as create_storage."""
         workspace = await self._aworkspace_or_default(workspace)
         body = _write.storage_body(name, size_gb, storage_type=storage_type, disk_type=disk_type, encrypted=encrypted,
                                    region=region, max_price_per_hour=max_price_per_hour, usage_warning=usage_warning,
-                                   usage_warning_threshold=usage_warning_threshold)
+                                   usage_warning_threshold=usage_warning_threshold, size_mode=size_mode,
+                                   max_size_gb=max_size_gb)
         return StorageEstimate.from_dict(await self._send("POST", "/storages/estimate",
                                                      params={"workspace": _query_value(workspace, "workspace")}, json=body))
 
-    async def create_storage(self, name: str, size_gb: int, *, workspace: str | None = None, storage_type: str = "nfs",
+    async def create_storage(self, name: str, size_gb: int | None = None, *, workspace: str | None = None, storage_type: str = "nfs",
                        disk_type: str = "NVMe", encrypted: bool = False, region: str | None = None,
                        max_price_per_hour: Any = None, idempotency_key: str | None = None,
                        usage_warning: bool | None = None,
-                       usage_warning_threshold: float | None = None) -> StorageCreated:
+                       usage_warning_threshold: float | None = None, size_mode: str | None = None,
+                       max_size_gb: int | None = None) -> StorageCreated:
         """Create network storage (PV) (202). Billed hourly by capacity while it exists; the server's minimum size is
         10 GiB. Local storage can't be created on its own (the server refuses storage_type "hostPath"); create it with
         a pod: create_pod(local_volumes=...). usage_warning=True emails you when the storage fills past
         usage_warning_threshold (a fraction in (0, 1], default 0.9), as the console's usage warning does; both are
-        sent only when given. disk_type and region are deprecated and ignored (storage is always NVMe)."""
+        sent only when given. disk_type and region are deprecated and ignored (storage is always NVMe).
+        size_mode="flexible" creates a storage that starts small (10 GiB), grows as it fills and is billed at its
+        current size: leave size_gb out, and set max_size_gb (GiB) to cap it or leave it None for no max. Where
+        flexible storage isn't offered, the server answers 400 (raw["detail"]["code"] == "flexible_size_unavailable")."""
         workspace = await self._aworkspace_or_default(workspace)
         body = _write.storage_body(name, size_gb, storage_type=storage_type, disk_type=disk_type, encrypted=encrypted,
                                    region=region, max_price_per_hour=max_price_per_hour, usage_warning=usage_warning,
-                                   usage_warning_threshold=usage_warning_threshold)
+                                   usage_warning_threshold=usage_warning_threshold, size_mode=size_mode,
+                                   max_size_gb=max_size_gb)
         return StorageCreated.from_dict(await self._send("POST", "/storages", params={"workspace": _query_value(workspace, "workspace")},
                                                     json=body, idempotency_key=idempotency_key))
 
@@ -5511,10 +5534,12 @@ class AsyncMeshive(_BaseClient):
 
     async def estimate_storage_update(self, pv_name: str, workspace: str, *, name: str | None = None,
                                       size_gb: int | None = None, usage_warning: bool | None = None,
-                                      usage_warning_threshold: float | None = None) -> StorageUpdateEstimate:
+                                      usage_warning_threshold: float | None = None, size_mode: str | None = None,
+                                      max_size_gb: Any = _write.UNSET) -> StorageUpdateEstimate:
         """What update_storage would change and cost (POST /storages/{pv}/estimate). Same contract as the sync client."""
         body = _write.storage_update_body(name=name, size_gb=size_gb, usage_warning=usage_warning,
-                                          usage_warning_threshold=usage_warning_threshold)
+                                          usage_warning_threshold=usage_warning_threshold, size_mode=size_mode,
+                                          max_size_gb=max_size_gb)
         try:
             data = await self._send("POST", f"/storages/{_path_segment(pv_name, 'pv_name')}/estimate",
                               params={"workspace": _query_value(workspace, "workspace")}, json=body)
@@ -5524,11 +5549,13 @@ class AsyncMeshive(_BaseClient):
 
     async def update_storage(self, pv_name: str, workspace: str, *, name: str | None = None,
                              size_gb: int | None = None, usage_warning: bool | None = None,
-                             usage_warning_threshold: float | None = None,
+                             usage_warning_threshold: float | None = None, size_mode: str | None = None,
+                             max_size_gb: Any = _write.UNSET,
                              idempotency_key: str | None = None) -> StorageUpdated:
         """Change a storage (PATCH /storages/{pv}, 202). Same contract as the sync client."""
         body = _write.storage_update_body(name=name, size_gb=size_gb, usage_warning=usage_warning,
-                                          usage_warning_threshold=usage_warning_threshold)
+                                          usage_warning_threshold=usage_warning_threshold, size_mode=size_mode,
+                                          max_size_gb=max_size_gb)
         try:
             data = await self._send("PATCH", f"/storages/{_path_segment(pv_name, 'pv_name')}",
                               params={"workspace": _query_value(workspace, "workspace")}, json=body,

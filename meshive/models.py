@@ -202,13 +202,22 @@ class ConnectCredential:
 
 @dataclass
 class PodStorage:
-    """A volume mounted by a Pod. Capacity is in MiB; names are display data."""
+    """A volume mounted by a Pod. Capacity is in MiB; names are display data.
+
+    `size_mode` is "fixed" or "flexible" (grows as it fills; `capacity` is then its size now) and `max_size_gb` a
+    flexible volume's max size (None: no max, or fixed). `delete_with_pod` marks local storage created with the pod
+    to be deleted with it, as chosen when it was created; deleting the pod still deletes only the storages named in
+    delete_pod(delete_local_storages=...).
+    """
 
     pv_name: str
     user_alias: str
     mount_path: str
     capacity: int
     storage_type: str
+    size_mode: str = "fixed"
+    max_size_gb: int | None = None
+    delete_with_pod: bool = False
 
     @classmethod
     def from_dict(cls, d: dict) -> "PodStorage":
@@ -218,6 +227,9 @@ class PodStorage:
             mount_path=str(d.get("mountPath", "") or ""),
             capacity=_as_int(d.get("capacity")),
             storage_type=str(d.get("storageType", "") or ""),
+            size_mode=str(d.get("sizeMode") or "fixed"),
+            max_size_gb=_optional_int(d.get("maxSizeGb")),
+            delete_with_pod=bool(d.get("deleteWithPod", False)),
         )
 
 
@@ -1465,7 +1477,9 @@ class Storage:
     means the volume's machine is in a maintenance window now (`maintenance_start`/`maintenance_end`); the volume
     isn't billed during it. `downloader_state` is the state of the access pod that serves the volume's files
     (running, creating, error, unavailable or missing; None from servers that don't send it). The rest of the
-    host machine's data is in `.raw`.
+    host machine's data is in `.raw`. `size_mode` is "fixed" or "flexible": a flexible volume grows as it fills
+    (`total_size` is its size now) up to `max_size_gb` (GiB; None means no max) and is billed at its current size.
+    `delete_with_pod` marks local storage created with a pod to be deleted with it, as chosen when it was created.
     """
 
     pv_name: str               # lookup key
@@ -1491,12 +1505,18 @@ class Storage:
     location: str | None = None          # where the volume's machine is
     downloader_state: str | None = None
     downloader_restarts: list[StorageAccessRestart] = field(default_factory=list)   # newest first
+    size_mode: str = "fixed"
+    max_size_gb: int | None = None
+    delete_with_pod: bool = False
 
     @classmethod
     def from_dict(cls, d: dict) -> "Storage":
         machine = _dict(d.get("machine"))
         threshold = _as_optional_float(d.get("usageWarningThreshold"))
         return cls(
+            size_mode=str(d.get("sizeMode") or "fixed"),
+            max_size_gb=_optional_int(d.get("maxSizeGb")),
+            delete_with_pod=bool(d.get("deleteWithPod", False)),
             usage_warning=bool(d.get("usageWarning", False)),
             usage_warning_threshold=0.9 if threshold is None else threshold,
             maintenance_start=_parse_dt(d.get("maintenanceStart")),
@@ -4768,7 +4788,11 @@ class ResourceAction:
 
 @dataclass
 class StorageEstimate:
-    """POST /v1/sdk/storages/estimate response."""
+    """POST /v1/sdk/storages/estimate response.
+
+    `max_size_gb` is the largest size a storage node can take now. For a flexible storage (`size_mode` "flexible"),
+    `size_gb` and the price are its starting size, and `flexible_max_size_gb` is the max size it may grow to (None: no
+    max)."""
 
     price_per_hour: str
     price_per_gb_month: str
@@ -4778,13 +4802,16 @@ class StorageEstimate:
     disk_type: str = "NVMe"        # the price is set by the (storage_type, disk_type) combination
     note: str = ""
     raw: dict = field(default_factory=dict, repr=False)
+    size_mode: str = "fixed"
+    flexible_max_size_gb: int | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "StorageEstimate":
         return cls(price_per_hour=str(d.get("pricePerHourUsd", "0")), price_per_gb_month=str(d.get("pricePerGbMonthUsd", "0")),
                    size_gb=_as_int(d.get("sizeGb")), storage_type=str(d.get("storageType", "")),
                    max_size_gb=_as_int(d.get("maxSizeGb")), disk_type=str(d.get("diskType") or "NVMe"),
-                   note=d.get("note") or "", raw=d)
+                   note=d.get("note") or "", raw=d, size_mode=str(d.get("sizeMode") or "fixed"),
+                   flexible_max_size_gb=_optional_int(d.get("flexibleMaxSizeGb")))
 
 
 @dataclass
@@ -4829,6 +4856,8 @@ class StorageUpdateEstimate:
     usage_warning_threshold: float | None = None
     note: str = ""
     raw: dict = field(default_factory=dict, repr=False)
+    size_mode: str | None = None              # "fixed" | "flexible" after the change (None from older servers)
+    flexible_max_size_gb: int | None = None   # a flexible storage's max size after the change (None: no max)
 
     @classmethod
     def from_dict(cls, d: dict) -> "StorageUpdateEstimate":
@@ -4838,7 +4867,8 @@ class StorageUpdateEstimate:
                    current_price_per_hour=_optional_str(d.get("currentPricePerHourUsd")),
                    usage_warning=_optional_bool(d.get("usageWarning")),
                    usage_warning_threshold=_as_optional_float(d.get("usageWarningThreshold")),
-                   note=d.get("note") or "", raw=d)
+                   note=d.get("note") or "", raw=d, size_mode=_optional_str(d.get("sizeMode")),
+                   flexible_max_size_gb=_optional_int(d.get("flexibleMaxSizeGb")))
 
 
 @dataclass

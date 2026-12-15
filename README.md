@@ -178,6 +178,7 @@ except WaitTimeoutError:
 | Do the same for every pod in a workspace | `meshive workspace-browser-sessions-revoke <workspace>` |
 | Use a locked port from an app that only takes an address | `meshive port-forward <workspace> <pod> <port>` with the key in `MESHIVE_ACCESS_KEY`, then point the app at `http://127.0.0.1:<port>` |
 | Grow or rename storage, or SSH into it | `meshive storage-update <workspace> <storage> --size 100`, `meshive storage-connect <workspace> <storage>` |
+| Create storage that grows as it fills, or switch storage to it | `meshive storage-create <workspace> <name> --flexible --max-size 200`, `meshive storage-update <workspace> <storage> --flexible` |
 | Start a pod with a ready-made set of models | `meshive model-sets <workspace> --template <template-id>`, then `meshive pod-create ... --model-set <slug>` |
 | See why a pod is still starting | `meshive transactions <workspace>` |
 | Watch a pod's usage and logs | `meshive pod-metrics <workspace> <pod>`, `meshive logs <workspace> <pod>` |

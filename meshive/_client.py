@@ -2147,7 +2147,9 @@ class Meshive(_BaseClient):
         Storage (including the automatic PV) and asset storage charges are separate and not covered by the cap.
         volumes attaches existing network storage ((pv_name, mount_path) or {"storage", "mount_path"}); local_volumes
         creates new local storage on the pod's machine together with the pod ({"name", "mount_path", "size_gb", and
-        optionally "usage_warning", "usage_warning_threshold", "encrypted"}). cpu_line puts a CPU pod on a line from
+        optionally "usage_warning", "usage_warning_threshold", "encrypted", "size_mode", "max_size_gb",
+        "delete_with_pod"}; with size_mode "flexible" leave size_gb out: the volume starts at 10 GiB, grows as it
+        fills up to max_size_gb when given, and is billed at its current size). cpu_line puts a CPU pod on a line from
         list_cpus (default: the cheapest line that fits). region is deprecated and ignored.
         ports opens new ports; template_ports changes the ports the template already opens, as the console's deploy
         screen does: [{"port": 8080, "name": "ide", "new_port": 8443, "external": False}] — port is the template's
@@ -5187,7 +5189,9 @@ class AsyncMeshive(_BaseClient):
         Storage (including the automatic PV) and asset storage charges are separate and not covered by the cap.
         volumes attaches existing network storage ((pv_name, mount_path) or {"storage", "mount_path"}); local_volumes
         creates new local storage on the pod's machine together with the pod ({"name", "mount_path", "size_gb", and
-        optionally "usage_warning", "usage_warning_threshold", "encrypted"}). cpu_line puts a CPU pod on a line from
+        optionally "usage_warning", "usage_warning_threshold", "encrypted", "size_mode", "max_size_gb",
+        "delete_with_pod"}; with size_mode "flexible" leave size_gb out: the volume starts at 10 GiB, grows as it
+        fills up to max_size_gb when given, and is billed at its current size). cpu_line puts a CPU pod on a line from
         list_cpus (default: the cheapest line that fits). region is deprecated and ignored.
         ports opens new ports; template_ports changes the ports the template already opens, as the console's deploy
         screen does: [{"port": 8080, "name": "ide", "new_port": 8443, "external": False}] — port is the template's

@@ -117,6 +117,9 @@ from .models import (
     Earnings,
     GpuAvailability,
     HfToken,
+    HfTokenReferences,
+    SecretUsage,
+    WorkspaceSecret,
     HostMessage,
     InstallCommand,
     FanCurve,
@@ -3483,6 +3486,50 @@ class Meshive(_BaseClient):
         return self._delete_credential("/registry-logins", registry_login_id, "registry_login_id", workspace,
                                        idempotency_key)
 
+    def get_hf_token_references(self, token_id: int | str, workspace: str) -> HfTokenReferences:
+        """What points at a saved Hugging Face token instead of a copy of it (GET /hf-tokens/{token_id}/references?
+        workspace=): pods, tasks and templates with "{{hf_token:ID}}" in their env, and the serving models registered
+        with it. They read the token every time they start, so deleting it makes their next start fail (running ones
+        keep going). get_hf_token_usage lists the linked assets. Admin or billing role."""
+        try:
+            data = self._get(f"/hf-tokens/{_int_segment(token_id, 'token_id')}/references",
+                             params={"workspace": _query_value(workspace, "workspace")})
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "saved value references") from None
+        return HfTokenReferences.from_dict(data if isinstance(data, dict) else {})
+
+    # --- Workspace secrets ----------------------------------------------------------------------------
+    # Values saved in a workspace that a pod, task or template env uses as "{{secret:NAME}}" (meshive.secret_ref).
+    # The API lists and deletes them; saving and replacing a value happen in the console only.
+
+    def list_secrets(self, workspace: str | None = None) -> list[WorkspaceSecret]:
+        """The workspace's saved secrets by name, with how many pods, tasks and templates use each (GET /secrets?
+        workspace=). Values are never returned. Admin or billing role."""
+        workspace = self._workspace_or_default(workspace)
+        try:
+            data = self._get("/secrets", params={"workspace": workspace})
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "workspace secrets") from None
+        return [WorkspaceSecret.from_dict(d) for d in _items(data, "items") if isinstance(d, dict)]
+
+    def get_secret_usage(self, secret_id: int | str, workspace: str) -> SecretUsage:
+        """The pods, tasks and templates whose env uses a saved secret (GET /secrets/{secret_id}/usage?workspace=).
+        Admin or billing role."""
+        try:
+            data = self._get(f"/secrets/{_int_segment(secret_id, 'secret_id')}/usage",
+                             params={"workspace": _query_value(workspace, "workspace")})
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "workspace secrets") from None
+        return SecretUsage.from_dict(data if isinstance(data, dict) else {})
+
+    def delete_secret(self, secret_id: int | str, workspace: str, *,
+                      idempotency_key: str | None = None) -> ResourceAction:
+        """Delete a saved secret (DELETE /secrets/{secret_id}?workspace=); `result` holds {"kind": "secret", "label":
+        its name}. Running pods keep the value they started with; every pod and task that uses it fails to start
+        from then on until its env is changed (get_secret_usage lists them). Can't be undone. Admin or billing role."""
+        return self._delete_credential("/secrets", secret_id, "secret_id", workspace, idempotency_key,
+                                       what="workspace secrets")
+
     def check_storage_credential_delete(self, credential_id: int | str,
                                         workspace: str) -> StorageCredentialDeleteCheck:
         """What removing a bucket connection touches (GET /storage-credentials/{credential_id}/delete-check?
@@ -6096,6 +6143,39 @@ class AsyncMeshive(_BaseClient):
         """Delete a saved container registry login (see Meshive.delete_registry_login)."""
         return await self._delete_credential("/registry-logins", registry_login_id, "registry_login_id", workspace,
                                              idempotency_key)
+
+    async def get_hf_token_references(self, token_id: int | str, workspace: str) -> HfTokenReferences:
+        """What points at a saved Hugging Face token (see Meshive.get_hf_token_references)."""
+        try:
+            data = await self._get(f"/hf-tokens/{_int_segment(token_id, 'token_id')}/references",
+                                   params={"workspace": _query_value(workspace, "workspace")})
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "saved value references") from None
+        return HfTokenReferences.from_dict(data if isinstance(data, dict) else {})
+
+    async def list_secrets(self, workspace: str | None = None) -> list[WorkspaceSecret]:
+        """The workspace's saved secrets by name (see Meshive.list_secrets)."""
+        workspace = await self._aworkspace_or_default(workspace)
+        try:
+            data = await self._get("/secrets", params={"workspace": workspace})
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "workspace secrets") from None
+        return [WorkspaceSecret.from_dict(d) for d in _items(data, "items") if isinstance(d, dict)]
+
+    async def get_secret_usage(self, secret_id: int | str, workspace: str) -> SecretUsage:
+        """What uses a saved secret (see Meshive.get_secret_usage)."""
+        try:
+            data = await self._get(f"/secrets/{_int_segment(secret_id, 'secret_id')}/usage",
+                                   params={"workspace": _query_value(workspace, "workspace")})
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "workspace secrets") from None
+        return SecretUsage.from_dict(data if isinstance(data, dict) else {})
+
+    async def delete_secret(self, secret_id: int | str, workspace: str, *,
+                            idempotency_key: str | None = None) -> ResourceAction:
+        """Delete a saved secret (see Meshive.delete_secret)."""
+        return await self._delete_credential("/secrets", secret_id, "secret_id", workspace, idempotency_key,
+                                             what="workspace secrets")
 
     async def check_storage_credential_delete(self, credential_id: int | str,
                                               workspace: str) -> StorageCredentialDeleteCheck:

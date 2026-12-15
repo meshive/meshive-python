@@ -209,6 +209,10 @@ Every command has `--help`. The [CLI reference](https://docs.meshive.ai/sdk-cli/
   The key is read from the `MESHIVE_ACCESS_KEY` environment variable or from `--key-file`, never from the command
   line. It answers only on 127.0.0.1 and refuses requests made by web pages on other sites; programs on your
   computer reach the port through it without a key, so stop it (Ctrl+C) when you are done.
+- **Saved secrets.** An API key or token saved once in a workspace (console: Settings > Keys > Secrets) can be used
+  by name in a pod, task or template environment variable: pass `"{{secret:NAME}}"` as the value
+  (`meshive.secret_ref("NAME")` in Python). The workload gets the value when it starts; the API never returns it.
+  `list_secrets` shows which secrets exist and what uses them.
 - **IDs and names.** Lists show the NAME you chose and an ID. Commands take the ID.
 - **Scripting.** `-o json` prints the full response and `-o name` prints only IDs, one per line.
 - **Retries are safe.** Rate limits and network errors are retried automatically. Every create or change carries an

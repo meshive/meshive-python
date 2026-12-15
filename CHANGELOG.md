@@ -12,6 +12,31 @@ Upgrade with:
 pip install -U meshive
 ```
 
+## Unreleased
+
+Workspace secrets: values saved once in a workspace that a pod, task or custom template uses by name. Code written
+for 1.13 keeps running.
+
+### Added
+
+- **References to saved values for an env value.** `env={"WANDB_API_KEY": meshive.secret_ref("WANDB_API_KEY")}` sends
+  `"{{secret:WANDB_API_KEY}}"`, which the workload receives as the saved value when it starts;
+  `meshive.hf_token_ref(token_id)` points at a saved Hugging Face token the same way. The value itself never goes
+  through the API. `meshive.parse_secret_ref` and `meshive.is_secret_ref` read a value the way the server does: only a
+  whole value is a reference. A reference is always stored as a secret variable, so `secret_keys` isn't needed.
+- **`list_secrets`, `get_secret_usage` and `delete_secret`.** List a workspace's saved secrets by name with how many
+  pods, tasks and templates use each, see which ones, and delete one. Values are saved and replaced in the console
+  only; the API never returns them. Deleting a secret leaves running pods as they are, and every pod or task that
+  uses it fails to start from then on. Admin or billing role; an older server says it doesn't support them.
+- **`get_hf_token_references`.** What points at a saved Hugging Face token instead of a copy of it: pods, tasks and
+  templates with `{{hf_token:ID}}` in their env, and the serving models registered with the token (with how many of
+  their servings exist and how many are running). `get_hf_token_usage` still lists the linked assets.
+- **Reference fields.** `TemplateEnv.secret_ref` and `Task.env_secret_refs` say what a reference points at and
+  whether it was deleted (`missing`); a reference value is returned as is instead of `"***"`.
+  `HfToken.used_by_env` and `HfToken.used_by_models` count what points at a token.
+- **`Serving.scale_up_block_reason` can be `"hf_token_missing"`**: the saved Hugging Face token the model was
+  registered with was deleted, so no new replica can start until the model is registered again with another token.
+
 ## v1.13.0
 
 Long uploads to Asset Hub now say how far they are. Code written for 1.12 keeps running.

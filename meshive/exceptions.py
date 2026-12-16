@@ -12,7 +12,7 @@ class MeshiveError(Exception):
 
 class MeshiveNotice(UserWarning):
     """Shown with `warnings` when a call worked but something in it should be changed, such as a workspace called by the
-    name it had before it was renamed. The call's result is returned as usual."""
+    name it had before it got a number. The call's result is returned as usual."""
 
 
 class ConfigurationError(MeshiveError):

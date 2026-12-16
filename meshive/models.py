@@ -110,8 +110,9 @@ class Workspace:
     # The name a Personal space had before Meshive renamed it to "Personal" (an unnamed workspace used alone became the
     # account's Personal space). None for every other workspace and on servers that don't send it.
     previous_name: str | None = None
-    # Names it had before and still answers to. When another workspace of yours has one of them now, a call by that name
-    # is refused (code workspace_renamed) instead of running in either.
+    # Names it had before and still answers to: its name changed by itself, when someone joined a workspace with the same
+    # name or it became the Personal space. When another workspace of yours has one of them now, a call by that name is
+    # refused (code workspace_renamed) instead of running in either. A name someone changed is not here: it is cut off.
     former_names: list[str] = field(default_factory=list)
 
     @classmethod

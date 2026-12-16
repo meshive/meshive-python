@@ -469,7 +469,8 @@ def cmd_workspace_update(client: Meshive, args: argparse.Namespace, output: str,
         return 0
     if output == "table":
         _print_workspace_update_estimate(estimate)
-    question = f"Rename workspace '{estimate.current_name}' to '{estimate.name}'? Other members see the new name too."
+    question = f"Rename workspace '{estimate.current_name}' to '{estimate.name}'? Scripts that use the old name " \
+               "will stop with an error, other members' too."
     if not _confirm(args, fmt.clean(question)):
         return 2
     updated = client.update_workspace(args.workspace, name=args.name)

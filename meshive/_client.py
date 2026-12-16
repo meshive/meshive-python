@@ -2102,9 +2102,10 @@ class Meshive(_BaseClient):
         return WorkspaceUpdateEstimate.from_dict(data)
 
     def update_workspace(self, workspace: str, *, name: str, idempotency_key: str | None = None) -> WorkspaceUpdated:
-        """Rename a workspace (admin or billing role). Its ID stays the same, so whatever uses the ID keeps working, and
-        every member sees the new name. A name is up to 63 characters and must be unique among your workspaces: a taken
-        one is a ConflictError ('Name Taken'). Renaming to the current name changes nothing and succeeds.
+        """Rename a workspace (admin or billing role). Its ID stays the same, so whatever uses the ID keeps working.
+        Calls that use the old name stop with an error that says the new one (code workspace_renamed), other members'
+        too. A name is up to 63 characters and must be unique among your workspaces: a taken one is a ConflictError
+        ('Name Taken'). Renaming to the current name changes nothing and succeeds.
 
         The rename is applied at once. `updated.name` is the confirmed name; the workspace list can take a moment to
         show it, so keep using the ID rather than the name right after."""

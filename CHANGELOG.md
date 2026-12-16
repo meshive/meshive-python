@@ -25,8 +25,8 @@ Call things by the names you see in the console: `meshive pod-stop Personal trai
   email). Case and surrounding spaces don't count. The server looks the name up, so this needs no extra request.
 - **`workspace=` on calls that take one resource**, such as `get_task("nightly", workspace="research")` or
   `delete_serving("Qwen3", workspace="research")` (CLI: `-w research`): where to look the name up. An ID needs none.
-- **`MeshiveNotice`**, a warning for a call that worked but uses something to change, such as the old name of a renamed
-  workspace. The CLI prints it as one line on stderr.
+- **`MeshiveNotice`**, a warning for a call that worked but uses something to change, such as the name a workspace had
+  before it got a number. The CLI prints it as one line on stderr.
 
 ### Changed
 
@@ -44,9 +44,11 @@ Call things by the names you see in the console: `meshive pod-stop Personal trai
 ### Good to know
 
 - A name made only of digits is read as an ID where IDs are numbers (servings, models, templates, keys).
-- Renaming something changes what its old name means, so code that must survive renames can keep using IDs. A renamed
-  workspace is the exception: its old name keeps working until another workspace you're in takes it, and then the call
-  stops with `workspace_renamed` instead of running in the wrong place.
+- Renaming something cuts its old name off, so code that must survive renames can keep using IDs. For a workspace the
+  error says the new name (code `workspace_renamed`).
+- When you accept an invitation to a workspace with the same name as yours, yours gets a number (`research` becomes
+  `research-2`) and calls by the name you shared stop with `workspace_renamed`, so nothing runs in the wrong place.
+  For its other members the old name keeps working, with a `MeshiveNotice`, until another workspace they're in has it.
 - `wait_for_workspace` still takes the ID that `create_workspace` returned.
 - Where an output bucket is expected, `"managed"` means Meshive storage, so a bucket with that label needs its ID.
 - The CLI prints `Using workspace ...` on stderr when a command that changes something was given no workspace.

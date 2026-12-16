@@ -54,6 +54,7 @@ from .exceptions import (
     PodCreationFailedError,
     PortNotLockedError,
     RateLimitError,
+    SpendingLimitError,
     StorageConnectionError,
     WaitTimeoutError,
 )
@@ -121,6 +122,8 @@ from .models import (
     HfTokenReferences,
     SecretUsage,
     WorkspaceSecret,
+    AccountSpendingLimit,
+    WorkspaceSpendingLimit,
     HostMessage,
     InstallCommand,
     FanCurve,
@@ -252,6 +255,15 @@ def _asset_literal_not_supported(err: MeshiveAPIError, what: str) -> MeshiveAPIE
         return NotFoundError(404, f"This Meshive API server does not support {what} yet (it predates this SDK "
                                   "release). Use the console for now.", raw=err.raw)
     return _not_supported(err, what)
+
+def _spending_limit_params(workspace: str | None) -> dict[str, Any] | None:
+    """`workspace` left out is the account limit, so unlike other calls no Personal space is filled in."""
+    return None if workspace is None else {"workspace": _query_value(workspace, "workspace")}
+
+
+def _spending_limit(data: Any, workspace: str | None) -> AccountSpendingLimit | WorkspaceSpendingLimit:
+    return (AccountSpendingLimit if workspace is None else WorkspaceSpendingLimit).from_dict(data)
+
 
 def _items(data: Any, *keys: str) -> list:
     """The rows of a list response: the list itself, or the first list under one of `keys`."""
@@ -747,6 +759,9 @@ def _retry_after(headers: httpx.Headers) -> float | None:
     return value if math.isfinite(value) and value >= 0 else None
 
 
+_SPENDING_LIMIT_CODE = "spending_limit_reached"
+
+
 def _raise_for_status(status_code: int, payload: Any, headers: httpx.Headers) -> None:
     """4xx/5xx → the matching MeshiveAPIError subclass."""
     if status_code < 400:
@@ -760,6 +775,10 @@ def _raise_for_status(status_code: int, payload: Any, headers: httpx.Headers) ->
     if status_code == 404:
         raise NotFoundError(status_code, message, **common)
     if status_code == 402:
+        detail = payload.get("detail") if isinstance(payload, dict) else None
+        if isinstance(detail, dict) and detail.get("code") == _SPENDING_LIMIT_CODE:
+            scope = detail.get("scope")
+            raise SpendingLimitError(status_code, message, scope=scope if isinstance(scope, str) else None, **common)
         raise InsufficientCreditError(status_code, message, **common)
     if status_code == 409:
         raise ConflictError(status_code, message, **common)
@@ -3694,6 +3713,51 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "changing the default output bucket") from None
         return AssetStorageSetting.from_dict(data)
 
+    # --- Monthly spending limit ---------------------------------------------------------------------
+    # `workspace` left out means your ACCOUNT limit (what everything you pay for adds up to), not the Personal space as
+    # elsewhere: pass a space's name or ID for that space's limit. A limit counts everything charged in the UTC
+    # calendar month. At 100% with stop_at_limit on, running pods stop (files kept), servings pause, running tasks stop,
+    # and new pods, tasks and servings are refused (SpendingLimitError) until the month resets or the limit is raised;
+    # storage keeps billing and nothing is deleted. Emails go out at 50%, 80% and 100%; with stop_at_limit off only
+    # the emails. A server with the feature turned off answers 404 `spending_limit_disabled` (NotFoundError).
+
+    def get_spending_limit(self, workspace: str | None = None) -> AccountSpendingLimit | WorkspaceSpendingLimit:
+        """The monthly spending limit and this month's spend (GET /spending-limit?workspace=). Without `workspace`: the
+        account limit (AccountSpendingLimit, with the spend per space). With it: that space's limit
+        (WorkspaceSpendingLimit); any member can read it."""
+        try:
+            data = self._get("/spending-limit", params=_spending_limit_params(workspace))
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "spending limits") from None
+        return _spending_limit(data, workspace)
+
+    def set_spending_limit(self, monthly_limit: float | str, *, stop_at_limit: bool = True,
+                           workspace: str | None = None, idempotency_key: str | None = None
+                           ) -> AccountSpendingLimit | WorkspaceSpendingLimit:
+        """Set or change the monthly limit, in USD (PUT /spending-limit?workspace=): the account limit, or with
+        `workspace` that space's. stop_at_limit=True (the default) enforces the limit; False only sends the emails.
+        The server allows 1 to 1,000,000 USD, in cents. A space's limit can be changed only by its billing user
+        (PermissionDeniedError otherwise). Returns the limit as it is now."""
+        body = _write.spending_limit_body(monthly_limit, stop_at_limit)
+        try:
+            data = self._send("PUT", "/spending-limit", params=_spending_limit_params(workspace), json=body,
+                              idempotency_key=idempotency_key)
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "spending limits") from None
+        return _spending_limit(data, workspace)
+
+    def remove_spending_limit(self, workspace: str | None = None, *, idempotency_key: str | None = None
+                              ) -> AccountSpendingLimit | WorkspaceSpendingLimit:
+        """Remove the monthly limit (DELETE /spending-limit?workspace=), the account's or with `workspace` that space's.
+        Whatever it had stopped stays stopped; nothing starts again by itself. Returns the state afterwards
+        (`limit` is None)."""
+        try:
+            data = self._send("DELETE", "/spending-limit", params=_spending_limit_params(workspace),
+                              idempotency_key=idempotency_key)
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "spending limits") from None
+        return _spending_limit(data, workspace)
+
     # --- Serving model registration ---------------------------------------------------------------
 
     def list_models(self, workspace: str | None = None) -> list[ServingModel]:
@@ -6425,6 +6489,38 @@ class AsyncMeshive(_BaseClient):
         except MeshiveAPIError as err:
             raise _not_supported(err, "changing the default output bucket") from None
         return AssetStorageSetting.from_dict(data)
+
+    # --- Monthly spending limit (see Meshive.get_spending_limit) ------------------------------------
+
+    async def get_spending_limit(self, workspace: str | None = None) -> AccountSpendingLimit | WorkspaceSpendingLimit:
+        """The monthly spending limit and this month's spend (see Meshive.get_spending_limit)."""
+        try:
+            data = await self._get("/spending-limit", params=_spending_limit_params(workspace))
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "spending limits") from None
+        return _spending_limit(data, workspace)
+
+    async def set_spending_limit(self, monthly_limit: float | str, *, stop_at_limit: bool = True,
+                                 workspace: str | None = None, idempotency_key: str | None = None
+                                 ) -> AccountSpendingLimit | WorkspaceSpendingLimit:
+        """Set or change the monthly limit (see Meshive.set_spending_limit)."""
+        body = _write.spending_limit_body(monthly_limit, stop_at_limit)
+        try:
+            data = await self._send("PUT", "/spending-limit", params=_spending_limit_params(workspace), json=body,
+                                    idempotency_key=idempotency_key)
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "spending limits") from None
+        return _spending_limit(data, workspace)
+
+    async def remove_spending_limit(self, workspace: str | None = None, *, idempotency_key: str | None = None
+                                    ) -> AccountSpendingLimit | WorkspaceSpendingLimit:
+        """Remove the monthly limit (see Meshive.remove_spending_limit)."""
+        try:
+            data = await self._send("DELETE", "/spending-limit", params=_spending_limit_params(workspace),
+                                    idempotency_key=idempotency_key)
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "spending limits") from None
+        return _spending_limit(data, workspace)
 
     # --- Serving model registration ---------------------------------------------------------------
 

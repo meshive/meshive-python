@@ -15,6 +15,10 @@ host-message-send, host-messages-mark-read, machine-credentials, host-install. f
 Meshive team (it asks first). The names machine-list and
 host-messages-read still work and print a note on stderr (see _RENAMED); they are removed in 2.0.
 
+Spending limit: `limits` shows the monthly limit (account, or a space's with --workspace), `limits set --monthly USD
+[--email-only]` sets it and `limits remove` removes it. Setting asks only when this month's spend is already over the new limit
+(running work would stop at once); removing asks, because it lifts the protection.
+
 Rule: commands that cost money or can't be undone (create/start/deploy/submit/delete, plus serving-scale and
 serving-resume, which can raise cost) first show an estimate or summary and ask for confirmation without `--yes` (exit 2 if not a TTY).
 workspace-create, model-register and asset-import cost nothing and don't ask. workspace-update is free but asks, because
@@ -42,6 +46,7 @@ import sys
 import time
 import warnings
 from datetime import timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable
 
@@ -58,7 +63,7 @@ from ..models import (AccessKey, AccessKeyCreated, ListingResult, Logs, MachineC
                       MaintenanceEstimate, Pod, PodEstimate, PodUpdated, PodUpdateEstimate, PortLock, PreviousRun,
                       ResourceAction, SshConnection,
                       StorageConnection, StorageEstimate, StorageUpdateEstimate, TaskEstimate, WorkspaceDeleteCheck,
-                      WorkspaceEstimate, WorkspaceUpdateEstimate)
+                      WorkspaceEstimate, WorkspaceSpendingLimit, WorkspaceUpdateEstimate)
 
 Handler = Callable[[Meshive, argparse.Namespace, str, bool], int]
 
@@ -2338,6 +2343,91 @@ def cmd_host_install(client: Meshive, args: argparse.Namespace, output: str, col
 
 
 # =============================================================================
+# Monthly spending limit: limits [show|set|remove]
+# =============================================================================
+
+def _limit_line(limit: Any) -> str:
+    if limit is None:
+        return "not set"
+    return f"{fmt.money(limit.monthly_limit)} a month, " + ("stops at the limit" if limit.stop_at_limit
+                                                          else "emails only (nothing stops)")
+
+
+def _print_spending_limit(state: Any, color: bool) -> None:
+    percent = "" if state.percent is None else f" ({state.percent}%)"
+    if isinstance(state, WorkspaceSpendingLimit):
+        pairs = [("workspace", f"{state.workspace_name} ({state.namespace_name})"),
+                 ("billing user", state.billing_user or "-"), ("limit", _limit_line(state.limit)),
+                 ("spent this month", fmt.money(state.spent_this_month) + percent)]
+        if state.account is not None:
+            account = state.account
+            pairs.append(("account limit", f"{fmt.money(account.monthly_limit)} a month, spent "
+                                           f"{fmt.money(account.spent_this_month)}"
+                                           + ("" if account.percent is None else f" ({account.percent}%)")))
+        pairs.append(("you can change it", fmt.yes_no(state.can_edit)))
+        if state.blocked is not None:
+            which = "this space's limit" if state.blocked.scope == "workspace" else "the account limit"
+            pairs.append(("blocked", f"yes, {which} is reached: new pods, tasks and servings are refused"))
+    else:
+        pairs = [("limit", _limit_line(state.limit)), ("spent this month", fmt.money(state.spent_this_month) + percent),
+                 ("blocked", "yes: new pods, tasks and servings are refused" if state.blocked else "no")]
+    pairs.append(("resets", fmt.utc_time(state.resets_at)))
+    if not state.enabled:
+        pairs.append(("note", "Spending limits are turned off on this server, so nothing is enforced."))
+    _kv(pairs)
+    if not isinstance(state, WorkspaceSpendingLimit) and state.by_workspace:
+        print()
+        fmt.render_table(["WORKSPACE", "SPENT THIS MONTH"],
+                         [[w.workspace_name + (" (Personal)" if w.is_personal else ""), fmt.money(w.spent)]
+                          for w in state.by_workspace], aligns=["l", "r"], enabled=color)
+    if state.limit is not None:
+        print(fmt.paint("At 100% with the stop on, running pods stop (files are kept), servings pause, running tasks "
+                        "stop, and new ones are refused until the month resets or the limit is raised. Storage keeps "
+                        "billing; nothing is deleted.", "dim", color))
+
+
+def cmd_limits(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
+    action = args.action or "show"
+    where = args.workspace
+    if action != "set" and (args.monthly is not None or args.email_only):
+        print("Error: --monthly and --email-only belong to `meshive limits set`.", file=sys.stderr)
+        return 2
+    if action == "show":
+        state = client.get_spending_limit(where)
+    elif action == "set":
+        if args.monthly is None:
+            print("Error: `meshive limits set` needs --monthly AMOUNT (USD).", file=sys.stderr)
+            return 2
+        stop = not args.email_only
+        _write_body.spending_limit_body(args.monthly, stop)            # a bad amount is a usage error before any request
+        current = client.get_spending_limit(where)
+        if stop and current.enabled:
+            try:
+                over = Decimal(current.spent_this_month or "0") >= Decimal(str(args.monthly))
+            except InvalidOperation:
+                over = False
+            if over:
+                print(fmt.clean(
+                    f"This month's spend ({fmt.money(current.spent_this_month)}) is already at or over "
+                    f"{fmt.money(args.monthly)}: running pods and tasks stop and servings pause right away, and new "
+                    "ones are refused until the month resets or the limit is raised."), file=sys.stderr)
+                if not _confirm(args, "Set this limit?"):
+                    return 2
+        state = client.set_spending_limit(args.monthly, stop_at_limit=stop, workspace=where)
+    else:
+        current = client.get_spending_limit(where)
+        if current.limit is None:
+            _emit(output, current.raw, [], lambda: print("No limit is set."))
+            return 0
+        if not _confirm(args, "Remove the monthly limit? Nothing it already stopped starts again by itself."):
+            return 2
+        state = client.remove_spending_limit(where)
+    _emit(output, state.raw, [state.limit.monthly_limit] if state.limit else [],
+          lambda: _print_spending_limit(state, color))
+    return 0
+
+
+# =============================================================================
 # Parser
 # =============================================================================
 
@@ -2866,6 +2956,19 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     p.add_argument("--details", default=None,
                    help="More: what you did, what you expected and what happened. Leave out secrets and log output.")
     _yes(p)
+    p = sub.add_parser("limits", parents=[common],
+                       help="Monthly spending limit: show it with this month's spend (default), `set --monthly USD`, "
+                            "or `remove`. Without --workspace it is your account limit.")
+    p.add_argument("action", nargs="?", choices=["show", "set", "remove"], default=None,
+                   help="show (default), set or remove.")
+    p.add_argument("-w", "--workspace", default=None, metavar="WORKSPACE",
+                   help="A space's limit instead of the account's (only its billing user can change it). Leaving it "
+                        "out is the account limit, not the Personal space.")
+    p.add_argument("--monthly", metavar="USD", default=None,
+                   help="set: the limit per UTC month (the server takes 1 to 1,000,000, in cents).")
+    p.add_argument("--email-only", action="store_true",
+                   help="set: only email at 50%%, 80%% and 100%%; don't stop anything at the limit.")
+    _yes(p)
     p = sub.add_parser("host-install", parents=[common],
                        help="Print the command that adds a new machine to your account (valid about 10 minutes).")
     p.add_argument("--storage", action="store_true", help="For a storage machine (default: a GPU or CPU machine).")
@@ -2938,4 +3041,5 @@ HANDLERS: dict[str, Handler] = {
     "machine-credentials": cmd_machine_credentials,
     "host-install": cmd_host_install,
     "feedback": cmd_feedback,
+    "limits": cmd_limits,
 }

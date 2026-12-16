@@ -28,6 +28,19 @@ Call things by the names you see in the console: `meshive pod-stop Personal trai
 - **`MeshiveNotice`**, a warning for a call that worked but uses something to change, such as the name a workspace had
   before it got a number. The CLI prints it as one line on stderr.
 
+- **Monthly spending limit.** `get_spending_limit()`, `set_spending_limit(300, stop_at_limit=True)` and
+  `remove_spending_limit()` (also on `AsyncMeshive`), and `meshive limits`, `meshive limits set --monthly 300
+  [--email-only]` and `meshive limits remove`. Without a workspace they work on your **account** limit (what everything
+  you pay for adds up to), not your Personal space; pass `workspace` (CLI: `-w`) for one space's limit, which only its
+  billing user can change. A limit counts everything charged in the UTC calendar month. At 100% with
+  `stop_at_limit` on, running pods stop (files kept), servings pause, running tasks stop, and new pods, tasks and
+  servings are refused until the month resets or the limit is raised; storage keeps billing and nothing is deleted.
+  Emails go out at 50%, 80% and 100%; with `stop_at_limit=False` (CLI `--email-only`) only the emails. The results are
+  `AccountSpendingLimit` and `WorkspaceSpendingLimit`.
+- **`SpendingLimitError`**, raised instead of `InsufficientCreditError` (which it subclasses, so existing handlers
+  still catch it) when a pod, task or serving is refused because a limit was reached. `err.scope` is `"workspace"` or
+  `"account"`. Adding credit doesn't help: raise the limit or wait for the reset.
+
 ### Changed
 
 - **A workspace you leave out is your Personal space.** In 1.14 it was the only workspace in `list_workspaces()`. If

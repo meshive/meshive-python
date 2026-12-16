@@ -139,6 +139,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  meshive maintenance-schedule <machine> --reason R --start ISO --end ISO [--emergency]\n"
             "  meshive machine-list-for-rent|machine-unlist|machine-delete <machine>\n"
             "  meshive host-message-send <machine> --to WORKSPACE|all --title T\n"
+            "  meshive limits [set --monthly USD [--email-only]|remove] [-w WORKSPACE]  (monthly spending limit; no -w = account)\n"
             "  meshive feedback \"one line\" [--kind bug|idea|complaint] [--details TEXT]  (to the Meshive team)\n"
             "\n"
             "Run `meshive <command> --help` for filters and options.\n"

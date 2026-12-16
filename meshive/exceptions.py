@@ -95,6 +95,20 @@ class InsufficientCreditError(MeshiveAPIError):
     """402 — the workspace's billing account doesn't have enough credit (when creating/starting pods, storage, tasks)."""
 
 
+class SpendingLimitError(InsufficientCreditError):
+    """402 with code `spending_limit_reached` — a monthly spending limit with "stop at limit" on has been reached, so
+    a new pod, task or serving is refused (starting, restarting and resuming too). It is an InsufficientCreditError,
+    so `except InsufficientCreditError` still catches it; check for this class first to tell the two apart.
+    `scope` is "workspace" (the space's own limit) or "account" (the billing user's account limit). Raise the limit
+    (set_spending_limit, `meshive limits set`, or the console) or wait for the month to reset (UTC, first of the
+    month); adding credit does not help."""
+
+    def __init__(self, status_code: int, message: str, *, title: str | None = None, raw: object = None,
+                 scope: str | None = None) -> None:
+        self.scope = scope
+        super().__init__(status_code, message, title=title, raw=raw)
+
+
 class ConflictError(MeshiveAPIError):
     """409 — conflicts with the current state: no capacity (No Capacity), duplicate name (Name Taken), price over the cap (Price Exceeds Cap),
     storage in use (Storage In Use), a request with the same Idempotency-Key still in progress (Request In Progress), etc.

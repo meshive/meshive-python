@@ -1271,6 +1271,22 @@ def asset_storage_setting_body(credential_id: Any) -> dict[str, Any]:
     return {"bucketId": _ref(credential_id, "credential_id")}
 
 
+def spending_limit_body(monthly_limit: Any, stop_at_limit: Any) -> dict[str, Any]:
+    """PUT /spending-limit body {monthlyLimit, stopAtLimit}. The amount (USD) is a number or numeric string and goes out
+    as a decimal string, so no float rounding creeps in; the allowed range is the server's rule."""
+    if isinstance(monthly_limit, bool) or not isinstance(monthly_limit, (int, float, str, Decimal)):
+        raise ValueError("monthly_limit must be an amount in USD, such as 300 or '300.50'")
+    try:
+        amount = Decimal(str(monthly_limit).strip())
+    except InvalidOperation:
+        raise ValueError("monthly_limit must be an amount in USD, such as 300 or '300.50'") from None
+    if not amount.is_finite():
+        raise ValueError("monthly_limit must be an amount in USD, such as 300 or '300.50'")
+    if not isinstance(stop_at_limit, bool):
+        raise ValueError("stop_at_limit must be True or False")
+    return {"monthlyLimit": format(amount, "f"), "stopAtLimit": stop_at_limit}
+
+
 # --- Account ------------------------------------------------------------------------
 
 def profile_body(username: Any) -> dict[str, Any]:

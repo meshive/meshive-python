@@ -7323,3 +7323,144 @@ def _env_secret_refs(value: object) -> dict[str, EnvSecretRef] | None:
         return None
     out = {str(key): EnvSecretRef.from_any(info) for key, info in value.items()}
     return {key: ref for key, ref in out.items() if ref is not None}
+
+
+# --- Monthly spending limit ---------------------------------------------------------------------------------------
+
+@dataclass
+class SpendingLimitSetting:
+    """A monthly limit as saved. `monthly_limit` is USD as a decimal string with 2 decimals ("300.00"). With
+    `stop_at_limit` the limit is enforced when it is reached (running pods stop, servings pause, running tasks stop and
+    new ones are refused until the month resets or the limit is raised); without it Meshive only emails."""
+
+    monthly_limit: str
+    stop_at_limit: bool
+    updated_by: str | None = None
+
+    @classmethod
+    def from_dict(cls, d: object) -> "SpendingLimitSetting | None":
+        if not isinstance(d, dict):
+            return None
+        return cls(monthly_limit=str(d.get("monthlyLimit", "") or ""), stop_at_limit=bool(d.get("stopAtLimit", True)),
+                   updated_by=_optional_str(d.get("updatedBy")))
+
+
+@dataclass
+class SpendingLimitWorkspaceSpend:
+    """What one space has been charged this month (an account limit counts all of them)."""
+
+    namespace_name: str
+    workspace_name: str
+    is_personal: bool
+    spent: str                          # USD, 2 decimals
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "SpendingLimitWorkspaceSpend":
+        return cls(namespace_name=str(d.get("namespaceName", "") or ""), workspace_name=str(d.get("workspaceName", "") or ""),
+                   is_personal=bool(d.get("isPersonal", False)), spent=str(d.get("spent", "") or ""))
+
+
+@dataclass
+class AccountSpendingLimit:
+    """get_spending_limit() without a workspace: your account's monthly limit, what everything you pay for has cost
+    since the month began (UTC calendar month), and the share per space. The limit counts everything charged
+    that month. At 100% with `stop_at_limit`, running pods stop (their files are kept), servings pause, running tasks
+    stop, and new pods, tasks and servings are refused (SpendingLimitError) until `resets_at` or until the limit is
+    raised; storage keeps billing and nothing is deleted. Emails go out at 50%, 80% and 100%. `enabled` is False
+    while the platform has the feature off (then `limit` is None and nothing is enforced)."""
+
+    enabled: bool
+    limit: SpendingLimitSetting | None
+    spent_this_month: str               # USD, 2 decimals
+    percent: int | None                 # None without a limit
+    reached: bool
+    blocked: bool                       # the limit is enforced right now
+    month_start: datetime | None
+    resets_at: datetime | None
+    by_workspace: list[SpendingLimitWorkspaceSpend] = field(default_factory=list)
+    raw: dict = field(default_factory=dict, repr=False)
+    replayed: bool = False
+
+    @classmethod
+    def from_dict(cls, d: object) -> "AccountSpendingLimit":
+        d = d if isinstance(d, dict) else {}
+        return cls(enabled=bool(d.get("enabled", False)), limit=SpendingLimitSetting.from_dict(d.get("limit")),
+                   spent_this_month=str(d.get("spentThisMonth", "") or ""), percent=_optional_int_or_none(d.get("percent")),
+                   reached=bool(d.get("reached", False)), blocked=bool(d.get("blocked", False)),
+                   month_start=_as_utc(_parse_dt(d.get("monthStart"))), resets_at=_as_utc(_parse_dt(d.get("resetsAt"))),
+                   by_workspace=[SpendingLimitWorkspaceSpend.from_dict(w) for w in d.get("byWorkspace") or []
+                                 if isinstance(w, dict)],
+                   raw=d, replayed=bool(d.get("replayed", False)))
+
+
+@dataclass
+class SpendingLimitBlock:
+    """Why a space can't start new things: `scope` "workspace" (its own limit) or "account" (the billing user's account
+    limit). The amounts are given for the space's own limit, and for an account limit only to its owner."""
+
+    scope: str
+    monthly_limit: str | None = None
+    spent: str | None = None
+
+    @classmethod
+    def from_dict(cls, d: object) -> "SpendingLimitBlock | None":
+        if not isinstance(d, dict):
+            return None
+        return cls(scope=str(d.get("scope", "") or ""), monthly_limit=_optional_str(d.get("monthlyLimit")),
+                   spent=_optional_str(d.get("spent")))
+
+
+@dataclass
+class SpendingLimitAccountSummary:
+    """The billing user's account limit as seen from a space (only the billing user gets it)."""
+
+    monthly_limit: str
+    stop_at_limit: bool
+    spent_this_month: str
+    percent: int | None
+    reached: bool
+
+    @classmethod
+    def from_dict(cls, d: object) -> "SpendingLimitAccountSummary | None":
+        if not isinstance(d, dict):
+            return None
+        return cls(monthly_limit=str(d.get("monthlyLimit", "") or ""), stop_at_limit=bool(d.get("stopAtLimit", True)),
+                   spent_this_month=str(d.get("spentThisMonth", "") or ""), percent=_optional_int_or_none(d.get("percent")),
+                   reached=bool(d.get("reached", False)))
+
+
+@dataclass
+class WorkspaceSpendingLimit:
+    """get_spending_limit(workspace) / set_spending_limit(..., workspace=): one space's monthly limit and what the space
+    has been charged this month. Any member can read it; only the space's billing user (`billing_user`) can change it
+    (`can_edit`). `blocked` is set while this space can't start new things, whichever limit (its own or the billing
+    user's account limit) stopped it. Meaning of the limit: see AccountSpendingLimit."""
+
+    enabled: bool
+    namespace_name: str
+    workspace_name: str
+    billing_user: str | None
+    can_edit: bool
+    limit: SpendingLimitSetting | None
+    spent_this_month: str
+    percent: int | None
+    reached: bool
+    month_start: datetime | None
+    resets_at: datetime | None
+    account: SpendingLimitAccountSummary | None = None
+    blocked: SpendingLimitBlock | None = None
+    raw: dict = field(default_factory=dict, repr=False)
+    replayed: bool = False
+
+    @classmethod
+    def from_dict(cls, d: object) -> "WorkspaceSpendingLimit":
+        d = d if isinstance(d, dict) else {}
+        return cls(enabled=bool(d.get("enabled", False)), namespace_name=str(d.get("namespaceName", "") or ""),
+                   workspace_name=str(d.get("workspaceName", "") or ""), billing_user=_optional_str(d.get("billingUser")),
+                   can_edit=bool(d.get("canEdit", False)), limit=SpendingLimitSetting.from_dict(d.get("limit")),
+                   spent_this_month=str(d.get("spentThisMonth", "") or ""), percent=_optional_int_or_none(d.get("percent")),
+                   reached=bool(d.get("reached", False)), month_start=_as_utc(_parse_dt(d.get("monthStart"))),
+                   resets_at=_as_utc(_parse_dt(d.get("resetsAt"))),
+                   account=SpendingLimitAccountSummary.from_dict(d.get("account")),
+                   blocked=SpendingLimitBlock.from_dict(d.get("blocked")), raw=d,
+                   replayed=bool(d.get("replayed", False)))

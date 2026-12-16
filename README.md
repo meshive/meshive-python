@@ -146,6 +146,7 @@ except WaitTimeoutError:
 | `PermissionDeniedError` | 403: the key is **Read only**, or your workspace role can't make changes. |
 | `NotFoundError` | 404: no such pod, task, asset, ... |
 | `InsufficientCreditError` | 402: not enough credit to create or start something. |
+| `SpendingLimitError` | 402: a monthly spending limit was reached, so a new pod, task or serving is refused. `err.scope` is `"workspace"` or `"account"`. An `InsufficientCreditError`. |
 | `ConflictError` | 409: no capacity, a name already taken, a price above your cap, storage still in use, a workspace that isn't empty, ... `err.title` says which. |
 | `EndpointLockUnavailableError` | A pod was to be created or changed with a locked port, and the server can't lock ports right now. Nothing was created or changed. A `ConflictError`. |
 | `RateLimitError` | 429 after the automatic retries. `err.retry_after` says how long to wait. |
@@ -184,6 +185,7 @@ except WaitTimeoutError:
 | Watch a pod's usage and logs | `meshive pod-metrics <workspace> <pod>`, `meshive logs <workspace> <pod>` |
 | See why a pod keeps restarting, died or couldn't be created (out of RAM, out of GPU memory, ...) | `meshive pod <workspace> <pod>` (the line under its status, its EXITED table), `meshive logs <workspace> <pod>` (the run that ended comes first) |
 | Check your credit and spending | `meshive credit`, `meshive workspace <workspace>` |
+| Cap what you can spend in a month (account, or one space with `-w`), see this month's spend, or remove the cap | `meshive limits`, `meshive limits set --monthly 300 [--email-only]`, `meshive limits remove` (Python: `get_spending_limit`, `set_spending_limit`, `remove_spending_limit`) |
 | See what your API keys (and agents using them) did, with results | `meshive activity`, `meshive activity --reads` |
 | Host your own machines and see earnings | `meshive machines`, `meshive earnings`, `meshive payouts` |
 | Schedule maintenance on a hosted machine, list or unlist it for rent, or remove it | `meshive maintenance-schedule <machine> ...`, `meshive machine-list-for-rent <machine>`, `meshive machine-unlist <machine>`, `meshive machine-delete <machine>` |
@@ -210,6 +212,12 @@ Every command has `--help`. The [CLI reference](https://docs.meshive.ai/sdk-cli/
   The key is read from the `MESHIVE_ACCESS_KEY` environment variable or from `--key-file`, never from the command
   line. It answers only on 127.0.0.1 and refuses requests made by web pages on other sites; programs on your
   computer reach the port through it without a key, so stop it (Ctrl+C) when you are done.
+- **Monthly spending limit.** A limit on what everything you pay for may cost in a UTC calendar month, for your account
+  or for one space (`meshive limits -w <workspace>`; only its billing user can change it). A limit counts everything
+  charged that month. At 100% with the stop on (the default), running pods stop (their files are kept), servings
+  pause, running tasks stop, and new pods, tasks and servings are refused until the month resets or you raise the
+  limit; storage keeps billing and nothing is deleted. Emails go out at 50%, 80% and 100%; `--email-only` sends only
+  those. Leaving the workspace out means the account limit, not your Personal space.
 - **Saved secrets.** An API key or token saved once in a workspace (console: Settings > Keys > Secrets) can be used
   by name in a pod, task or template environment variable: pass `"{{secret:NAME}}"` as the value
   (`meshive.secret_ref("NAME")` in Python). The workload gets the value when it starts; the API never returns it.
@@ -241,6 +249,7 @@ The API key is looked up in this order: the `--api-key` option (or `Meshive(api_
 | `401` / `AuthenticationError` | The key is wrong or has expired. Create a new one under **Account → API keys** and log in again. |
 | `403` / `PermissionDeniedError` when creating or deleting | The key is **Read only**, or your role in that workspace is viewer. Use a **Read & write** key. |
 | `402` / `InsufficientCreditError` | Top up credit in the [console](https://console.meshive.ai). |
+| `402` / `SpendingLimitError` ("Spending Limit Reached") | A monthly spending limit stopped it. `meshive limits` shows the limit and the spend; raise it with `meshive limits set --monthly <USD>`, or wait for the month to reset (UTC, the 1st). Adding credit doesn't help. |
 | `409` with "No Capacity" | That GPU is sold out right now. `meshive gpus` shows what is available. |
 | A pod stays `creating` for minutes | `meshive transactions <workspace>` shows the current step, such as an image download and its progress. |
 | A script stops with exit code `2` | A command needed confirmation. Add `--yes`, or check first with `--estimate` (`--check` for `workspace-delete`). |

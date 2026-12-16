@@ -11,7 +11,7 @@ import pytest
 # `meshive.cli.__init__` does `from .main import main`, which shadows the
 # `main` submodule attribute — import the module explicitly via importlib.
 cli = importlib.import_module("meshive.cli.main")
-from meshive.exceptions import AuthenticationError, WaitTimeoutError
+from meshive.exceptions import AuthenticationError, MeshiveError, WaitTimeoutError
 from meshive.models import (
     ApiKey,
     Asset,
@@ -66,13 +66,15 @@ class FakeClient:
     def me(self):
         return WhoAmI("a@b.com", "alice", "user", raw={"email": "a@b.com"})
 
-    def list_workspaces(self):
+    def list_workspaces(self, *, include_personal=False):
+        hidden = [Workspace("nsp", "Personal", "", 1, "active", "0", WorkspaceResources(0, 0, 0),
+                            raw={"namespaceName": "nsp", "isPersonal": True}, is_personal=True)] if include_personal else []
         return [
             Workspace("ns", "Team", "d", 1, "active", "1.0",
                       WorkspaceResources(2, 0, 0), raw={"namespaceName": "ns"}, member_role="viewer"),
             Workspace("ns2", "Team2", "d", 1, "active", "1.0",
                       WorkspaceResources(1, 0, 0), raw={"namespaceName": "ns2"}),
-        ]
+        ] + hidden
 
     def list_pods(self, workspace):
         if workspace == "ns2":
@@ -453,9 +455,32 @@ def test_pods_all_respects_filters(capsys):
     assert "pod-stop" not in out and "pod-err" not in out
 
 
-def test_pods_requires_workspace_or_all(capsys):
-    assert cli.main(["pods"]) == 2
-    assert "provide a workspace" in capsys.readouterr().err
+def test_pods_without_workspace_lists_the_only_workspace(capsys, monkeypatch):
+    monkeypatch.setattr(FakeClient, "_workspace_or_default", lambda self, ws: "ns2", raising=False)
+    assert cli.main(["pods"]) == 0
+    out = capsys.readouterr().out
+    assert "pod-other" in out and "pod-run" not in out           # only that workspace's pods
+
+
+def test_pods_without_workspace_with_several_asks_for_one(capsys, monkeypatch):
+    def several(self, ws):
+        raise MeshiveError("This account has several workspaces, so one can't be picked for you: pass `workspace`.")
+    monkeypatch.setattr(FakeClient, "_workspace_or_default", several, raising=False)
+    assert cli.main(["pods"]) != 0
+    assert "several workspaces" in capsys.readouterr().err
+
+
+def test_workspace_given_is_not_replaced(capsys, monkeypatch):
+    def default(self, ws):  # pragma: no cover - must not be called
+        raise AssertionError("looked up a default although a workspace was given")
+    monkeypatch.setattr(FakeClient, "_workspace_or_default", default, raising=False)
+    assert cli.main(["pods", "ns"]) == 0
+    assert "pod-run" in capsys.readouterr().out
+
+
+def test_commands_on_an_existing_resource_still_need_the_workspace(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["pod", "pod-run"])                              # `pod WORKSPACE POD_NAME` — no default
 
 
 def test_pods_workspace_and_all_conflict(capsys):
@@ -1355,3 +1380,19 @@ def test_task_outputs_lists_and_downloads(tmp_path, capsys):
     assert "result.csv" in out and "2.0 KiB" in out
     assert cli.main(["task-outputs", "task_a", "--download", str(tmp_path)]) == 0
     assert "result.csv" in capsys.readouterr().out and (tmp_path / "result.csv").read_bytes() == b"ok"
+
+
+def test_create_commands_keep_the_workspace_and_any_option_order():
+    """Create commands still take WORKSPACE first, and an option between it and the name still parses."""
+    parser = cli.build_parser()
+    args = parser.parse_args(["pod-create", "ws", "--template", "5", "mypod"])
+    assert (args.workspace, args.name) == ("ws", "mypod")
+    args = parser.parse_args(["task-submit", "ws", "--script", "f.py", "train"])
+    assert (args.workspace, args.name) == ("ws", "train")
+
+
+def test_workspaces_include_personal_lists_a_left_out_personal(capsys):
+    assert cli.main(["workspaces", "-o", "name"]) == 0
+    assert capsys.readouterr().out.split() == ["ns", "ns2"]
+    assert cli.main(["workspaces", "--include-personal", "-o", "name"]) == 0
+    assert capsys.readouterr().out.split() == ["ns", "ns2", "nsp"]

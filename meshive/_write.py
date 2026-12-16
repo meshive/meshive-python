@@ -25,6 +25,27 @@ MAX_SCRIPT_BYTES = 256 * 1024
 TASK_DURATION_RANGE = (3600, 86400)
 
 
+class _Unset:
+    """The default of an argument whose None has a meaning of its own (update_template's registry_login_id: None
+    detaches the login, leaving it out keeps it)."""
+
+    _instance: "_Unset | None" = None
+
+    def __new__(cls) -> "_Unset":
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+        return cls._instance
+
+    def __repr__(self) -> str:
+        return "UNSET"
+
+    def __bool__(self) -> bool:
+        return False
+
+
+UNSET: Any = _Unset()
+
+
 def _require_str(value: Any, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a non-empty string")
@@ -211,6 +232,41 @@ def _port_number(value: Any, name: str) -> int:
     return value
 
 
+SIZE_MODES = ("fixed", "flexible")
+
+
+def _size_mode(value: Any, name: str) -> str | None:
+    """"fixed" or "flexible" (any case), or None to leave it to the server (fixed)."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or value.strip().lower() not in SIZE_MODES:
+        raise ValueError(f"{name} must be 'fixed' or 'flexible'")
+    return value.strip().lower()
+
+
+def _max_size_gb(value: Any, name: str) -> int | None:
+    """A flexible storage's max size in GiB, or None for no max (Unlimited)."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer (GiB), or None for no max size")
+    return value
+
+
+def _sized(size_gb: Any, size_mode: str | None, max_size_gb: Any, prefix: str = "") -> None:
+    """The size arguments fit together: a flexible storage starts at the server's initial size and grows as it fills,
+    so it takes no size_gb; a fixed one needs size_gb and has no max size."""
+    if size_mode == "flexible":
+        if size_gb is not None:
+            raise ValueError(f"{prefix}size_gb can't be set when size_mode is 'flexible': it starts small and grows as "
+                             "it fills (set max_size_gb to cap it)")
+        return
+    if size_gb is None:
+        raise ValueError(f"{prefix}size_gb is required unless size_mode is 'flexible'")
+    if max_size_gb is not None and max_size_gb is not UNSET:
+        raise ValueError(f"{prefix}max_size_gb applies only when size_mode is 'flexible'")
+
+
 def _usage_threshold(value: Any, name: str) -> float | None:
     """A usage warning threshold as a float (the server checks the range)."""
     if value is None:
@@ -225,7 +281,9 @@ def _usage_threshold(value: Any, name: str) -> float | None:
 
 def _local_volumes(items: Any) -> list[dict[str, Any]]:
     """New local storage created with the pod — [{"name", "mount_path", "size_gb", "usage_warning",
-    "usage_warning_threshold", "encrypted"}]. Only the shape is checked; size limits are the server's."""
+    "usage_warning_threshold", "encrypted", "size_mode", "max_size_gb", "delete_with_pod"}]. A flexible volume
+    (size_mode "flexible") takes no size_gb and may have a max_size_gb. Only the shape is checked; size limits are the
+    server's."""
     out: list[dict[str, Any]] = []
     for item in items or []:
         if not isinstance(item, Mapping):
@@ -237,16 +295,22 @@ def _local_volumes(items: Any) -> list[dict[str, Any]]:
         mount = _require_str(pick("mount_path", "mountPath"), "local_volumes[].mount_path")
         if not mount.startswith("/"):
             raise ValueError("local_volumes[].mount_path must be an absolute path")
+        mode = _size_mode(pick("size_mode", "sizeMode"), "local_volumes[].size_mode")
+        max_gb = _max_size_gb(pick("max_size_gb", "maxSizeGb"), "local_volumes[].max_size_gb")
         size = pick("size_gb", "sizeGb")
-        if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+        if size is not None and (isinstance(size, bool) or not isinstance(size, int) or size < 1):
             raise ValueError("local_volumes[].size_gb must be a positive integer (GiB)")
+        _sized(size, mode, max_gb, "local_volumes[].")
         threshold = _usage_threshold(pick("usage_warning_threshold", "usageWarningThreshold"),
                                      "local_volumes[].usage_warning_threshold")
         warning, encrypted = pick("usage_warning", "usageWarning"), item.get("encrypted")
+        with_pod = pick("delete_with_pod", "deleteWithPod")
         out.append(_drop_none({
             "name": _require_str(item.get("name"), "local_volumes[].name"), "mountPath": mount, "sizeGb": size,
             "usageWarning": None if warning is None else bool(warning), "usageWarningThreshold": threshold,
             "encrypted": None if encrypted is None else bool(encrypted),
+            "sizeMode": mode, "maxSizeGb": max_gb,
+            "deleteWithPod": None if with_pod is None else bool(with_pod),
         }))
     return out
 
@@ -621,15 +685,21 @@ def delete_pod_params(workspace: str, delete_local_storages: Iterable[str] | Non
 
 # --- Storage ------------------------------------------------------------------
 
-def storage_body(name: str, size_gb: int, *, storage_type: str, disk_type: str, encrypted: bool,
+def storage_body(name: str, size_gb: int | None, *, storage_type: str, disk_type: str, encrypted: bool,
                  region: str | None, max_price_per_hour: Any, usage_warning: bool | None = None,
-                 usage_warning_threshold: Any = None) -> dict[str, Any]:
+                 usage_warning_threshold: Any = None, size_mode: str | None = None,
+                 max_size_gb: int | None = None) -> dict[str, Any]:
     """Standalone storage. Which types the server creates this way is its rule (today network storage only — local
     storage is created with a pod, see create_pod(local_volumes=...)), so storage_type is passed through, and so is
     the minimum size. The server ignores disk_type (always NVMe) and region, so neither is sent. The usage warning
-    settings are sent only when given (the server's default threshold is 0.9)."""
-    if isinstance(size_gb, bool) or not isinstance(size_gb, int) or size_gb < 1:
+    settings are sent only when given (the server's default threshold is 0.9). size_mode "flexible" takes no size_gb
+    (the storage starts small and grows as it fills) and may have a max_size_gb; size_mode and max_size_gb are sent
+    only when given."""
+    mode = _size_mode(size_mode, "size_mode")
+    max_gb = _max_size_gb(max_size_gb, "max_size_gb")
+    if size_gb is not None and (isinstance(size_gb, bool) or not isinstance(size_gb, int) or size_gb < 1):
         raise ValueError("size_gb must be a positive integer")
+    _sized(size_gb, mode, max_gb)
     kind = _require_str(storage_type, "storage_type")
     kind = next((t for t in STORAGE_TYPES if t.lower() == kind.lower()), kind)
     if disk_type is not None and str(disk_type).strip().lower() != "nvme":
@@ -642,13 +712,17 @@ def storage_body(name: str, size_gb: int, *, storage_type: str, disk_type: str, 
         "maxPricePerHourUsd": _price(max_price_per_hour, "max_price_per_hour"),
         "usageWarning": None if usage_warning is None else bool(usage_warning),
         "usageWarningThreshold": _usage_threshold(usage_warning_threshold, "usage_warning_threshold"),
+        "sizeMode": mode, "maxSizeGb": max_gb,
     })
 
 
 def storage_update_body(*, name: str | None = None, size_gb: int | None = None, usage_warning: bool | None = None,
-                        usage_warning_threshold: Any = None) -> dict[str, Any]:
+                        usage_warning_threshold: Any = None, size_mode: str | None = None,
+                        max_size_gb: Any = UNSET) -> dict[str, Any]:
     """PATCH /storages/{pv} (and its estimate) body — only what is given is sent; the rest keeps its current value.
-    The minimum size and that storage can only grow are the server's rules."""
+    The minimum size and that storage can only grow are the server's rules. size_mode switches a storage between
+    "fixed" and "flexible"; max_size_gb sets a flexible storage's max size in GiB, and None removes it (Unlimited).
+    Whether size_gb fits the storage's mode is the server's rule (a flexible storage grows by itself)."""
     if size_gb is not None and (isinstance(size_gb, bool) or not isinstance(size_gb, int) or size_gb < 1):
         raise ValueError("size_gb must be a positive integer (GiB)")
     body = _drop_none({
@@ -656,9 +730,13 @@ def storage_update_body(*, name: str | None = None, size_gb: int | None = None, 
         "sizeGb": size_gb,
         "usageWarning": None if usage_warning is None else bool(usage_warning),
         "usageWarningThreshold": _usage_threshold(usage_warning_threshold, "usage_warning_threshold"),
+        "sizeMode": _size_mode(size_mode, "size_mode"),
     })
+    if max_size_gb is not UNSET:
+        body["maxSizeGb"] = _max_size_gb(max_size_gb, "max_size_gb")   # None is sent: no max size
     if not body:
-        raise ValueError("pass at least one of name, size_gb, usage_warning, usage_warning_threshold")
+        raise ValueError("pass at least one of name, size_gb, usage_warning, usage_warning_threshold, size_mode, "
+                         "max_size_gb")
     return body
 
 
@@ -1382,26 +1460,6 @@ def fan_curve_body(mode: Any, points: Any = None) -> dict[str, Any]:
 
 
 # --- Image inspection and custom templates -------------------------------------
-
-class _Unset:
-    """The default of an argument whose None has a meaning of its own (update_template's registry_login_id: None
-    detaches the login, leaving it out keeps it)."""
-
-    _instance: "_Unset | None" = None
-
-    def __new__(cls) -> "_Unset":
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-        return cls._instance
-
-    def __repr__(self) -> str:
-        return "UNSET"
-
-    def __bool__(self) -> bool:
-        return False
-
-
-UNSET: Any = _Unset()
 
 
 def image_inspect_body(image: str, *, registry_login_id: int | None = None,

@@ -104,6 +104,12 @@ class Workspace:
     member_role: str | None = None
     # Current billing members. A billing-role transfer changes this display information; [] means no owner is known.
     owner_emails: list[str] = field(default_factory=list)
+    # True for the account's Personal space — the one private space every account gets (no members, can't be renamed or
+    # deleted). False on servers that don't send it.
+    is_personal: bool = False
+    # The name a Personal space had before Meshive renamed it to "Personal" (an unnamed workspace used alone became the
+    # account's Personal space). None for every other workspace and on servers that don't send it.
+    previous_name: str | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "Workspace":
@@ -119,6 +125,8 @@ class Workspace:
             updated_at=_parse_dt(d.get("updatedAt")),
             member_role=d.get("memberRole"),
             owner_emails=list(d.get("ownerEmails") or []),
+            is_personal=bool(d.get("isPersonal")),
+            previous_name=d.get("previousName") or None,
             raw=d,
         )
 
@@ -194,13 +202,22 @@ class ConnectCredential:
 
 @dataclass
 class PodStorage:
-    """A volume mounted by a Pod. Capacity is in MiB; names are display data."""
+    """A volume mounted by a Pod. Capacity is in MiB; names are display data.
+
+    `size_mode` is "fixed" or "flexible" (grows as it fills; `capacity` is then its size now) and `max_size_gb` a
+    flexible volume's max size (None: no max, or fixed). `delete_with_pod` marks local storage created with the pod
+    to be deleted with it, as chosen when it was created; deleting the pod still deletes only the storages named in
+    delete_pod(delete_local_storages=...).
+    """
 
     pv_name: str
     user_alias: str
     mount_path: str
     capacity: int
     storage_type: str
+    size_mode: str = "fixed"
+    max_size_gb: int | None = None
+    delete_with_pod: bool = False
 
     @classmethod
     def from_dict(cls, d: dict) -> "PodStorage":
@@ -210,6 +227,9 @@ class PodStorage:
             mount_path=str(d.get("mountPath", "") or ""),
             capacity=_as_int(d.get("capacity")),
             storage_type=str(d.get("storageType", "") or ""),
+            size_mode=str(d.get("sizeMode") or "fixed"),
+            max_size_gb=_optional_int(d.get("maxSizeGb")),
+            delete_with_pod=bool(d.get("deleteWithPod", False)),
         )
 
 
@@ -1457,7 +1477,9 @@ class Storage:
     means the volume's machine is in a maintenance window now (`maintenance_start`/`maintenance_end`); the volume
     isn't billed during it. `downloader_state` is the state of the access pod that serves the volume's files
     (running, creating, error, unavailable or missing; None from servers that don't send it). The rest of the
-    host machine's data is in `.raw`.
+    host machine's data is in `.raw`. `size_mode` is "fixed" or "flexible": a flexible volume grows as it fills
+    (`total_size` is its size now) up to `max_size_gb` (GiB; None means no max) and is billed at its current size.
+    `delete_with_pod` marks local storage created with a pod to be deleted with it, as chosen when it was created.
     """
 
     pv_name: str               # lookup key
@@ -1483,12 +1505,18 @@ class Storage:
     location: str | None = None          # where the volume's machine is
     downloader_state: str | None = None
     downloader_restarts: list[StorageAccessRestart] = field(default_factory=list)   # newest first
+    size_mode: str = "fixed"
+    max_size_gb: int | None = None
+    delete_with_pod: bool = False
 
     @classmethod
     def from_dict(cls, d: dict) -> "Storage":
         machine = _dict(d.get("machine"))
         threshold = _as_optional_float(d.get("usageWarningThreshold"))
         return cls(
+            size_mode=str(d.get("sizeMode") or "fixed"),
+            max_size_gb=_optional_int(d.get("maxSizeGb")),
+            delete_with_pod=bool(d.get("deleteWithPod", False)),
             usage_warning=bool(d.get("usageWarning", False)),
             usage_warning_threshold=0.9 if threshold is None else threshold,
             maintenance_start=_parse_dt(d.get("maintenanceStart")),
@@ -1895,9 +1923,29 @@ _SECRET_MASK = "***"
 
 
 @dataclass
+class EnvSecretRef:
+    """What an env value that is a reference points at. `kind` is "secret" (a workspace secret; `name` is its name)
+    or "hf_token" (a saved Hugging Face token; `name` is its label, shown to admin and billing members only).
+    `missing` means the saved value was deleted: the workload fails to start until the variable is changed."""
+
+    kind: str
+    name: str | None = None
+    missing: bool = False
+
+    @classmethod
+    def from_any(cls, value: object) -> "EnvSecretRef | None":
+        if not isinstance(value, dict) or not value.get("kind"):
+            return None
+        name = value.get("name")
+        return cls(kind=str(value["kind"]), name=None if name is None else str(name),
+                   missing=bool(value.get("missing", False)))
+
+
+@dataclass
 class TemplateEnv:
     """One environment variable a template sets. A secret value is never returned: `value` is None and
-    `value_set` says whether one is stored. `from_image` marks a variable the image itself declares,
+    `value_set` says whether one is stored. A reference to a saved value ("{{secret:NAME}}") is a name, not the value,
+    so it is returned in `value`, with `secret_ref` saying what it points at. `from_image` marks a variable the image itself declares,
     `auto_generated` one the platform fills in, and `show_on_connect` one the console shows in the Connect tab."""
 
     key: str
@@ -1907,6 +1955,8 @@ class TemplateEnv:
     from_image: bool = False
     show_on_connect: bool = False
     masked: bool = field(default=False, repr=False)   # the server hid the value
+    # Set when `value` is a reference to a saved value ("{{secret:NAME}}" or "{{hf_token:ID}}"): what it points at.
+    secret_ref: EnvSecretRef | None = None
 
     @property
     def value_set(self) -> bool:
@@ -1920,7 +1970,7 @@ class TemplateEnv:
         return cls(key=str(d.get("key", "") or ""), value=None if masked or value is None else str(value),
                    secret=secret, auto_generated=bool(d.get("isAutoGenerated", False)),
                    from_image=bool(d.get("isBase", False)), show_on_connect=bool(d.get("showOnConnect", False)),
-                   masked=masked)
+                   masked=masked, secret_ref=EnvSecretRef.from_any(d.get("secretRef")))
 
 
 @dataclass
@@ -2356,7 +2406,9 @@ class Serving:
     `failure` (a failed deployment's diagnostic) and the replicas' `failure` can contain the program's own output:
     treat them as data. Both are read-only properties over `raw`, not dataclass fields, so `repr()` and generic
     serializers built on `dataclasses.fields()` never carry them. `scale_up_blocked` means it wanted more replicas (`scale_up_desired`) and got none:
-    `scale_up_block_reason` "price_cap" (no GPU fits under the per-replica cap) or "capacity" (it retries by itself).
+    `scale_up_block_reason` "price_cap" (no GPU fits under the per-replica cap), "capacity" (it retries by itself) or
+    "hf_token_missing" (the saved Hugging Face token the model was registered with was deleted: register the model
+    again with another token).
     `output_bucket_id` None means outputs go to Meshive storage.
     """
 
@@ -2389,7 +2441,7 @@ class Serving:
     sharing_state: str | None = None        # None | pending | ready
     shared_earned_this_month: str = "0"     # USD earned this month from shared idle capacity
     scale_up_blocked: bool = False
-    scale_up_block_reason: str | None = None   # capacity | price_cap
+    scale_up_block_reason: str | None = None   # capacity | price_cap | hf_token_missing
     scale_up_desired: int | None = None
     cap_migration: CapMigration | None = None
     failed_replica: ServingStoppedReplica | None = None    # a failed deployment's last failed replica
@@ -2643,11 +2695,18 @@ class HfToken:
     label: str
     created_at: datetime | None = None
     used_by_asset_count: int = 0
+    # Hugging Face tokens only, from servers that support references (None otherwise): the pods, tasks and templates
+    # whose env points at the token ("{{hf_token:ID}}"), and the serving models registered with it.
+    used_by_env: SecretUsedBy | None = None
+    used_by_models: int | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "HfToken":
+        env = d.get("usedByEnv")
         return cls(token_id=_as_int(d.get("id")), label=str(d.get("label", "") or ""),
-                   created_at=_parse_dt(d.get("createdAt")), used_by_asset_count=_as_int(d.get("usedByAssetCount")))
+                   created_at=_parse_dt(d.get("createdAt")), used_by_asset_count=_as_int(d.get("usedByAssetCount")),
+                   used_by_env=SecretUsedBy.from_dict(env) if isinstance(env, dict) else None,
+                   used_by_models=_optional_int(d.get("usedByModels")))
 
 
 # Task.outputs phases while the outputs are on their way into Assets.
@@ -2815,6 +2874,8 @@ class Task:
     # Detail only (None in listings). `script`, `requirements` and `env` are properties below.
     args: list[str] | None = None
     secret_env_keys: list[str] | None = None
+    # Detail only: the env keys whose value is a reference to a saved value, and what each points at.
+    env_secret_refs: dict[str, EnvSecretRef] | None = None
     output_bucket_id: int | None = None    # the connected bucket outputs go to; None = Meshive storage
     project: TaskProject | None = None
     compute_rate_per_hour: str | None = None   # USD/h for GPU/CPU/RAM (same as price_per_hour)
@@ -2836,8 +2897,9 @@ class Task:
 
     @property
     def env(self) -> dict[str, str] | None:
-        """The submitted environment (detail only). Secret values come as "***" (`secret_env_keys` names them);
-        empty for workspace viewers."""
+        """The submitted environment (detail only). Secret values come as "***" (`secret_env_keys` names them),
+        except a reference to a saved value ("{{secret:NAME}}"), which is a name and comes as is; empty for workspace
+        viewers."""
         env = self.raw.get("env")
         return {str(k): str(v) for k, v in env.items()} if isinstance(env, dict) else None
 
@@ -2863,6 +2925,7 @@ class Task:
             fetch_progress=fetch if isinstance(fetch, dict) else None,
             args=_str_list(d.get("commandArgs")),
             secret_env_keys=_str_list(d.get("secretEnvKeys")),
+            env_secret_refs=_env_secret_refs(d.get("envSecretRefs")),
             output_bucket_id=_optional_int(d.get("storageCredentialId")),
             project=TaskProject.from_dict(project) if isinstance(project, dict) else None,
             compute_rate_per_hour=_optional_str(d.get("computeRatePerHour")),
@@ -3735,6 +3798,114 @@ class CredentialUsage:
     def from_dict(cls, d: dict) -> "CredentialUsage":
         return cls(asset_id=str(d.get("assetExternalId", d.get("assetId", "")) or ""), name=str(d.get("name", "") or ""),
                    active_pod_count=_as_int(d.get("activePodCount")))
+
+
+@dataclass
+class SecretUsedBy:
+    """How many pods, tasks and custom templates have an env value that points at a saved value."""
+
+    pods: int = 0
+    tasks: int = 0
+    templates: int = 0
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "SecretUsedBy":
+        return cls(pods=_as_int(d.get("pods")), tasks=_as_int(d.get("tasks")), templates=_as_int(d.get("templates")))
+
+
+@dataclass
+class WorkspaceSecret:
+    """A value saved in a workspace (list_secrets): its name and what uses it, never the value. A pod, task or template
+    env uses it with the value "{{secret:NAME}}" (meshive.secret_ref). Values are saved and replaced in the console."""
+
+    secret_id: int
+    name: str
+    created_at: datetime | None = None
+    value_updated_at: datetime | None = None
+    used_by: SecretUsedBy = field(default_factory=SecretUsedBy)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "WorkspaceSecret":
+        used = d.get("usedBy")
+        return cls(secret_id=_as_int(d.get("id")), name=str(d.get("name", "") or ""),
+                   created_at=_parse_dt(d.get("createdAt")), value_updated_at=_parse_dt(d.get("valueUpdatedAt")),
+                   used_by=SecretUsedBy.from_dict(used) if isinstance(used, dict) else SecretUsedBy())
+
+
+@dataclass
+class SecretUsagePod:
+    pod_name: str
+    user_alias: str | None = None
+    status: str | None = None
+
+
+@dataclass
+class SecretUsageTask:
+    task_id: str
+    name: str | None = None
+    status: str | None = None
+
+
+@dataclass
+class SecretUsageTemplate:
+    template_id: int
+    name: str | None = None
+
+
+@dataclass
+class SecretUsage:
+    """The pods (stopped ones included), unfinished tasks and custom templates whose env points at a saved value
+    (get_secret_usage). They read it every time they start: deleting it makes their next start fail. Names can come
+    from other members."""
+
+    pods: list[SecretUsagePod] = field(default_factory=list)
+    tasks: list[SecretUsageTask] = field(default_factory=list)
+    templates: list[SecretUsageTemplate] = field(default_factory=list)
+
+    @staticmethod
+    def _parts(d: dict) -> dict:
+        return {
+            "pods": [SecretUsagePod(pod_name=str(p.get("podName", "") or ""), user_alias=_optional_str(p.get("userAlias")),
+                                    status=_optional_str(p.get("status")))
+                     for p in d.get("pods") or [] if isinstance(p, dict)],
+            "tasks": [SecretUsageTask(task_id=str(t.get("externalId", "") or ""), name=_optional_str(t.get("name")),
+                                      status=_optional_str(t.get("status")))
+                      for t in d.get("tasks") or [] if isinstance(t, dict)],
+            "templates": [SecretUsageTemplate(template_id=_as_int(t.get("id")), name=_optional_str(t.get("name")))
+                          for t in d.get("templates") or [] if isinstance(t, dict)],
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "SecretUsage":
+        return cls(**cls._parts(d))
+
+
+@dataclass
+class HfTokenModel:
+    """A serving model registered with a saved Hugging Face token (it points at the token, so a new value applies and a
+    deleted token stops its new replicas). `servings` counts its servings that aren't deleted (paused ones included),
+    `running_servings` those with a replica up now (they keep the value they started with until they restart)."""
+
+    registration_id: int
+    name: str
+    servings: int = 0
+    running_servings: int = 0
+
+
+@dataclass
+class HfTokenReferences(SecretUsage):
+    """What points at a saved Hugging Face token instead of a copy of it (get_hf_token_references): pods, tasks and
+    templates with "{{hf_token:ID}}" in their env, and the serving models registered with it. The assets linked with
+    the token are listed by get_hf_token_usage."""
+
+    models: list[HfTokenModel] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "HfTokenReferences":
+        return cls(**cls._parts(d), models=[
+            HfTokenModel(registration_id=_as_int(m.get("registrationId")), name=str(m.get("name", "") or ""),
+                         servings=_as_int(m.get("servings")), running_servings=_as_int(m.get("runningServings")))
+            for m in d.get("models") or [] if isinstance(m, dict)])
 
 
 @dataclass
@@ -4617,7 +4788,11 @@ class ResourceAction:
 
 @dataclass
 class StorageEstimate:
-    """POST /v1/sdk/storages/estimate response."""
+    """POST /v1/sdk/storages/estimate response.
+
+    `max_size_gb` is the largest size a storage node can take now. For a flexible storage (`size_mode` "flexible"),
+    `size_gb` and the price are its starting size, and `flexible_max_size_gb` is the max size it may grow to (None: no
+    max)."""
 
     price_per_hour: str
     price_per_gb_month: str
@@ -4627,13 +4802,16 @@ class StorageEstimate:
     disk_type: str = "NVMe"        # the price is set by the (storage_type, disk_type) combination
     note: str = ""
     raw: dict = field(default_factory=dict, repr=False)
+    size_mode: str = "fixed"
+    flexible_max_size_gb: int | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "StorageEstimate":
         return cls(price_per_hour=str(d.get("pricePerHourUsd", "0")), price_per_gb_month=str(d.get("pricePerGbMonthUsd", "0")),
                    size_gb=_as_int(d.get("sizeGb")), storage_type=str(d.get("storageType", "")),
                    max_size_gb=_as_int(d.get("maxSizeGb")), disk_type=str(d.get("diskType") or "NVMe"),
-                   note=d.get("note") or "", raw=d)
+                   note=d.get("note") or "", raw=d, size_mode=str(d.get("sizeMode") or "fixed"),
+                   flexible_max_size_gb=_optional_int(d.get("flexibleMaxSizeGb")))
 
 
 @dataclass
@@ -4678,6 +4856,8 @@ class StorageUpdateEstimate:
     usage_warning_threshold: float | None = None
     note: str = ""
     raw: dict = field(default_factory=dict, repr=False)
+    size_mode: str | None = None              # "fixed" | "flexible" after the change (None from older servers)
+    flexible_max_size_gb: int | None = None   # a flexible storage's max size after the change (None: no max)
 
     @classmethod
     def from_dict(cls, d: dict) -> "StorageUpdateEstimate":
@@ -4687,7 +4867,8 @@ class StorageUpdateEstimate:
                    current_price_per_hour=_optional_str(d.get("currentPricePerHourUsd")),
                    usage_warning=_optional_bool(d.get("usageWarning")),
                    usage_warning_threshold=_as_optional_float(d.get("usageWarningThreshold")),
-                   note=d.get("note") or "", raw=d)
+                   note=d.get("note") or "", raw=d, size_mode=_optional_str(d.get("sizeMode")),
+                   flexible_max_size_gb=_optional_int(d.get("flexibleMaxSizeGb")))
 
 
 @dataclass
@@ -7130,3 +7311,10 @@ class ActivityPage:
         if kind == "reads":
             return cls(items=[ReadActivity.from_dict(r) for r in rows], total=None, raw=d)
         return cls(items=[ActivityEvent.from_dict(r) for r in rows], total=_optional_int(d.get("total")), raw=d)
+
+
+def _env_secret_refs(value: object) -> dict[str, EnvSecretRef] | None:
+    if not isinstance(value, dict):
+        return None
+    out = {str(key): EnvSecretRef.from_any(info) for key, info in value.items()}
+    return {key: ref for key, ref in out.items() if ref is not None}

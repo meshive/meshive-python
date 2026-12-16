@@ -1,6 +1,7 @@
 from ._client import AsyncMeshive, Meshive
 from ._version import __version__
 from .formatting import format_hourly, format_usd
+from .secret_refs import SecretRef, hf_token_ref, is_secret_ref, parse_secret_ref, secret_ref
 from .exceptions import (
     AuthenticationError,
     ConfigurationError,
@@ -18,6 +19,15 @@ from .exceptions import (
     WaitTimeoutError,
 )
 from .models import (
+    EnvSecretRef,
+    HfTokenModel,
+    HfTokenReferences,
+    SecretUsage,
+    SecretUsagePod,
+    SecretUsageTask,
+    SecretUsageTemplate,
+    SecretUsedBy,
+    WorkspaceSecret,
     AccessKey,
     AccessKeyCreated,
     PortLock,
@@ -270,6 +280,12 @@ __all__ = [
     # Display helpers (same amounts as the console)
     "format_hourly",
     "format_usd",
+    # References to saved values for an env value ("{{secret:NAME}}", "{{hf_token:ID}}")
+    "SecretRef",
+    "secret_ref",
+    "hf_token_ref",
+    "is_secret_ref",
+    "parse_secret_ref",
     # clients
     "Meshive",
     "AsyncMeshive",
@@ -352,6 +368,15 @@ __all__ = [
     "UploadedAsset",
     "ModelDetection",
     "HfToken",
+    "HfTokenReferences",
+    "HfTokenModel",
+    "WorkspaceSecret",
+    "SecretUsedBy",
+    "SecretUsage",
+    "SecretUsagePod",
+    "SecretUsageTask",
+    "SecretUsageTemplate",
+    "EnvSecretRef",
     "Task",
     "TaskInputAsset",
     "TaskProject",

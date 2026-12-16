@@ -12,6 +12,56 @@ Upgrade with:
 pip install -U meshive
 ```
 
+## v1.14.0
+
+Workspace secrets: values saved once in a workspace that a pod, task or custom template uses by name. Flexible
+storage size: storage that grows as it fills. Code written for 1.13 keeps running.
+
+### Added
+
+- **References to saved values for an env value.** `env={"WANDB_API_KEY": meshive.secret_ref("WANDB_API_KEY")}` sends
+  `"{{secret:WANDB_API_KEY}}"`, which the workload receives as the saved value when it starts;
+  `meshive.hf_token_ref(token_id)` points at a saved Hugging Face token the same way. The value itself never goes
+  through the API. `meshive.parse_secret_ref` and `meshive.is_secret_ref` read a value the way the server does: only a
+  whole value is a reference. A reference is always stored as a secret variable, so `secret_keys` isn't needed.
+- **`list_secrets`, `get_secret_usage` and `delete_secret`.** List a workspace's saved secrets by name with how many
+  pods, tasks and templates use each, see which ones, and delete one. Values are saved and replaced in the console
+  only; the API never returns them. Deleting a secret leaves running pods as they are, and every pod or task that
+  uses it fails to start from then on. Admin or billing role; an older server says it doesn't support them.
+- **`get_hf_token_references`.** What points at a saved Hugging Face token instead of a copy of it: pods, tasks and
+  templates with `{{hf_token:ID}}` in their env, and the serving models registered with the token (with how many of
+  their servings exist and how many are running). `get_hf_token_usage` still lists the linked assets.
+- **Reference fields.** `TemplateEnv.secret_ref` and `Task.env_secret_refs` say what a reference points at and
+  whether it was deleted (`missing`); a reference value is returned as is instead of `"***"`.
+  `HfToken.used_by_env` and `HfToken.used_by_models` count what points at a token.
+- **`Serving.scale_up_block_reason` can be `"hf_token_missing"`**: the saved Hugging Face token the model was
+  registered with was deleted, so no new replica can start until the model is registered again with another token.
+- **Flexible storage size.** `create_storage(name, size_mode="flexible", max_size_gb=200)` creates storage that
+  starts at 10 GiB, grows as it fills and is billed at its current size; leave out `size_gb`, and leave
+  `max_size_gb` out (or None) for no max size. `update_storage(..., size_mode="flexible" | "fixed")` switches an
+  existing storage either way without changing its size, and `max_size_gb` changes the max size (None removes it;
+  leaving it out keeps it). A pod's new local storage takes the same `size_mode` and `max_size_gb` in
+  `local_volumes`, plus `delete_with_pod`, which the console uses to suggest deleting that storage with the pod.
+  Where the server doesn't offer flexible storage, it answers 400 with `code` `flexible_size_unavailable`.
+- **Size fields.** `Storage.size_mode`, `Storage.max_size_gb` and `Storage.delete_with_pod`, the same on
+  `PodStorage`, and `StorageEstimate.size_mode` / `flexible_max_size_gb` (also on `StorageUpdateEstimate`).
+  `StorageEstimate.max_size_gb` still means the largest size a storage node can take now.
+- **CLI.** `meshive storage-create <workspace> <name> --flexible [--max-size 200]`,
+  `meshive storage-update <workspace> <storage> --flexible | --fixed [--max-size N | --no-max-size]`, and
+  `--local-volume NAME:/PATH:flexible[/MAX_GB]`. `meshive storages` marks flexible storage `(flex)` and
+  `meshive storage` shows its size mode.
+
+### Changed
+
+- **An omitted `workspace` means your only workspace.** Methods that take an optional `workspace` use the account's
+  only workspace from `list_workspaces()` and raise `MeshiveError` naming the workspaces when there are several or
+  none, instead of always using the Personal space. `list_workspaces(include_personal=True)` also lists a Personal
+  space the server leaves out of the default list, and `Workspace.previous_name` is the name a Personal space had
+  before it was renamed. CLI: `meshive workspaces --include-personal`.
+- **The usage warning is on by default for new storage** (at 90% full), on servers that turn it on by default;
+  `usage_warning=False` (CLI: `storage-create --no-usage-warning`) turns it off. Flexible storage gets an email when
+  it can't grow instead.
+
 ## v1.13.0
 
 Long uploads to Asset Hub now say how far they are. Code written for 1.12 keeps running.

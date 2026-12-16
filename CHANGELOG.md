@@ -40,6 +40,13 @@ Call things by the names you see in the console: `meshive pod-stop Personal trai
   (`MeshiveAPIError` 400, code `ambiguous_name`); pass the ID of the one you mean. Nothing is guessed.
 - **Submitting a task under a name that is taken adds a number** (`nightly-2`, `nightly-3`), on servers that look names
   up. `TaskSubmitted.task.name` is the name it got.
+- **`meshive port-forward` sends the access key only to a port that was locked when it started.** On a port that was
+  unlocked then, the key is never sent. If you lock the port while forwarding to it, requests get 401 and the
+  forwarder says once that you should start it again, after which the key is sent. While a lock is still being
+  applied, the key is not sent yet either.
+- **`meshive ssh` and `meshive ssh-config` look for `ssh` only in the directories on PATH that are full paths**, never
+  in the current directory, and on Windows take only `ssh.exe` (then the one that ships with Windows). A file named
+  `ssh` in the folder you run them from is not used.
 
 ### Good to know
 

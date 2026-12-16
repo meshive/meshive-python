@@ -12,7 +12,7 @@ Upgrade with:
 pip install -U meshive
 ```
 
-## Unreleased
+## v1.14.0
 
 Workspace secrets: values saved once in a workspace that a pod, task or custom template uses by name. Flexible
 storage size: storage that grows as it fills. Code written for 1.13 keeps running.
@@ -53,6 +53,11 @@ storage size: storage that grows as it fills. Code written for 1.13 keeps runnin
 
 ### Changed
 
+- **An omitted `workspace` means your only workspace.** Methods that take an optional `workspace` use the account's
+  only workspace from `list_workspaces()` and raise `MeshiveError` naming the workspaces when there are several or
+  none, instead of always using the Personal space. `list_workspaces(include_personal=True)` also lists a Personal
+  space the server leaves out of the default list, and `Workspace.previous_name` is the name a Personal space had
+  before it was renamed. CLI: `meshive workspaces --include-personal`.
 - **The usage warning is on by default for new storage** (at 90% full), on servers that turn it on by default;
   `usage_warning=False` (CLI: `storage-create --no-usage-warning`) turns it off. Flexible storage gets an email when
   it can't grow instead.

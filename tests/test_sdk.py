@@ -945,7 +945,7 @@ def test_get_workspace_parses():
 def test_get_workspace_encodes_path():
     seen = {}
     sync_client(_capture(WORKSPACE_DETAIL, seen)).get_workspace("a/b")
-    assert seen["url"] == "https://api.test/v1/sdk/workspaces/a%2Fb"   # can't change the path structure
+    assert seen["url"] == "https://api.test/v1/sdk/workspaces/a%252Fb"   # can't change the path structure
 
 
 def test_list_members_parses():
@@ -1092,7 +1092,7 @@ def test_get_template_int_id_and_workspace():
     client.get_template("12", workspace="team-ns")
     assert seen["params"] == {"workspace": "team-ns"}
     with pytest.raises(ValueError):
-        client.get_template("twelve")
+        client.get_template(" ")
     with pytest.raises(ValueError):
         client.get_template(True)
 

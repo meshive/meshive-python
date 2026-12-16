@@ -3,8 +3,10 @@ import getpass
 import json
 import math
 import os
+import re
 import ssl
 import sys
+import warnings
 from collections.abc import Callable
 from datetime import datetime, timezone
 
@@ -16,7 +18,7 @@ from . import _write as write_cli
 from .. import _config, _credentials
 from .._version import __version__
 from .._client import Meshive
-from ..exceptions import MeshiveError, NotFoundError
+from ..exceptions import MeshiveError, MeshiveNotice, NotFoundError
 from ..models import (
     ACTIVITY_OUTCOMES,
     ActivityEvent,
@@ -86,7 +88,7 @@ ASSET_STATUSES = ("active", "source_missing", "frozen", "deleted", "purged", "me
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="meshive",
         description="Meshive GPU Cloud CLI",
         epilog=(
@@ -116,6 +118,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  meshive logs <ws> <pod>        A pod's logs (meshive task-logs <task> for a task)\n"
             "  meshive port-forward <ws> <pod> <port>  (a locked port at http://127.0.0.1:<port>; key in MESHIVE_ACCESS_KEY)\n"
             "\n"
+            "Names: <ws>, <pod> and the rest take the name shown in the console, or an ID. Leave <ws> out for your\n"
+            "  Personal space.\n"
+            "\n"
             "Write commands (need a key with the write scope; the ones that spend, open or delete ask first,\n"
             "  --yes skips that):\n"
             "  meshive workspace-create [name] [--estimate] [--wait]  (free; --wait returns once it is running)\n"
@@ -125,6 +130,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  meshive model-sets <ws> --template ID  (the SLUGs a template offers)\n"
             "  meshive pod-update <ws> <pod> --gpu MODEL [--estimate]\n"
             "  meshive pod-stop|pod-start|pod-restart|pod-delete <ws> <pod>\n"
+            "    e.g. meshive pod-stop Personal my-pod, or just meshive pod-stop my-pod\n"
             "  meshive storage-create <ws> <name> --size GiB  meshive storage-delete <ws> <pv>\n"
             "  meshive storage-update <ws> <pv> --size GiB\n"
             "  meshive storage-connect <ws> <pv>  (SSH and SFTP access to a storage)\n"
@@ -187,14 +193,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_workspace = sub.add_parser("workspace", parents=[common],
                                  help="Show a single workspace (cost & resource summary).")
-    p_workspace.add_argument("workspace", help="Workspace ID (namespace name). See ID column of `meshive workspaces`.")
+    p_workspace.add_argument("workspace", help="Workspace name or ID (see `meshive workspaces`). Leave it out for your Personal space.")
 
     p_members = sub.add_parser("members", parents=[common], help="List members of a workspace.")
-    p_members.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit if you have only one workspace.")
+    p_members.add_argument("workspace", nargs="?", help="Workspace name or ID. Leave it out for your Personal space.")
 
     # --- pods -----------------------------------------------------------------
     p_pods = sub.add_parser("pods", parents=[common], help="List pods in a workspace (or all).")
-    p_pods.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit if you have only one workspace; --all lists every workspace.")
+    p_pods.add_argument("workspace", nargs="?", help="Workspace name or ID. Leave it out for your Personal space; --all lists every workspace.")
     p_pods.add_argument("--all", action="store_true", dest="all_workspaces",
                         help="List pods across every workspace (adds a WORKSPACE column).")
     # Client-side filter (the server takes no filter parameters).
@@ -213,8 +219,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_pod = sub.add_parser("pod", parents=[common], help="Show a single pod.")
-    p_pod.add_argument("workspace", help="Workspace ID (namespace name).")
-    p_pod.add_argument("pod_name", help="Pod ID (pod name). See ID column of `meshive pods`.")
+    p_pod.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
+    p_pod.add_argument("pod_name", help="Pod name or ID (see `meshive pods`).")
     p_pod.add_argument(
         "--wait", default=None, metavar="STATUS",
         help="Poll until the pod reaches STATUS, then show it. "
@@ -229,24 +235,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pod_metrics = sub.add_parser("pod-metrics", parents=[common],
                                    help="Show live resource usage (CPU/RAM/GPU/disk) of a pod.")
-    p_pod_metrics.add_argument("workspace", help="Workspace ID (namespace name).")
-    p_pod_metrics.add_argument("pod_name", help="Pod ID (pod name). See ID column of `meshive pods`.")
+    p_pod_metrics.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
+    p_pod_metrics.add_argument("pod_name", help="Pod name or ID (see `meshive pods`).")
 
     # --- transactions ---------------------------------------------------------
     p_txn = sub.add_parser("transactions", parents=[common], aliases=["txn"],
                            help="Show in-flight pod operations (why a pod is still creating).")
-    p_txn.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit if you have only one workspace.")
+    p_txn.add_argument("workspace", nargs="?", help="Workspace name or ID. Leave it out for your Personal space.")
 
     p_txn_one = sub.add_parser("transaction", parents=[common],
                                help="Show one pod operation by ID: status, steps and why it failed (no time limit).")
-    p_txn_one.add_argument("workspace", help="Workspace ID (namespace name).")
+    p_txn_one.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
     p_txn_one.add_argument("transaction_id", type=int,
                            help="Transaction ID, as printed by `pod-create` or `meshive transactions`.")
 
     # --- storages -------------------------------------------------------------
     p_storages = sub.add_parser("storages", parents=[common],
                                 help="List storages (volumes) in a workspace.")
-    p_storages.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit if you have only one workspace.")
+    p_storages.add_argument("workspace", nargs="?", help="Workspace name or ID. Leave it out for your Personal space.")
     p_storages.add_argument(
         "--type", choices=STORAGE_TYPES, type=str.lower, default=None, dest="storage_type",
         help="Filter by storage type (case-insensitive).",
@@ -262,8 +268,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_storage = sub.add_parser("storage", parents=[common], help="Show a single storage (volume).")
-    p_storage.add_argument("workspace", help="Workspace ID (namespace name).")
-    p_storage.add_argument("storage_name", help="Storage ID (volume name). See ID column of `meshive storages`.")
+    p_storage.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
+    p_storage.add_argument("storage_name", help="Storage name or ID (see `meshive storages`).")
 
     # --- machines (host) ------------------------------------------------------
     p_machines = sub.add_parser("machines", parents=[common], aliases=["m"],
@@ -286,19 +292,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_machine = sub.add_parser("machine", parents=[common],
                                help="Show a single machine with its clients (other users' pods and volumes on it), "
                                     "maintenance and diagnostics.")
-    p_machine.add_argument("machine_id", help="Machine ID. See ID column of `meshive machines`.")
+    p_machine.add_argument("machine_id", help="Machine name or ID (see `meshive machines`).")
 
     p_machine_metrics = sub.add_parser("machine-metrics", parents=[common],
                                        help="Show live metrics (CPU/RAM/GPU/disk/network) of a machine.")
-    p_machine_metrics.add_argument("machine_id", help="Machine ID. See ID column of `meshive machines`.")
+    p_machine_metrics.add_argument("machine_id", help="Machine name or ID (see `meshive machines`).")
 
     p_maintenance = sub.add_parser("maintenance", parents=[common],
                                    help="List a machine's maintenance windows (upcoming, in progress and past).")
-    p_maintenance.add_argument("machine_id", help="Machine ID. See ID column of `meshive machines`.")
+    p_maintenance.add_argument("machine_id", help="Machine name or ID (see `meshive machines`).")
 
     p_history = sub.add_parser("machine-history", parents=[common],
                                help="Show a machine's downtime history, or its latest stress test.")
-    p_history.add_argument("machine_id", help="Machine ID. See ID column of `meshive machines`.")
+    p_history.add_argument("machine_id", help="Machine name or ID (see `meshive machines`).")
     p_history.add_argument("--stress-test", action="store_true",
                            help="Show the latest stress test and its measurements instead of the downtime history.")
     p_history.add_argument("--since", default=None, metavar="DATE",
@@ -346,7 +352,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_templates = sub.add_parser("templates", parents=[common],
                                  help="List templates (official, plus a workspace's custom ones).")
-    p_templates.add_argument("--workspace", default=None, metavar="ID",
+    p_templates.add_argument("--workspace", default=None, metavar="WORKSPACE",
                              help="Also include this workspace's custom templates.")
     p_templates.add_argument("--type", choices=TEMPLATE_TYPES, type=str.lower, default=None,
                              dest="app_type", help="Filter by app type.")
@@ -354,21 +360,21 @@ def build_parser() -> argparse.ArgumentParser:
                              help="Filter by name substring (client-side).")
 
     p_template = sub.add_parser("template", parents=[common], help="Show a single template.")
-    p_template.add_argument("template_id", type=int, help="Template ID. See ID column of `meshive templates`.")
-    p_template.add_argument("--workspace", default=None, metavar="ID",
+    p_template.add_argument("template_id", type=fmt.ref, help="Template name, image or ID (see `meshive templates`).")
+    p_template.add_argument("--workspace", default=None, metavar="WORKSPACE",
                             help="Required for a custom template: the workspace that owns it.")
 
     p_model_sets = sub.add_parser("model-sets", parents=[common],
                                   help="List the model sets a template can start with "
                                        "(SLUG goes to `pod-create --model-set`).")
-    p_model_sets.add_argument("workspace", help="Workspace ID (namespace name).")
-    p_model_sets.add_argument("--template", type=int, required=True, metavar="ID", dest="template_id",
-                              help="Template ID. See ID column of `meshive templates`.")
+    p_model_sets.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
+    p_model_sets.add_argument("--template", type=fmt.ref, required=True, metavar="TEMPLATE", dest="template_id",
+                              help="Template name, image or ID (see `meshive templates`).")
 
     # --- serverless -----------------------------------------------------------
     p_servings = sub.add_parser("servings", parents=[common],
                                 help="List serverless serving deployments in a workspace.")
-    p_servings.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit if you have only one workspace.")
+    p_servings.add_argument("workspace", nargs="?", help="Workspace name or ID. Leave it out for your Personal space.")
     p_servings.add_argument(
         "--status", action="append", metavar="STATUS",
         help="Filter by status (repeatable or comma-separated). "
@@ -378,11 +384,12 @@ def build_parser() -> argparse.ArgumentParser:
                             help="Filter by model name substring (client-side).")
 
     p_serving = sub.add_parser("serving", parents=[common], help="Show a single serving deployment.")
-    p_serving.add_argument("serving_id", type=int, help="Serving ID. See ID column of `meshive servings`.")
+    p_serving.add_argument("serving_id", type=fmt.ref, help="Serving name or ID (see `meshive servings`).")
+    write_cli._in(p_serving)
 
     p_tasks = sub.add_parser("tasks", parents=[common],
                              help="List serverless tasks in a workspace (newest first).")
-    p_tasks.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit if you have only one workspace.")
+    p_tasks.add_argument("workspace", nargs="?", help="Workspace name or ID. Leave it out for your Personal space.")
     p_tasks.add_argument(
         "--status", action="append", metavar="STATUS",
         help="Filter by status (server-side; repeatable or comma-separated). "
@@ -396,16 +403,18 @@ def build_parser() -> argparse.ArgumentParser:
                          help="Skip the first N tasks (default: 0).")
 
     p_task = sub.add_parser("task", parents=[common], help="Show a single task.")
-    p_task.add_argument("task_id", help="Task ID (task_...). See ID column of `meshive tasks`.")
+    p_task.add_argument("task_id", help="Task name or ID (see `meshive tasks`).")
+    write_cli._in(p_task)
 
     p_task_out = sub.add_parser("task-outputs", parents=[common], help="List a task's output files, or download them.")
-    p_task_out.add_argument("task_id", help="Task ID (task_...).")
+    p_task_out.add_argument("task_id", help="Task name or ID.")
+    write_cli._in(p_task_out)
     p_task_out.add_argument("--download", default=None, metavar="DIR", help="Save the files into DIR.")
 
     # --- assets (Asset Hub) ---------------------------------------------------
     p_assets = sub.add_parser("assets", parents=[common],
                               help="List assets in a workspace (datasets, models, outputs, ...).")
-    p_assets.add_argument("workspace", nargs="?", help="Workspace ID (namespace name). Omit if you have only one workspace.")
+    p_assets.add_argument("workspace", nargs="?", help="Workspace name or ID. Leave it out for your Personal space.")
     p_assets.add_argument("--type", choices=ASSET_TYPES, type=str.lower, default=None, dest="asset_type",
                           help="Filter by asset type.")
     p_assets.add_argument("--status", choices=ASSET_STATUSES, type=str.lower, default=None,
@@ -417,11 +426,13 @@ def build_parser() -> argparse.ArgumentParser:
                           help="Assets per page, 1-100 (default: 20).")
 
     p_asset = sub.add_parser("asset", parents=[common], help="Show a single asset with its files.")
-    p_asset.add_argument("asset_id", help="Asset ID (asset_...). See ID column of `meshive assets`.")
+    p_asset.add_argument("asset_id", help="Asset name or ID (see `meshive assets`).")
+    write_cli._in(p_asset)
 
     p_asset_dl = sub.add_parser("asset-download", parents=[common],
                                 help="Download an asset's files, keeping their paths inside the asset.")
-    p_asset_dl.add_argument("asset_id", help="Asset ID (asset_...).")
+    p_asset_dl.add_argument("asset_id", help="Asset name or ID.")
+    write_cli._in(p_asset_dl)
     p_asset_dl.add_argument("-d", "--dir", default=None, metavar="DIR",
                             help="Where to save (default: ./<asset_id>). Existing files are overwritten.")
     p_asset_dl.add_argument("--path", action="append", metavar="GLOB",
@@ -429,7 +440,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_asset_storage = sub.add_parser("asset-storage", parents=[common],
                                      help="Show a workspace's managed asset storage, its cost, and credit status.")
-    p_asset_storage.add_argument("workspace", help="Workspace ID (namespace name).")
+    p_asset_storage.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
 
     # --- account --------------------------------------------------------------
     write_cli.add_parsers(sub, common)
@@ -2011,7 +2022,7 @@ def _cmd_servings(client: Meshive, args: argparse.Namespace, output: str, color:
 
 
 def _cmd_serving(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
-    serving = client.get_serving(args.serving_id)
+    serving = client.get_serving(args.serving_id, **write_cli._where(args))
     _emit(output, serving.raw, [str(serving.serving_id)], lambda: _print_serving(serving, color))
     return 0
 
@@ -2030,7 +2041,7 @@ def _cmd_tasks(client: Meshive, args: argparse.Namespace, output: str, color: bo
 
 
 def _cmd_task(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
-    task = client.get_task(args.task_id)
+    task = client.get_task(args.task_id, **write_cli._where(args))
     _emit(output, task.raw, [task.task_id], lambda: _print_task(task, color))
     return 0
 
@@ -2046,7 +2057,7 @@ def _cmd_assets(client: Meshive, args: argparse.Namespace, output: str, color: b
 
 
 def _cmd_asset(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
-    asset = client.get_asset(args.asset_id)
+    asset = client.get_asset(args.asset_id, **write_cli._where(args))
     _emit(output, asset.raw, [asset.asset_id], lambda: _print_asset(asset, color))
     return 0
 
@@ -2062,17 +2073,18 @@ def _print_saved(paths: list, color: bool) -> None:
 
 def _cmd_asset_download(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
     # download_asset fetches the URLs only once — for accounts without payment, daily egress is counted per issuance.
-    paths = client.download_asset(args.asset_id, args.dir or args.asset_id, paths=args.path)
+    paths = client.download_asset(args.asset_id, args.dir or fmt.folder_name(args.asset_id), paths=args.path,
+                                  **write_cli._where(args))
     _emit(output, [str(p) for p in paths], [str(p) for p in paths], lambda: _print_saved(paths, color))
     return 0
 
 
 def _cmd_task_outputs(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
     if args.download:
-        paths = client.download_task_outputs(args.task_id, args.download)
+        paths = client.download_task_outputs(args.task_id, args.download, **write_cli._where(args))
         _emit(output, [str(p) for p in paths], [str(p) for p in paths], lambda: _print_saved(paths, color))
         return 0
-    outs = client.task_outputs(args.task_id)
+    outs = client.task_outputs(args.task_id, **write_cli._where(args))
 
     def show() -> None:
         if outs.expired:
@@ -2246,10 +2258,68 @@ def _cmd_logout(args: argparse.Namespace) -> int:
     return 0
 
 
-# List commands whose workspace argument may be left out: they then list the caller's only workspace (an error naming
-# the workspaces when there are several). Commands that create something keep the workspace required: an optional
-# positional in front of another one would break the `pod-create WORKSPACE --template N NAME` order that scripts use.
-_OPTIONAL_WORKSPACE_COMMANDS = frozenset({"members", "pods", "transactions", "txn", "storages", "servings", "tasks", "assets"})
+# Commands about the workspace itself: they never pick one for the caller.
+_OWN_WORKSPACE_COMMANDS = frozenset({"workspace-update", "workspace-delete", "workspace-browser-sessions-revoke"})
+# Commands that change something, spend credit or run something.
+_CHANGES = re.compile(r"-(create|update|delete|stop|start|restart|submit|deploy|register|upload|import|watch|exec|connect"
+                      r"|lock|unlock|preflight|roll|revoke)$")
+# Options named --workspace say where else to look, or narrow a list; leaving them out has its own meaning.
+
+
+def _takes_workspace(parser: argparse.ArgumentParser) -> argparse.Action | None:
+    """The command's WORKSPACE argument, when it has one that may be left out."""
+    return next((a for a in parser._actions if a.dest == "workspace" and not a.option_strings), None)
+
+
+class _Parser(argparse.ArgumentParser):
+    """Reports a usage error as an exception while `quiet`, so that a command line can be read a second way."""
+    quiet = False
+
+    def error(self, message: str):
+        if _Parser.quiet:
+            raise _UsageError(self, message)
+        super().error(message)
+
+
+class _UsageError(Exception):
+    def __init__(self, parser: argparse.ArgumentParser, message: str):
+        super().__init__(message)
+        self.parser, self.message = parser, message
+
+
+def _commands(parser: argparse.ArgumentParser) -> dict[str, argparse.ArgumentParser]:
+    return next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction)).choices
+
+
+def _parse(argv: list[str]) -> argparse.Namespace:
+    """The arguments, with WORKSPACE left out when the command line is one argument short: `pod-stop train-1` is the pod
+    train-1 in the Personal space. A command line that names every argument is always read that way, options between
+    the arguments included; only one that would be a usage error is tried again without WORKSPACE. (An optional
+    positional can't do this: argparse would take NAME out of `pod-create WORKSPACE --template N NAME`.)"""
+    parser = build_parser()
+    _Parser.quiet = True
+    try:
+        if argv[:1] == ["pod-exec"] and "--" in argv:
+            # What follows `--` belongs to the pod: `pod-exec train-1 -- python train.py` names no workspace
+            parser.parse_args(argv[:argv.index("--")])
+        return parser.parse_args(argv)
+    except _UsageError as err:
+        first = err
+        short = build_parser()
+        command = _commands(short).get(next((word for word in argv if not word.startswith("-")), ""))
+        workspace = _takes_workspace(command) if command else None
+        if workspace is not None and workspace.required and argv[0] not in _OWN_WORKSPACE_COMMANDS:
+            command._actions.remove(workspace)
+            command._positionals._group_actions.remove(workspace)
+            command.set_defaults(workspace=None)
+            try:
+                return short.parse_args(argv)
+            except _UsageError:
+                pass                                # the first reading's error names every argument
+    finally:
+        _Parser.quiet = False
+    first.parser.error(first.message)
+    raise AssertionError("unreachable")  # pragma: no cover - error() exits
 
 
 def _run_command(args: argparse.Namespace) -> int:
@@ -2270,10 +2340,14 @@ def _run_command(args: argparse.Namespace) -> int:
     color = fmt.color_enabled() and output == "table"
     client = Meshive(api_key=args.api_key, base_url=args.base_url, timeout=args.timeout)
     try:
-        if (args.command in _OPTIONAL_WORKSPACE_COMMANDS and getattr(args, "workspace", None) is None
+        if (_takes_workspace(_commands(build_parser())[args.command]) is not None and args.workspace is None
                 and not getattr(args, "all_workspaces", False)):
-            # The workspace was left out: list the caller's only workspace (MeshiveError naming them if several).
+            # The workspace was left out: the Personal space.
             args.workspace = client._workspace_or_default(None)
+            if _CHANGES.search(args.command):
+                # `storage-create research` may be a forgotten argument, and with --yes no question would show where it runs
+                name = getattr(client, "_default_workspace_name", None) or args.workspace
+                print(fmt.clean(f"Using workspace {name}."), file=sys.stderr)
         return handler(client, args, output, color)
     except ValueError as err:
         # SDK argument validation failed (date format, --limit range, empty ID, ...) — a usage error before reaching the server.
@@ -2294,19 +2368,39 @@ def _run_command(args: argparse.Namespace) -> int:
 _COMMAND_TAIL = ("ssh",)
 
 
+def _show_notices() -> None:
+    """The server's notices as one line on stderr each, instead of Python's `file:line: category` form."""
+    shown: set[str] = set()
+    default = warnings.showwarning
+
+    def show(message, category, *args, **kwargs):
+        if not issubclass(category, MeshiveNotice):
+            return default(message, category, *args, **kwargs)
+        if str(message) not in shown:
+            shown.add(str(message))
+            print(fmt.clean(f"Note: {message}"), file=sys.stderr)
+    warnings.simplefilter("always", MeshiveNotice)
+    warnings.showwarning = show
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
+    with warnings.catch_warnings():
+        _show_notices()
+        return _main(argv)
+
+
+def _main(argv: list[str] | None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     tail: list[str] | None = None
     if argv and argv[0] in _COMMAND_TAIL and "--" in argv:
         cut = argv.index("--")
         argv, tail = argv[:cut], argv[cut + 1:]
-    args = parser.parse_args(argv)
+    args = _parse(argv)
     if tail is not None:
         args.cmd = tail
 
     if not args.command:
-        parser.print_help()
+        build_parser().print_help()
         return 0
 
     try:

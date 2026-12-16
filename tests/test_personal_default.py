@@ -1,8 +1,5 @@
-"""An omitted `workspace` on creating and listing methods means the caller's only workspace.
-
-The server leaves a Personal space that Meshive added next to workspaces the account already used out of the list
-until something is created in it, so an account that had one workspace keeps getting that one. With several, the SDK
-asks for `workspace` instead of guessing.
+"""An omitted `workspace` means the caller's Personal space, also when the server leaves it out of the default list
+(added next to workspaces the account already used, and empty so far). An account without one uses its only workspace.
 """
 import asyncio
 
@@ -14,6 +11,7 @@ from tests.test_sdk import async_client, isolate_config_dir, slept, sync_client 
 
 PERSONAL = {"namespaceName": "aaaaaaaaaaaaaaaa", "workspaceName": "Personal", "isPersonal": True,
             "previousName": "my-workspace-ab12"}
+OTHER = {"namespaceName": "bbbbbbbbbbbbbbbb", "workspaceName": "lab", "isPersonal": False}
 SHARED = {"namespaceName": "0123456789abcdef", "workspaceName": "research", "isPersonal": False}
 
 
@@ -34,31 +32,34 @@ def _lookups(seen):
     return [q for p, q in seen if p.endswith("/workspaces")]
 
 
-def test_omitted_workspace_uses_the_only_workspace_once():
+def test_omitted_workspace_is_the_personal_space_looked_up_once():
     seen = []
-    client = sync_client(_handler(seen, [PERSONAL]))
+    client = sync_client(_handler(seen, [SHARED, PERSONAL]))
     client.list_pods()
     client.list_storages()
-    assert _lookups(seen) == [{}]                                   # looked up once per client
+    assert _lookups(seen) == [{"includePersonal": "true"}]           # looked up once per client
     assert [q for p, q in seen if not p.endswith("/workspaces")] == [
         {"workspace": "aaaaaaaaaaaaaaaa"}, {"workspace": "aaaaaaaaaaaaaaaa"}]
 
 
-def test_added_personal_left_out_keeps_the_old_workspace():
-    """An account whose Personal space was added next to its workspace and never used: still that workspace."""
+def test_a_personal_space_left_out_of_the_list_is_still_the_default():
     seen = []
     client = sync_client(_handler(seen, [SHARED], hidden=[PERSONAL]))
     client.list_pods()
-    assert [q for p, q in seen if not p.endswith("/workspaces")] == [{"workspace": "0123456789abcdef"}]
-    # The Personal space is still found when asked for by name
+    assert [q for p, q in seen if not p.endswith("/workspaces")] == [{"workspace": "aaaaaaaaaaaaaaaa"}]
     assert client.personal_workspace() == "aaaaaaaaaaaaaaaa"
-    assert _lookups(seen)[-1] == {"includePersonal": "true"}
 
 
-def test_several_workspaces_ask_for_one():
+def test_without_a_personal_space_the_only_workspace_is_used():
+    seen = []
+    sync_client(_handler(seen, [SHARED])).list_pods()
+    assert [q for p, q in seen if not p.endswith("/workspaces")] == [{"workspace": "0123456789abcdef"}]
+
+
+def test_several_workspaces_and_no_personal_space_ask_for_one():
     seen = []
     with pytest.raises(MeshiveError, match="several workspaces.*'research' \\(0123456789abcdef\\)"):
-        sync_client(_handler(seen, [SHARED, PERSONAL])).list_pods()
+        sync_client(_handler(seen, [SHARED, OTHER])).list_pods()
     assert all(p.endswith("/workspaces") for p, _ in seen)          # nothing listed in a workspace it guessed
 
 
@@ -90,7 +91,7 @@ def test_async_omitted_workspace_rules():
     async def run():
         only = async_client(_handler(seen, [PERSONAL]))
         await only.list_pods()
-        several = async_client(_handler([], [PERSONAL, SHARED]))
+        several = async_client(_handler([], [OTHER, SHARED]))
         with pytest.raises(MeshiveError, match="several workspaces"):
             await several.list_pods()
         hidden = async_client(_handler([], [SHARED], hidden=[PERSONAL]))

@@ -12,6 +12,46 @@ Upgrade with:
 pip install -U meshive
 ```
 
+## Unreleased
+
+Call things by the names you see in the console: `meshive pod-stop Personal train-1`, or just
+`meshive pod-stop train-1`. IDs keep working everywhere.
+
+### Added
+
+- **Names instead of IDs.** Arguments that took an ID now also take the name shown in the console: workspaces, pods,
+  storage, machines, assets, tasks, servings, models, templates (by name or image), connected buckets, Hugging Face
+  tokens, Civitai keys, registry logins, secrets, webhooks, inference keys, access keys, SSH keys and invites (by
+  email). Case and surrounding spaces don't count. The server looks the name up, so this needs no extra request.
+- **`workspace=` on calls that take one resource**, such as `get_task("nightly", workspace="research")` or
+  `delete_serving("Qwen3", workspace="research")` (CLI: `-w research`): where to look the name up. An ID needs none.
+- **`MeshiveNotice`**, a warning for a call that worked but uses something to change, such as the old name of a renamed
+  workspace. The CLI prints it as one line on stderr.
+
+### Changed
+
+- **A workspace you leave out is your Personal space.** In 1.14 it was the only workspace in `list_workspaces()`. If
+  your code leaves `workspace` out and means another workspace, pass its name. An account without a Personal space still
+  uses its only workspace.
+- **Nearly every method lets `workspace` be left out**, and so does nearly every command: `client.stop_pod("train-1")`.
+  Where arguments follow it, pass None: `client.set_port_lock("train-1", None, 8888, True)`. Changing or deleting a
+  workspace still needs it named.
+- **A name that matches more than one thing is refused**, with the candidates in the message
+  (`MeshiveAPIError` 400, code `ambiguous_name`); pass the ID of the one you mean. Nothing is guessed.
+- **Submitting a task under a name that is taken adds a number** (`nightly-2`, `nightly-3`), on servers that look names
+  up. `TaskSubmitted.task.name` is the name it got.
+
+### Good to know
+
+- A name made only of digits is read as an ID where IDs are numbers (servings, models, templates, keys).
+- Renaming something changes what its old name means, so code that must survive renames can keep using IDs. A renamed
+  workspace is the exception: its old name keeps working until another workspace you're in takes it, and then the call
+  stops with `workspace_renamed` instead of running in the wrong place.
+- `wait_for_workspace` still takes the ID that `create_workspace` returned.
+- Where an output bucket is expected, `"managed"` means Meshive storage, so a bucket with that label needs its ID.
+- The CLI prints `Using workspace ...` on stderr when a command that changes something was given no workspace.
+- Names need a server that supports them. An older one answers not found or forbidden, as for any unknown ID.
+
 ## v1.14.0
 
 Workspace secrets: values saved once in a workspace that a pod, task or custom template uses by name. Flexible

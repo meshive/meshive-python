@@ -248,7 +248,7 @@ def test_cancel_invite():
     assert (action.resource, action.id, action.action, action.workspace) == ("invite", "31", "cancel", "ws")
     bare = client.cancel_invite("31", "ws")
     assert (bare.resource, bare.id, bare.action, bare.workspace) == ("invite", "31", "cancel", "ws")
-    for bad in ("abc", True, -1):
+    for bad in (" ", True, -1):
         with pytest.raises(ValueError):
             client.cancel_invite(bad, "ws")
 

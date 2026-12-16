@@ -123,10 +123,10 @@ def _parse_env(values: list[str] | None) -> dict[str, str]:
 def _parse_volumes(values: list[str] | None) -> list[tuple[str, str]]:
     out = []
     for item in values or []:
-        pv, sep, mount = item.partition(":")
-        if not sep or not pv.strip() or not mount.startswith("/"):
-            raise ValueError(f"--volume expects PV_NAME:/mount/path, got {item!r}")
-        out.append((pv.strip(), mount))
+        storage, sep, mount = item.partition(":/")          # a name may hold a ":" of its own
+        if not sep or not storage.strip():
+            raise ValueError(f"--volume expects STORAGE:/mount/path, got {item!r}")
+        out.append((storage.strip(), "/" + mount))
     return out
 
 
@@ -800,7 +800,7 @@ def cmd_pod_watch(client: Meshive, args: argparse.Namespace, output: str, color:
                   file=sys.stderr)
             return 1
         if current.editable_reason == "no_sidecar" and (args.add or args.on):
-            hint = (f"run `meshive pod-update {args.workspace} {args.pod_name} --enable-folder-saving` first "
+            hint = (f"run `meshive pod-update {fmt.arg(args.workspace)} {fmt.arg(args.pod_name)} --enable-folder-saving` first "
                     "(the pod restarts once)" if current.can_enable_saving
                     else "attach storage with `meshive pod-update --volume` or `--local-volume` first")
             print(f"Error: this pod has no uploader to watch folders — {hint}.", file=sys.stderr)
@@ -1421,7 +1421,7 @@ def _lock_access(state: str | None, locked: bool, args: argparse.Namespace) -> s
     if state in ("locking", "unlocking"):
         meaning = "the port may still be open" if state == "locking" else "requests may still be refused"
         return (f"{_STATE_LABELS[state]} (not confirmed yet; {meaning} — check again with "
-                f"`meshive pod {args.workspace} {args.pod_name}`)")
+                f"`meshive pod {fmt.arg(args.workspace)} {fmt.arg(args.pod_name)}`)")
     return _STATE_LABELS.get(state) or ("Locked" if locked else "Unlocked")
 
 
@@ -1433,7 +1433,7 @@ def _print_port_lock(result: PortLock, args: argparse.Namespace, color: bool, st
     if result.locked:
         print(fmt.paint("Only workspace members signed in to the console and programs with an access key get "
                         f"through{' once it takes effect' if pending else ''}. Create a key with `meshive "
-                        f"port-key-create {args.workspace} {args.pod_name} {args.port} --name NAME`.", "dim", color))
+                        f"port-key-create {fmt.arg(args.workspace)} {fmt.arg(args.pod_name)} {args.port} --name NAME`.", "dim", color))
     elif pending:
         print(fmt.paint("Anyone with the URL gets through once it takes effect. The port's access keys are kept and "
                         "work again when it is locked again.", "dim", color))
@@ -1555,7 +1555,7 @@ def cmd_port_keys(client: Meshive, args: argparse.Namespace, output: str, color:
     def show() -> None:
         if not keys:
             print(f"No access keys for port {args.port}. Create one with `meshive port-key-create "
-                  f"{args.workspace} {args.pod_name} {args.port} --name NAME`.")
+                  f"{fmt.arg(args.workspace)} {fmt.arg(args.pod_name)} {args.port} --name NAME`.")
             return
         # LAST USED appears only when the server reports it (an older server has no such field on any key).
         last_used = any("lastUsedAt" in k.raw for k in keys)
@@ -1593,7 +1593,7 @@ def _key_outcome_unknown(args: argparse.Namespace, what: str, exc: httpx.Request
     if isinstance(exc, _NOT_STARTED_EXCEPTIONS):
         raise exc
     print(fmt.clean(f"Error: no answer from the server, so it isn't known whether the key was {what}. It was not "
-                    f"sent again. Check `meshive port-keys {args.workspace} {args.pod_name} {args.port}`; a key whose "
+                    f"sent again. Check `meshive port-keys {fmt.arg(args.workspace)} {fmt.arg(args.pod_name)} {args.port}`; a key whose "
                     "value you don't have can be revoked with `meshive port-key-revoke`."), file=sys.stderr)
     return 1
 
@@ -1636,7 +1636,7 @@ def _key_to_roll(client: Meshive, args: argparse.Namespace) -> str | None:
         keys = client.list_access_keys(args.pod_name, args.workspace, args.port)
     except (MeshiveAPIError, httpx.RequestError):
         return None
-    key = next((k for k in keys if k.id == args.key_id), None)
+    key = next((k for k in keys if k.id == args.key_id or _same_name(k.name, args.key_id)), None)
     if key is None:
         return "missing"
     return "expired" if key.expired else "active"
@@ -1649,7 +1649,7 @@ def cmd_port_key_roll(client: Meshive, args: argparse.Namespace, output: str, co
         # Said before anything else, so no line about the roll reads as if it is about to happen.
         print(fmt.clean(f"Error: port {args.port} of pod {args.pod_name} has no access key {args.key_id}. A revoked "
                         "key, or one that expired more than 30 days ago, can't be rolled: create a new one with "
-                        f"`meshive port-key-create {args.workspace} {args.pod_name} {args.port} --name NAME`."),
+                        f"`meshive port-key-create {fmt.arg(args.workspace)} {fmt.arg(args.pod_name)} {args.port} --name NAME`."),
               file=sys.stderr)
         return 1
     if state == "expired":
@@ -1701,14 +1701,14 @@ def cmd_serving_scale(client: Meshive, args: argparse.Namespace, output: str, co
     elif args.no_autoscale:
         autoscale = False
     # Confirm only changes that can raise cost (wider range, turning on autoscale, higher cap) — reductions apply immediately.
-    current = client.get_serving(args.serving_id)
+    current = client.get_serving(args.serving_id, **_where(args))
     if current.scale_raises_cost(min_replicas=args.min_replicas, max_replicas=args.max_replicas, autoscale=autoscale,
                                  price_cap_per_hour=args.price_cap):
         if not _confirm(args, f"Scale serving #{args.serving_id} ({current.min_replicas}-{current.max_replicas} replicas, "
                               f"cap {fmt.money_hourly(current.price_cap_per_hour) if current.price_cap_per_hour else 'none'}/hr)? "
                               "Its possible hourly cost goes up."):
             return 2
-    action = client.scale_serving(args.serving_id, min_replicas=args.min_replicas, max_replicas=args.max_replicas,
+    action = client.scale_serving(args.serving_id, **_where(args), min_replicas=args.min_replicas, max_replicas=args.max_replicas,
                                   autoscale=autoscale, price_cap_per_hour=args.price_cap)
     _emit(output, action.raw, [action.id], lambda: _print_action(action, color))
     return 0
@@ -1873,7 +1873,7 @@ def cmd_pod_exec(client: Meshive, args: argparse.Namespace, output: str, color: 
             print(fmt.paint(f"Started in the background. Check it with `meshive pod-exec-status {args.workspace} "
                             f"{args.pod_name} {result.run_id}`.", "dim", color))
             if result.stop_command:
-                print(fmt.paint(f"To stop it: meshive pod-exec {args.workspace} {args.pod_name} -- "
+                print(fmt.paint(f"To stop it: meshive pod-exec {fmt.arg(args.workspace)} {fmt.arg(args.pod_name)} -- "
                                 f"{shlex.quote(result.stop_command)}", "dim", color))
         _emit(output, result.raw, [result.run_id or ""], show)
         return 0
@@ -1907,7 +1907,7 @@ def cmd_pod_exec_status(client: Meshive, args: argparse.Namespace, output: str, 
         if run.output:
             print(run.output)
         if run.state == "running" and run.stop_command:
-            print(fmt.paint(f"To stop it: meshive pod-exec {args.workspace} {args.pod_name} -- "
+            print(fmt.paint(f"To stop it: meshive pod-exec {fmt.arg(args.workspace)} {fmt.arg(args.pod_name)} -- "
                             f"{shlex.quote(run.stop_command)}", "dim", color))
     _emit(output, run.raw, [run.state], show)
     if run.state == "exited":
@@ -1968,7 +1968,7 @@ def cmd_civitai_keys(client: Meshive, args: argparse.Namespace, output: str, col
 def cmd_model_delete(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
     if not _confirm(args, f"Delete model registration #{args.model_id}?"):
         return 2
-    action = client.delete_model(args.model_id)
+    action = client.delete_model(args.model_id, **_where(args))
     _emit(output, action.raw, [action.id], lambda: _print_action(action, color))
     return 0
 
@@ -2005,7 +2005,7 @@ def cmd_task_submit(client: Meshive, args: argparse.Namespace, output: str, colo
 
 
 def cmd_task_stop(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
-    action = client.stop_task(args.task_id)
+    action = client.stop_task(args.task_id, **_where(args))
     _emit(output, action.raw, [action.id], lambda: _print_action(action, color))
     return 0
 
@@ -2017,7 +2017,7 @@ def cmd_logs(client: Meshive, args: argparse.Namespace, output: str, color: bool
 
 
 def cmd_task_logs(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
-    logs = client.get_task_logs(args.task_id, tail=args.tail, wait=args.wait, cursor=args.cursor)
+    logs = client.get_task_logs(args.task_id, **_where(args), tail=args.tail, wait=args.wait, cursor=args.cursor)
     _emit(output, logs.raw, [item.line for item in logs.lines], lambda: _print_logs(logs, color))
     return 0
 
@@ -2340,6 +2340,22 @@ def cmd_host_install(client: Meshive, args: argparse.Namespace, output: str, col
 # Parser
 # =============================================================================
 
+def _same_name(name: str | None, given: Any) -> bool:
+    """Whether a name is the one given: case and surrounding spaces don't count, as on the server."""
+    return isinstance(given, str) and (name or "").strip().lower() == given.strip().lower()
+
+
+def _in(parser: argparse.ArgumentParser) -> None:
+    """For commands that take one resource: where to look its name up. An ID needs no workspace."""
+    parser.add_argument("-w", "--workspace", default=None, metavar="WORKSPACE",
+                        help="Workspace the name is in (default: your Personal space). Not needed with an ID.")
+
+
+def _where(args: argparse.Namespace) -> dict[str, str]:
+    workspace = getattr(args, "workspace", None)
+    return {"workspace": workspace} if workspace else {}
+
+
 def _yes(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("-y", "--yes", action="store_true", help="Do not ask for confirmation.")
 
@@ -2358,22 +2374,23 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
                    help="Give up waiting after this long (default: 180).")
     p = sub.add_parser("workspace-update", parents=[common],
                        help="Rename a workspace (shows the current and new name first).")
-    p.add_argument("workspace", help="Workspace ID (namespace name).")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
     p.add_argument("--name", required=True, help="New name: unique among yours, up to 63 characters.")
     p.add_argument("--estimate", action="store_true", help="Only check the name and show the change; rename nothing.")
     _yes(p)
     p = sub.add_parser("workspace-delete", parents=[common],
                        help="Delete an empty workspace. One that still holds anything is refused (exit 1).")
-    p.add_argument("workspace", help="Workspace ID (namespace name).")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
     p.add_argument("--check", action="store_true",
                    help="Only show whether it can be deleted and what is left in it (exit 0 if it can, 1 if not).")
     _yes(p)
 
     # --- pods ---
     p = sub.add_parser("pod-create", parents=[common], help="Create a pod (shows the estimate first).")
-    p.add_argument("workspace", help="Workspace ID (namespace name).")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
     p.add_argument("name", help="Pod name (label; unique per workspace).")
-    p.add_argument("--template", type=int, required=True, metavar="ID", help="Template ID (see `meshive templates`).")
+    p.add_argument("--template", type=fmt.ref, required=True, metavar="TEMPLATE",
+                   help="Template name, image or ID (see `meshive templates`).")
     p.add_argument("--gpu", default=None, metavar="MODEL", help="GPU model from `meshive gpus`. Omit for a CPU pod.")
     p.add_argument("--gpu-count", type=int, default=1, metavar="N")
     p.add_argument("--vram", type=int, default=None, metavar="GB", help="VRAM tier when a model comes in several.")
@@ -2384,7 +2401,7 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
                    help="RAM in GiB (default: recommended; 4 GiB per vCPU for a CPU pod). Values the console offers.")
     p.add_argument("--cpu-line", default=None, metavar="LINE",
                    help="CPU pods only: the CPU line to run on, from `meshive cpus` (default: the cheapest that fits).")
-    p.add_argument("--volume", action="append", metavar="PV:/mount",
+    p.add_argument("--volume", action="append", metavar="STORAGE:/mount",
                    help="Attach an existing network storage (repeatable).")
     p.add_argument("--local-volume", action="append", metavar="NAME:/PATH:SIZE_GB[:encrypted]",
                    help="Create local storage on the pod's machine together with the pod (repeatable); "
@@ -2427,7 +2444,7 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     p.add_argument("--model-set", default=None, metavar="SLUG",
                    help="Start the pod with this model set (see `meshive model-sets`). Its files are fetched before "
                         "the pod is created, which can take several minutes.")
-    p.add_argument("--hf-token", type=int, default=None, metavar="ID",
+    p.add_argument("--hf-token", type=fmt.ref, default=None, metavar="NAME",
                    help="Quick Deploy templates whose model set is gated on Hugging Face: a token ID from "
                         "`meshive hf-tokens` whose account accepted the model's license. The files download with it.")
     p.add_argument("--estimate", action="store_true", help="Only show the estimate; create nothing.")
@@ -2440,10 +2457,10 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     p = sub.add_parser("pod-update", parents=[common],
                        help="Change a pod: name, template, hardware, environment, ports, command or storage "
                             "(shows the changes and the new price first).")
-    p.add_argument("workspace", help="Workspace ID (namespace name).")
-    p.add_argument("pod_name", help="Pod ID (pod name).")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
+    p.add_argument("pod_name", help="Pod name or ID.")
     p.add_argument("--name", default=None, help="New name (label).")
-    p.add_argument("--template", type=int, default=None, metavar="ID", help="Move the pod to another template; its variables, ports and command start from it.")
+    p.add_argument("--template", type=fmt.ref, default=None, metavar="TEMPLATE", help="Move the pod to another template; its variables, ports and command start from it.")
     p.add_argument("--rental", choices=["demand", "spot"], default=None, help="Change the rental type.")
     p.add_argument("--gpu", default=None, metavar="MODEL", help="GPU model from `meshive gpus`.")
     p.add_argument("--gpu-count", type=int, default=None, metavar="N")
@@ -2474,11 +2491,11 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
                    help="Close a port you opened (repeatable); the template's can't be removed.")
     p.add_argument("--command", dest="overwrite_command", default=None,
                    help='Replace the command; --command "" goes back to the template\'s command.')
-    p.add_argument("--volume", action="append", metavar="PV:/mount",
+    p.add_argument("--volume", action="append", metavar="STORAGE:/mount",
                    help="Attach existing storage (repeatable): network storage, or local storage on the pod's machine.")
     p.add_argument("--local-volume", action="append", metavar="NAME:/PATH:SIZE_GB[:encrypted]",
                    help="Create local storage on the pod's machine and attach it (repeatable); not for spot pods.")
-    p.add_argument("--detach", action="append", metavar="PV", help="Detach a storage (repeatable); its data stays.")
+    p.add_argument("--detach", action="append", metavar="STORAGE", help="Detach a storage (repeatable); its data stays.")
     p.add_argument("--allow-node-migration", action="store_true",
                    help="Let the pod move to another machine when its machine can't fit the change.")
     p.add_argument("--allow-data-loss", action="store_true",
@@ -2497,8 +2514,8 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
                             ("pod-restart", "Restart a pod."),
                             ("pod-delete", "Delete a pod.")):
         p = sub.add_parser(name, parents=[common], help=help_text)
-        p.add_argument("workspace", help="Workspace ID (namespace name).")
-        p.add_argument("pod_name", help="Pod ID (pod name).")
+        p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
+        p.add_argument("pod_name", help="Pod name or ID.")
         if name == "pod-start":
             p.add_argument("--placement", default=None, metavar="PLACEMENT",
                            help="same_node, any_node, wait_same_node or wait_any_node. wait_* keeps the pod waiting "
@@ -2511,7 +2528,7 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
                            help="Separately consent to permanent loss of the pod's scratch disk for this pod's migration.")
             _yes(p)
         if name == "pod-delete":
-            p.add_argument("--delete-local-storage", action="append", metavar="PV",
+            p.add_argument("--delete-local-storage", action="append", metavar="STORAGE",
                            help="Also delete this attached local (hostPath) storage (repeatable).")
             _yes(p)
 
@@ -2523,7 +2540,7 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
                             "(read & write key).",
                        epilog="A command to run on the pod goes after -- (needs an SSH key): "
                               "meshive ssh WS POD -- ls -la.")
-    p.add_argument("workspace"); p.add_argument("pod_name")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("pod_name", help="Pod name or ID.")
     # No COMMAND positional: main() takes the words after `--` as the command before parsing, so a stray word
     # without `--` stays a usage error instead of running on the pod.
     p.set_defaults(cmd=[])
@@ -2542,18 +2559,18 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
                        help="Write SSH config Host blocks for a pod (for ssh, scp and VS Code Remote-SSH) into "
                             "~/.ssh/meshive_config, and add `Include meshive_config` at the top of ~/.ssh/config if "
                             "it isn't there (asks first).")
-    p.add_argument("workspace"); p.add_argument("pod_name")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("pod_name", help="Pod name or ID.")
     _yes(p)
     p = sub.add_parser("pod-exec", parents=[common],
                        help="Run a command in a running pod (read & write key). Exits with the command's exit code.")
-    p.add_argument("workspace"); p.add_argument("pod_name")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("pod_name", help="Pod name or ID.")
     p.add_argument("cmd", nargs=argparse.REMAINDER, metavar="COMMAND",
                    help="The command, after --. One quoted argument keeps pipes and redirects: -- 'ls /work | head'.")
     p.add_argument("--max-seconds", type=int, default=20, metavar="N", help="Stop it after N seconds (1..25).")
     p.add_argument("--background", action="store_true",
                    help="Start it detached and print a run id (for renders, training and other long work).")
     p = sub.add_parser("pod-exec-status", parents=[common], help="Show a background command started with pod-exec.")
-    p.add_argument("workspace"); p.add_argument("pod_name"); p.add_argument("run_id")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("pod_name", help="Pod name or ID."); p.add_argument("run_id")
     p.add_argument("--tail", type=int, default=100, metavar="N", help="Last N lines of its output (1..1000).")
     p.add_argument("--wait", action="store_true", help="Keep checking until it ends; exit with its exit code.")
     p.add_argument("--interval", type=float, default=10.0, metavar="SECONDS", help="Seconds between checks with --wait.")
@@ -2562,8 +2579,8 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
                          "programs with an access key get through. No restart."),
             ("port-unlock", "Unlock a public port of a pod: anyone with the URL gets through. No restart.")):
         p = sub.add_parser(name, parents=[common], help=help_text)
-        p.add_argument("workspace", help="Workspace ID (namespace name).")
-        p.add_argument("pod_name", help="Pod ID (pod name).")
+        p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
+        p.add_argument("pod_name", help="Pod name or ID.")
         p.add_argument("port", type=int, help="Port number, as `meshive pod` lists it.")
         p.add_argument("--no-wait", action="store_true",
                        help="Don't wait until the choice is in effect (by default it waits up to 60 seconds).")
@@ -2572,30 +2589,30 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     p = sub.add_parser("port-preflight", parents=[common],
                        help="Let CORS preflight requests (OPTIONS) to a locked port reach the app without a key (on), "
                             "or not (off, the default). Other requests still need a key. No restart.")
-    p.add_argument("workspace", help="Workspace ID (namespace name).")
-    p.add_argument("pod_name", help="Pod ID (pod name).")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
+    p.add_argument("pod_name", help="Pod name or ID.")
     p.add_argument("port", type=int, help="Port number, as `meshive pod` lists it.")
     p.add_argument("setting", choices=["on", "off"], help="on asks first (unless --yes); off doesn't ask.")
     _yes(p)
     p = sub.add_parser("pod-browser-sessions-revoke", parents=[common],
                        help="Sign out the browser sessions on a pod's locked ports (browser cookies only; access "
                             "keys and open connections are not affected). Members enter again through the console.")
-    p.add_argument("workspace", help="Workspace ID (namespace name).")
-    p.add_argument("pod_name", help="Pod ID (pod name).")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
+    p.add_argument("pod_name", help="Pod name or ID.")
     _yes(p)
     p = sub.add_parser("workspace-browser-sessions-revoke", parents=[common],
                        help="Sign out the browser sessions on the locked ports of every pod in a workspace (browser "
                             "cookies only; access keys and open connections are not affected).")
-    p.add_argument("workspace", help="Workspace ID (namespace name).")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
     _yes(p)
     p = sub.add_parser("port-keys", parents=[common],
                        help="List the access keys of a locked port (names and first characters, never the values). "
                             "LAST USED is updated every few minutes.")
-    p.add_argument("workspace"); p.add_argument("pod_name"); p.add_argument("port", type=int)
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("pod_name", help="Pod name or ID."); p.add_argument("port", type=int)
     p = sub.add_parser("port-key-create", parents=[common],
                        help="Create an access key for a locked port and print its value once (read & write key). "
                             "With -o name only the value is printed.")
-    p.add_argument("workspace"); p.add_argument("pod_name"); p.add_argument("port", type=int)
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("pod_name", help="Pod name or ID."); p.add_argument("port", type=int)
     p.add_argument("--name", required=True, help="A label for the key, such as the program that will use it.")
     p.add_argument("--expires", default="90", metavar="DAYS",
                    help="Lifetime in days: 30, 90 (default) or 365.")
@@ -2603,19 +2620,19 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
                        help="Replace an access key's value and print the new one once; the old value keeps working "
                             "for a while so clients can be moved. A key that never expires (made in the console) "
                             "is rolled in the console.")
-    p.add_argument("workspace"); p.add_argument("pod_name"); p.add_argument("port", type=int)
-    p.add_argument("key_id", type=int, help="Key ID, as `meshive port-keys` lists it.")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("pod_name", help="Pod name or ID."); p.add_argument("port", type=int)
+    p.add_argument("key_id", type=fmt.ref, help="Key name or ID, as `meshive port-keys` lists it.")
     p.add_argument("--overlap", default="1h", metavar="now|1h|24h|7d",
                    help="How long the old value keeps working (default: 1h; now stops it at once).")
     _yes(p)
     p = sub.add_parser("port-key-revoke", parents=[common],
                        help="Revoke an access key; it stops working within seconds.")
-    p.add_argument("workspace"); p.add_argument("pod_name"); p.add_argument("port", type=int)
-    p.add_argument("key_id", type=int, help="Key ID, as `meshive port-keys` lists it.")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("pod_name", help="Pod name or ID."); p.add_argument("port", type=int)
+    p.add_argument("key_id", type=fmt.ref, help="Key name or ID, as `meshive port-keys` lists it.")
     _yes(p)
     p = sub.add_parser("pod-watch", parents=[common],
                        help="Show or change a running pod's watched folders (new files become assets; no restart).")
-    p.add_argument("workspace"); p.add_argument("pod_name")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("pod_name", help="Pod name or ID.")
     p.add_argument("--add", action="append", metavar="PATH", help="Watch a new folder (repeatable).")
     p.add_argument("--include", action="append", metavar="GLOB", help="With --add: only matching files (repeatable).")
     p.add_argument("--existing", action="store_true", help="With --add: also upload files already there.")
@@ -2624,7 +2641,7 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     p.add_argument("--off", action="append", metavar="PATH", help="Turn a folder off (template folders too).")
     _yes(p)
     p = sub.add_parser("storage-create", parents=[common], help="Create a storage volume (shows the estimate first).")
-    p.add_argument("workspace"); p.add_argument("name", help="Storage name (label).")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("name", help="Storage name (label).")
     p.add_argument("--size", type=int, default=None, metavar="GiB", help="Size in GiB (at least 10).")
     p.add_argument("--flexible", action="store_true",
                    help="Instead of --size: start small (10 GiB), grow as it fills and bill at the current size.")
@@ -2646,13 +2663,13 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     p.add_argument("--estimate", action="store_true", help="Only show the estimate; create nothing.")
     _yes(p)
     p = sub.add_parser("storage-delete", parents=[common], help="Delete a storage volume.")
-    p.add_argument("workspace"); p.add_argument("storage_name", help="Storage ID (pv name).")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("storage_name", help="Storage name or ID.")
     _yes(p)
     p = sub.add_parser("storage-update", parents=[common],
                        help="Rename a storage, grow it, switch it between fixed and flexible size, or change its "
                             "usage warning (shows the new price first).")
-    p.add_argument("workspace", help="Workspace ID (namespace name).")
-    p.add_argument("storage_name", help="Storage ID (pv name).")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
+    p.add_argument("storage_name", help="Storage name or ID.")
     p.add_argument("--name", default=None, help="New name (label).")
     p.add_argument("--size", type=int, default=None, metavar="GiB", help="New size in GiB (storage can only grow).")
     m = p.add_mutually_exclusive_group()
@@ -2671,15 +2688,15 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     _yes(p)
     p = sub.add_parser("storage-connect", parents=[common],
                        help="Open a storage for SSH and SFTP and print a one-time SSH command and password.")
-    p.add_argument("workspace", help="Workspace ID (namespace name).")
-    p.add_argument("storage_name", help="Storage ID (pv name).")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
+    p.add_argument("storage_name", help="Storage name or ID.")
     p.add_argument("--no-wait", action="store_true", help="Print the status without waiting until it is ready.")
     p.add_argument("--wait-timeout", type=float, default=300.0, metavar="SECONDS",
                    help="Give up waiting after this long (default: 300).")
 
     # --- servings ---
     p = sub.add_parser("serving-deploy", parents=[common], help="Deploy a registered model as a serving.")
-    p.add_argument("workspace"); p.add_argument("model_id", type=int, help="Model registration ID (see `meshive models`).")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("model_id", type=fmt.ref, help="Model name or registration ID (see `meshive models`).")
     p.add_argument("--price-cap", required=True, metavar="USD", help="Per-replica hourly price cap.")
     p.add_argument("--min-replicas", type=int, default=1); p.add_argument("--max-replicas", type=int, default=3)
     p.add_argument("--no-autoscale", action="store_true",
@@ -2689,61 +2706,61 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     p.add_argument("--share-idle", action="store_true", help="Share idle capacity (official text models only).")
     _yes(p)
     p = sub.add_parser("serving-scale", parents=[common], help="Change a serving's replica range, autoscale, or price cap.")
-    p.add_argument("serving_id", type=int)
+    p.add_argument("serving_id", type=fmt.ref, help="Serving name or ID (see `meshive servings`)."); _in(p)
     p.add_argument("--min-replicas", type=int, default=None); p.add_argument("--max-replicas", type=int, default=None)
     g = p.add_mutually_exclusive_group(); g.add_argument("--autoscale", action="store_true"); g.add_argument("--no-autoscale", action="store_true")
     p.add_argument("--price-cap", default=None, metavar="USD")
     _yes(p)
-    p = sub.add_parser("serving-pause", parents=[common], help="Pause a serving."); p.add_argument("serving_id", type=int)
-    p = sub.add_parser("serving-resume", parents=[common], help="Resume a paused serving (billing resumes)."); p.add_argument("serving_id", type=int); _yes(p)
-    p = sub.add_parser("serving-delete", parents=[common], help="Delete a serving."); p.add_argument("serving_id", type=int); _yes(p)
+    p = sub.add_parser("serving-pause", parents=[common], help="Pause a serving."); p.add_argument("serving_id", type=fmt.ref, help="Serving name or ID (see `meshive servings`)."); _in(p)
+    p = sub.add_parser("serving-resume", parents=[common], help="Resume a paused serving (billing resumes)."); p.add_argument("serving_id", type=fmt.ref, help="Serving name or ID (see `meshive servings`)."); _in(p); _yes(p)
+    p = sub.add_parser("serving-delete", parents=[common], help="Delete a serving."); p.add_argument("serving_id", type=fmt.ref, help="Serving name or ID (see `meshive servings`)."); _in(p); _yes(p)
 
     # --- asset import ---
     p = sub.add_parser("asset-upload", parents=[common],
                        help="Upload a local file or folder as a new asset (storage is billed; big files go in parts).")
-    p.add_argument("workspace"); p.add_argument("path", help="A file, or a folder to upload with everything in it.")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("path", help="A file, or a folder to upload with everything in it.")
     p.add_argument("--name", default=None, help="Asset name (default: the file or folder name).")
     p.add_argument("--type", default=None, choices=["dataset", "model", "adapter", "checkpoint", "config", "file"])
     p = sub.add_parser("asset-import", parents=[common],
                        help="Link a Hugging Face repo, CivitAI model or file URL as an asset (no copy, no storage charge).")
-    p.add_argument("workspace")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
     p.add_argument("target", help="owner/name or a huggingface.co, civitai.com or direct file URL.")
     p.add_argument("--name", default=None, help="Asset name (default: from the source).")
     p.add_argument("--type", default=None, choices=["dataset", "model", "adapter", "checkpoint", "config", "file"])
     p.add_argument("--revision", default=None, help="Hugging Face branch, tag or commit (default: main).")
     p.add_argument("--path", action="append", metavar="GLOB", help="Only link matching files (repeatable).")
-    p.add_argument("--hf-token", type=int, default=None, metavar="ID", help="Token ID from `meshive hf-tokens`.")
-    p.add_argument("--civitai-key", type=int, default=None, metavar="ID", help="Key ID from `meshive civitai-keys`.")
+    p.add_argument("--hf-token", type=fmt.ref, default=None, metavar="NAME", help="Token name or ID from `meshive hf-tokens`.")
+    p.add_argument("--civitai-key", type=fmt.ref, default=None, metavar="NAME", help="Key name or ID from `meshive civitai-keys`.")
     p = sub.add_parser("civitai-keys", parents=[common], help="List the workspace's CivitAI keys.")
-    p.add_argument("workspace")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
 
     # --- serving models ---
     p = sub.add_parser("models", parents=[common], help="List the models registered for serving (their ID goes to serving-deploy).")
-    p.add_argument("workspace")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
     p = sub.add_parser("hf-tokens", parents=[common],
                        help="List the workspace's Hugging Face tokens (for private and gated repos).")
-    p.add_argument("workspace")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
     p = sub.add_parser("model-detect", parents=[common], help="Check whether a Hugging Face repo can be served (exit 1 if not).")
-    p.add_argument("workspace"); p.add_argument("repo", help="Hugging Face repo, e.g. Qwen/Qwen3-0.6B.")
-    p.add_argument("--hf-token", type=int, default=None, metavar="ID", help="Token ID from `meshive hf-tokens` (private repos).")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("repo", help="Hugging Face repo, e.g. Qwen/Qwen3-0.6B.")
+    p.add_argument("--hf-token", type=fmt.ref, default=None, metavar="NAME", help="Token name or ID from `meshive hf-tokens` (private repos).")
     p = sub.add_parser("model-register", parents=[common], help="Register a Hugging Face model for serving (free; it downloads when deployed).")
-    p.add_argument("workspace"); p.add_argument("repo", help="Hugging Face repo, e.g. Qwen/Qwen3-0.6B.")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("repo", help="Hugging Face repo, e.g. Qwen/Qwen3-0.6B.")
     p.add_argument("--name", default=None, help="Display name (default: the repo name).")
     p.add_argument("--framework", default=None, choices=["vllm"],
                    help="Serving engine. Text models run on vllm, the default and the only choice.")
-    p.add_argument("--hf-token", type=int, default=None, metavar="ID", help="Token ID from `meshive hf-tokens` (private repos).")
+    p.add_argument("--hf-token", type=fmt.ref, default=None, metavar="NAME", help="Token name or ID from `meshive hf-tokens` (private repos).")
     p.add_argument("--context", type=int, default=None, metavar="TOKENS", help="Max context (default: detected).")
     p = sub.add_parser("model-delete", parents=[common], help="Delete a model registration (not while it is deployed).")
-    p.add_argument("model_id", type=int, help="Model registration ID."); _yes(p)
+    p.add_argument("model_id", type=fmt.ref, help="Model name or registration ID."); _in(p); _yes(p)
 
     # --- tasks ---
     p = sub.add_parser("task-submit", parents=[common], help="Submit a one-off task (shows the estimate first).")
-    p.add_argument("workspace"); p.add_argument("name", help="Task name.")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("name", help="Task name.")
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--script", default=None, metavar="FILE", help="Python script file.")
     g.add_argument("--script-text", default=None, metavar="CODE", help="Python source inline.")
     p.add_argument("--image", default=None, help="Container image (or use --template).")
-    p.add_argument("--template", type=int, default=None, metavar="ID")
+    p.add_argument("--template", type=fmt.ref, default=None, metavar="TEMPLATE", help="Template name, image or ID.")
     p.add_argument("--requirements", default=None, metavar="FILE", help="requirements.txt file.")
     p.add_argument("--env", action="append", metavar="KEY=VALUE"); p.add_argument("--secret", action="append", metavar="KEY")
     p.add_argument("--arg", action="append", metavar="ARG", help="Command-line argument for the script (repeatable).")
@@ -2761,15 +2778,15 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
                         "Files left out still use /outputs disk while the task runs.")
     p.add_argument("--estimate", action="store_true", help="Only show the estimate; submit nothing.")
     _yes(p)
-    p = sub.add_parser("task-stop", parents=[common], help="Stop a running task."); p.add_argument("task_id")
+    p = sub.add_parser("task-stop", parents=[common], help="Stop a running task."); p.add_argument("task_id", help="Task name or ID."); _in(p)
 
     # --- logs ---
     p = sub.add_parser("logs", parents=[common], help="Show the last lines of a pod's logs.")
-    p.add_argument("workspace"); p.add_argument("pod_name")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("pod_name", help="Pod name or ID.")
     p.add_argument("--tail", type=int, default=200, metavar="N"); p.add_argument("--container", default=None)
     p.add_argument("--wait", type=float, default=None, metavar="SECONDS", help="Wait for the log watcher if the buffer is empty (0..15).")
     p = sub.add_parser("task-logs", parents=[common], help="Show the last lines of a task's logs.")
-    p.add_argument("task_id"); p.add_argument("--tail", type=int, default=200, metavar="N")
+    p.add_argument("task_id", help="Task name or ID."); _in(p); p.add_argument("--tail", type=int, default=200, metavar="N")
     p.add_argument("--wait", type=float, default=None, metavar="SECONDS"); p.add_argument("--cursor", type=int, default=None)
 
     # --- hosting ---

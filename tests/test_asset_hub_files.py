@@ -444,7 +444,7 @@ def test_import_open_assets():
     sync_client(rec).import_open_assets("team-ns", model_set="flux-dev")
     assert rec.body() == {"modelSet": "flux-dev"}
     for bad in ({}, {"entries": ["a"], "model_set": "s"}, {"entries": []}, {"model_set": " "},
-                {"entries": "a", "hf_token_id": "2"}):
+                {"entries": "a", "hf_token_id": " "}):
         with pytest.raises(ValueError):
             sync_client(rec).import_open_assets("team-ns", **bad)
     with pytest.raises(NotFoundError, match="does not support catalog import"):

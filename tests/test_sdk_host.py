@@ -508,9 +508,9 @@ def test_machine_id_is_encoded():
     rec = Recorder((200, LISTING))
     client = sync_client(rec)
     client.set_machine_listing("a/b", True)
-    assert rec.last.url.raw_path == b"/v1/sdk/machines/a%2Fb/listing"
+    assert rec.last.url.raw_path == b"/v1/sdk/machines/a%252Fb/listing"
     client.check_listing("../me")
-    assert rec.last.url.raw_path == b"/v1/sdk/machines/..%2Fme/listing-check"
+    assert rec.last.url.raw_path == b"/v1/sdk/machines/..%252Fme/listing-check"
 
 
 def test_mark_read_takes_one_id_too():

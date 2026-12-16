@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import shlex
 import sys
 from datetime import date, datetime, timezone
 from typing import TextIO
@@ -87,6 +88,24 @@ _CONTROL_CHARS = re.compile(
 def clean(text: str) -> str:
     """Strip control characters from server-provided strings (defense against terminal escape injection)."""
     return _CONTROL_CHARS.sub("", text)
+
+
+def ref(text: str) -> int | str:
+    """Argument type for a resource with a numeric ID and a name: digits are the ID, anything else the name."""
+    return int(text) if text.isascii() and text.isdigit() else text
+
+
+def arg(text: str) -> str:
+    """A name inside a suggested command line, quoted when it has spaces."""
+    return shlex.quote(text)
+
+
+def folder_name(text: str) -> str:
+    """A resource's name as one folder name: no separators, nothing a file system gives a meaning to."""
+    safe = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", text).strip(" .")
+    if re.fullmatch(r"(con|prn|aux|nul|com\d|lpt\d)(\..*)?", safe, re.IGNORECASE):    # device names on Windows
+        safe = f"_{safe}"
+    return safe or "download"
 
 
 def color_enabled(stream: TextIO | None = None) -> bool:

@@ -93,7 +93,7 @@ def test_activity_bounds(value, since, until):
     {"kind": "actions"}, {"kind": "EVENTS"}, {"kind": None},
     {"limit": 0}, {"limit": 201}, {"limit": True}, {"limit": "50"},
     {"offset": -1}, {"offset": 1.5},
-    {"key_id": True}, {"key_id": "abc"}, {"key_id": -3},
+    {"key_id": True}, {"key_id": " "}, {"key_id": -3},
     {"since": "yesterday"}, {"since": ""}, {"until": 1730000000}, {"until": "2026-13-01"},
     {"outcome": "denied"}, {"outcome": ""}, {"outcome": 1}, {"action": ""}, {"action": "  "}, {"action": 5},
     # reads are hourly counts: they have no outcome or action to filter by

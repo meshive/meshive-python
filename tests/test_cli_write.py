@@ -28,6 +28,9 @@ TASK = {"externalId": "task_1", "name": "train", "namespaceName": "ws", "status"
 
 
 class FakeClient:
+    def _workspace_or_default(self, workspace):
+        return workspace or "only-ns"
+
     instances: list["FakeClient"] = []
 
     def __init__(self, *a, **kw):
@@ -916,7 +919,7 @@ def test_storage_update_flag_errors(capsys, edit_client):
         cli.main(["storage-update", "ws", "pv-1", "--usage-warning", "--no-usage-warning"])
     assert exit_.value.code == 2
     with pytest.raises(SystemExit):
-        cli.main(["storage-update", "pv-1", "--size", "20"])              # both the workspace and the storage
+        cli.main(["storage-update", "--size", "20"])                       # no storage
     capsys.readouterr()
     assert cli.main(["storage-update", "ws", "pv-1", "--usage-warning=150", "--yes"]) == 2
     assert "whole percentage" in capsys.readouterr().err

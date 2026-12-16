@@ -231,7 +231,7 @@ def test_task_body_output_bucket_values():
     assert "outputBucketId" not in body()                         # the workspace's default
     assert "outputBucketId" in body(output_bucket="managed") and body(output_bucket="managed")["outputBucketId"] is None
     assert body(output_bucket=9)["outputBucketId"] == 9
-    for bad in ("bucket", 0, True, 1.5):
+    for bad in (" ", 0, True, 1.5):
         with pytest.raises(ValueError, match="output_bucket"):
             body(output_bucket=bad)
 

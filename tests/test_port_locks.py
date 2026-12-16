@@ -718,7 +718,7 @@ def test_roll_access_key_request_and_result():
         with pytest.raises(ValueError, match="overlap_seconds"):
             client.roll_access_key("p-0", "ws", 3000, 12, overlap_seconds=bad)
     with pytest.raises(ValueError, match="key_id"):
-        client.roll_access_key("p-0", "ws", 3000, "../31")
+        client.roll_access_key("p-0", "ws", 3000, "..")
 
 
 def test_revoke_access_key():

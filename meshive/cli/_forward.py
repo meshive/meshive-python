@@ -1273,8 +1273,8 @@ def add_parser(sub: "argparse._SubParsersAction[argparse.ArgumentParser]", commo
                     "from --key-file, never from the command line; create one with `meshive port-key-create`. A "
                     "port that isn't locked needs no key. Requests made by web pages on other sites are refused; "
                     "programs on this computer that can connect to 127.0.0.1 are not.")
-    p.add_argument("workspace", help="Workspace ID (namespace name).")
-    p.add_argument("pod_name", help="Pod ID (pod name).")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
+    p.add_argument("pod_name", help="Pod name or ID.")
     p.add_argument("port", type=int, help="Port number, as `meshive pod` lists it.")
     p.add_argument("--listen", type=int, default=None, metavar="PORT",
                    help="Local port to listen on (default: the same number as the pod's port; 0 picks a free one).")

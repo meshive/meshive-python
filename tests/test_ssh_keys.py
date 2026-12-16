@@ -131,9 +131,9 @@ def test_add_refuses_what_isnt_one_line(text):
     assert api.requests == []
 
 
-def test_delete_needs_an_integer_id():
+def test_delete_needs_an_id_or_a_name():
     api = Api()
-    for bad in ("abc", "../7", True, -1):
+    for bad in (" ", "..", True, -1):
         with pytest.raises(ValueError):
             sync_client(api).delete_ssh_key(bad)
     assert api.requests == []
@@ -464,7 +464,6 @@ def test_ssh_key_remove(monkeypatch, capsys, non_tty_stdin):
     assert api.paths() == [("DELETE", KEYS_PATH + "/7")]
     assert "removed" in capsys.readouterr().out
     assert cli.main(["ssh-key", "remove", "--yes"]) == 2
-    assert cli.main(["ssh-key", "remove", "x;y", "--yes"]) == 2
     assert len(api.requests) == 1
 
 

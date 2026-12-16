@@ -224,7 +224,7 @@ def test_update_webhook():
     with pytest.raises(ValueError, match="enabled"):
         client.update_webhook(5, enabled="false")
     with pytest.raises(ValueError, match="webhook_id"):
-        client.update_webhook("../5", label="x")
+        client.update_webhook("..", label="x")
     gone = {"detail": {"title": "Webhook Not Found", "message": "No such webhook."}}
     with pytest.raises(NotFoundError, match="No such webhook"):
         sync_client(Api({("PATCH", path): (404, gone)})).update_webhook(5, label="x")
@@ -322,7 +322,7 @@ def test_roll_inference_key():
     assert request.url.params["workspace"] == "ws" and request.content == b""
     assert key.key_id == 13                                     # a rolled key has a new id
     with pytest.raises(ValueError, match="key_id"):
-        sync_client(api).roll_inference_key("../12", "ws")
+        sync_client(api).roll_inference_key("..", "ws")
     gone = {"detail": {"title": "Inference Key Not Found", "message": "No such key."}}
     with pytest.raises(NotFoundError, match="No such key"):
         sync_client(Api({("POST", path): (404, gone)})).roll_inference_key(12, "ws")

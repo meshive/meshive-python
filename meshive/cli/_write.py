@@ -2,7 +2,9 @@
 serving-deploy/scale/pause/resume/delete, task-submit/stop, logs, task-logs.
 Also models, hf-tokens, model-detect, model-register, model-delete (model registration for serving), asset-import, civitai-keys.
 Pods: pod-exec runs a command in a running pod (pod-exec-status reads a background one); asset-upload uploads a
-local file or folder as an asset.
+local file or folder as an asset. pod-auto-stop shows, sets or turns off a pod's auto-stop (its time stop and idle
+stop), and pod-keep-running postpones a coming one; pod-create takes the same --stop-after, --stop-at and
+--idle-stop.
 SSH: ssh runs ssh with the account's key when the pod takes it (else prints a one-time password); ssh-key lists, adds
 and removes the account's public keys; ssh-config writes Host blocks for a pod (see _ssh.py).
 Port locks: port-lock / port-unlock switch one public port's lock; port-preflight lets CORS preflight requests to a
@@ -35,17 +37,20 @@ Opening a port asks first: port-unlock, `port-preflight … on`, and pod-create 
 which ports would be open, and which would be locked, before the question. port-key-revoke, port-key-roll,
 pod-browser-sessions-revoke and workspace-browser-sessions-revoke ask too, because clients or members using the
 port lose access. port-lock, `port-preflight … off` and port-key-create only add protection and don't ask. A new key's value is printed once.
+pod-auto-stop and pod-keep-running don't ask, like pod-stop: an auto-stop stops the pod as pod-stop does, and
+turning it off or postponing it leaves a running pod running.
 port-lock and port-unlock wait until the choice is in effect and exit 1 when it isn't confirmed within 60 seconds.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
 import sys
 import time
 import warnings
-from datetime import timezone
+from datetime import datetime, time as clock_time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable
@@ -58,7 +63,7 @@ from .. import _write as _write_body
 from .._client import LONG_RUNNING_READ_TIMEOUT, _NOT_STARTED_EXCEPTIONS, Meshive
 from ..exceptions import (ConflictError, EndpointLockUnavailableError, MeshiveAPIError, MeshiveError, NotFoundError,
                           PodCreationFailedError, PortNotLockedError, WaitTimeoutError)
-from ..models import (AccessKey, AccessKeyCreated, ListingResult, Logs, MachineClients, MachineDeleteCheck,
+from ..models import (AccessKey, AccessKeyCreated, AutoStop, ListingResult, Logs, MachineClients, MachineDeleteCheck,
                       MachineDeleted, MaintenanceAction,
                       MaintenanceEstimate, Pod, PodEstimate, PodUpdated, PodUpdateEstimate, PortLock, PreviousRun,
                       ResourceAction, SshConnection,
@@ -558,7 +563,7 @@ def _pod_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         input_assets=[_pod_input_asset(v) for v in args.pod_input_asset or []] or None,
         watched_folders=args.watch or None, model_set=args.model_set,
         watched_template_folders=_template_folder_settings(args.watch_off, args.watch_move) or None,
-        hf_token_id=args.hf_token,
+        hf_token_id=args.hf_token, **_new_pod_auto_stop(args),
     )
 
 
@@ -920,11 +925,18 @@ def _pod_create(client: Meshive, args: argparse.Namespace, output: str, color: b
     kwargs = _pod_kwargs(args)
     _deprecated_flag("--region", args.region, "pods are placed without a region")
     estimate = client.estimate_pod(args.name, args.template, workspace=args.workspace, **kwargs)
+    auto_stop = _auto_stop_request(kwargs)
+
+    def show_estimate() -> None:
+        _print_pod_estimate(estimate, color)
+        if auto_stop:
+            print(fmt.clean(auto_stop))
+
     if args.estimate:
-        _emit_estimate(output, estimate, lambda: _print_pod_estimate(estimate, color))
+        _emit_estimate(output, estimate, show_estimate)
         return 0
     if output == "table":      # show the estimate before asking — not mixed into json/name output
-        _print_pod_estimate(estimate, color)
+        show_estimate()
     else:
         _print_warnings(estimate, color, sys.stderr)
     _warn_open_ports([port for port, locked in estimate.port_locks.items() if not locked])
@@ -1103,6 +1115,126 @@ def _pod_action(method: str, needs_confirm: bool, question: str):
         _emit(output, action.raw, [action.id], lambda: _print_action(action, color))
         return 0
     return handler
+
+
+# =============================================================================
+# Auto-stop
+# =============================================================================
+
+_DURATION = re.compile(r"(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m(?:in)?)?")
+
+
+def _duration_minutes(value: str, flag: str) -> int:
+    """A duration option (--stop-after 2h, --idle-stop 30m, ...) in minutes: 30m, 2h, 1h30m, 1d, or a bare number
+    of minutes. Which lengths are allowed is the server's rule."""
+    text = value.strip().lower().replace(" ", "")
+    if text.isdigit():
+        total = int(text)
+    else:
+        found = _DURATION.fullmatch(text)
+        if not text or found is None or not any(found.groups()):
+            raise ValueError(f"{flag} expects a duration such as 30m, 2h, 1h30m or 1d (a bare number is minutes), "
+                             f"got {value!r}")
+        days, hours, mins = (int(part or 0) for part in found.groups())
+        total = days * 1440 + hours * 60 + mins
+    if total < 1:
+        raise ValueError(f"{flag} must be at least 1 minute")
+    return total
+
+
+def _stop_at(value: str, now: datetime | None = None) -> datetime:
+    """--stop-at: HH:MM is the next time this computer's clock shows it (today, or tomorrow once it has passed). A
+    date and time without an offset is this computer's local time too; one with an offset (or Z) is taken as it is."""
+    text = value.strip()
+    found = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
+    if found:
+        hour, minute = int(found[1]), int(found[2])
+        if hour > 23 or minute > 59:
+            raise ValueError(f"--stop-at expects a time of day from 00:00 to 23:59, got {value!r}")
+        now = (now or datetime.now(timezone.utc)).astimezone()
+        # A naive datetime's astimezone() reads it as this computer's local time, daylight saving included.
+        at = datetime.combine(now.date(), clock_time(hour, minute)).astimezone()
+        if at <= now:
+            at = datetime.combine(now.date() + timedelta(days=1), clock_time(hour, minute)).astimezone()
+        return at
+    try:
+        at = datetime.fromisoformat(text[:-1] + "+00:00" if text[-1:] in ("Z", "z") else text)
+    except ValueError:
+        raise ValueError("--stop-at expects HH:MM (this computer's local time) or a date and time such as "
+                         f"2026-12-18T01:00 or 2026-12-18T01:00+09:00, got {value!r}") from None
+    return at if at.tzinfo is not None else at.astimezone()
+
+
+def _new_pod_auto_stop(args: argparse.Namespace) -> dict[str, Any]:
+    """pod-create's auto-stop options as create_pod's arguments (only the ones given)."""
+    kwargs: dict[str, Any] = {}
+    if args.stop_after is not None:
+        kwargs["stop_after_minutes"] = _duration_minutes(args.stop_after, "--stop-after")
+    if args.stop_at is not None:
+        kwargs["stop_at"] = _stop_at(args.stop_at)
+    if args.idle_stop is not None:
+        kwargs["idle_stop_minutes"] = _duration_minutes(args.idle_stop, "--idle-stop")
+    return kwargs
+
+
+def _auto_stop_request(kwargs: dict[str, Any]) -> str | None:
+    """The auto-stop a new pod is created with, in words, or None without one."""
+    parts = []
+    if kwargs.get("stop_after_minutes"):
+        parts.append(f"{fmt.minutes(kwargs['stop_after_minutes'])} after it starts running")
+    if kwargs.get("stop_at"):
+        parts.append(f"at {fmt.local_time(kwargs['stop_at'])}")
+    if kwargs.get("idle_stop_minutes"):
+        parts.append(f"after {fmt.minutes(kwargs['idle_stop_minutes'])} with no GPU, CPU, disk or network use")
+    return f"auto-stop: {', or '.join(parts)}" if parts else None
+
+
+def _auto_stop_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    """pod-auto-stop's options as set_auto_stop's arguments. What is left out stays as it is; {} changes nothing."""
+    given = [args.stop_after is not None, args.stop_at is not None, args.timer_off, args.idle_stop is not None,
+             args.idle_off]
+    if args.off:
+        if any(given):
+            raise ValueError("--off turns both stops off; leave the other auto-stop options out")
+        return {"stop_after_minutes": None, "idle_stop_minutes": None}
+    kwargs: dict[str, Any] = {}
+    if args.stop_after is not None:
+        kwargs["stop_after_minutes"] = _duration_minutes(args.stop_after, "--stop-after")
+    elif args.stop_at is not None:
+        kwargs["stop_at"] = _stop_at(args.stop_at)
+    elif args.timer_off:
+        kwargs["stop_after_minutes"] = None
+    if args.idle_stop is not None:
+        kwargs["idle_stop_minutes"] = _duration_minutes(args.idle_stop, "--idle-stop")
+    elif args.idle_off:
+        kwargs["idle_stop_minutes"] = None
+    return kwargs
+
+
+def _print_auto_stop(auto_stop: AutoStop | None) -> None:
+    lines = fmt.auto_stop_lines(auto_stop)
+    for line in lines or ["Auto-stop is off."]:
+        print(fmt.clean(line))
+
+
+def cmd_pod_auto_stop(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
+    """Set, change or turn off a pod's auto-stop, or show it when no option is given."""
+    kwargs = _auto_stop_kwargs(args)
+    if not kwargs:
+        pod = client.get_pod(args.pod_name, args.workspace)
+        _emit(output, pod.raw.get("autoStop"), [pod.pod_name], lambda: _print_auto_stop(pod.auto_stop))
+        return 0
+    result = client.set_auto_stop(args.pod_name, args.workspace, **kwargs)
+    _emit(output, result.raw, [args.pod_name], lambda: _print_auto_stop(result.auto_stop))
+    return 0
+
+
+def cmd_pod_keep_running(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
+    """Postpone a running pod's auto-stop, as the console's Keep running button does."""
+    minutes = _duration_minutes(args.postpone, "--for")
+    result = client.keep_pod_running(args.pod_name, args.workspace, minutes=minutes, kind=args.only)
+    _emit(output, result.raw, [args.pod_name], lambda: _print_auto_stop(result.auto_stop))
+    return 0
 
 
 # =============================================================================
@@ -2538,6 +2670,17 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     p.add_argument("--hf-token", type=fmt.ref, default=None, metavar="NAME",
                    help="Quick Deploy templates whose model set is gated on Hugging Face: a token ID from "
                         "`meshive hf-tokens` whose account accepted the model's license. The files download with it.")
+    timer = p.add_mutually_exclusive_group()
+    timer.add_argument("--stop-after", default=None, metavar="DURATION",
+                       help="Auto-stop: stop the pod this long after it starts running (30m, 2h, 1h30m, 1d), as "
+                            "`meshive pod-stop` would. For this run only.")
+    timer.add_argument("--stop-at", default=None, metavar="TIME",
+                       help="Auto-stop: stop the pod at this time: HH:MM (the next time this computer's clock shows "
+                            "it), or a date and time such as 2026-12-18T01:00 (this computer's time zone unless it "
+                            "has an offset). For this run only.")
+    p.add_argument("--idle-stop", default=None, metavar="DURATION",
+                   help="Auto-stop: stop the pod after this long with no GPU, CPU, disk or network use (typing in a "
+                        "terminal doesn't count). Kept across runs; `meshive pod-auto-stop` changes it.")
     p.add_argument("--estimate", action="store_true", help="Only show the estimate; create nothing.")
     p.add_argument("--wait", default=None, metavar="STATUS",
                    help="After creating, wait until the pod reaches STATUS (e.g. running); a failed creation ends the "
@@ -2622,6 +2765,38 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
             p.add_argument("--delete-local-storage", action="append", metavar="STORAGE",
                            help="Also delete this attached local (hostPath) storage (repeatable).")
             _yes(p)
+    p = sub.add_parser("pod-auto-stop", parents=[common],
+                       help="Show, set or turn off a pod's auto-stop: it stops the pod as `meshive pod-stop` does "
+                            "(volumes stay, compute billing ends), with a 2-minute warning first. With both stops on, "
+                            "the first one to come stops it. No restart.",
+                       epilog="Without options it shows the pod's auto-stop. Options left out stay as they are.")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
+    p.add_argument("pod_name", help="Pod name or ID.")
+    timer = p.add_mutually_exclusive_group()
+    timer.add_argument("--stop-after", default=None, metavar="DURATION",
+                       help="Time stop: stop the pod this long from now, or from when it starts running if it isn't "
+                            "running yet (30m, 2h, 1h30m, 1d). For this run only: stopping or starting the pod clears "
+                            "it, and a stopped pod can't take one (right after pod-start, wait until `meshive pod` no "
+                            "longer says stopped).")
+    timer.add_argument("--stop-at", default=None, metavar="TIME",
+                       help="Time stop at this time: HH:MM (the next time this computer's clock shows it), or a date "
+                            "and time such as 2026-12-18T01:00 (this computer's time zone unless it has an offset).")
+    timer.add_argument("--timer-off", action="store_true", help="Turn the time stop off.")
+    idle = p.add_mutually_exclusive_group()
+    idle.add_argument("--idle-stop", default=None, metavar="DURATION",
+                      help="Idle stop: stop the pod after this long with no GPU, CPU, disk or network use (typing in "
+                           "a terminal doesn't count). Kept across runs.")
+    idle.add_argument("--idle-off", action="store_true", help="Turn the idle stop off.")
+    p.add_argument("--off", action="store_true", help="Turn both stops off.")
+    p = sub.add_parser("pod-keep-running", parents=[common],
+                       help="Postpone a running pod's auto-stop, as the console's Keep running button does: the time "
+                            "stop comes later, and the idle stop counts idle time again from now.")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
+    p.add_argument("pod_name", help="Pod name or ID.")
+    p.add_argument("--for", dest="postpone", default="1h", metavar="DURATION",
+                   help="How much later the time stop comes (default: 1h).")
+    p.add_argument("--only", choices=list(_write_body.AUTO_STOP_KINDS), default=None,
+                   help="Postpone only the time stop (timer) or only the idle stop (idle). Default: both.")
 
     # --- storages ---
     p = sub.add_parser("ssh", parents=[common],
@@ -2986,6 +3161,8 @@ HANDLERS: dict[str, Handler] = {
     "pod-restart": _pod_action("restart_pod", False, ""),
     "pod-delete": _pod_action("delete_pod", True, "Delete pod {pod}?"),
     "pod-watch": cmd_pod_watch,
+    "pod-auto-stop": cmd_pod_auto_stop,
+    "pod-keep-running": cmd_pod_keep_running,
     "ssh": cmd_ssh,
     "ssh-key": cmd_ssh_key,
     "ssh-config": cmd_ssh_config,

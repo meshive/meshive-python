@@ -302,6 +302,89 @@ class PodExit:
                    current_run=_optional_bool(d.get("currentRun")))
 
 
+AUTO_STOP_SIGNALS = ("gpu", "cpu", "disk", "network")
+
+
+def _auto_stop_minutes(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _auto_stop_choice(value: object, allowed: tuple[str, ...]) -> str | None:
+    return value if isinstance(value, str) and value in allowed else None
+
+
+@dataclass
+class AutoStop:
+    """A pod's auto-stop: `Pod.auto_stop`, and the result of set_auto_stop and keep_pod_running.
+
+    Auto-stop stops the pod the same way stop_pod does (its volumes stay, compute billing ends). `stop_at` is the
+    earliest stop known now and `stop_kind` says which one it is: "timer" or "idle". A 2-minute warning comes first
+    (on the console and in the pod's open terminals); keep_pod_running postpones the stop.
+
+    The time stop is for one run: it is cleared when the pod stops or starts again. `timer_at` is when it stops the
+    pod. A time stop given in minutes for a pod that isn't running yet counts from when the pod starts running:
+    until then `timer_after_minutes` holds the minutes and `timer_at` is None.
+
+    The idle stop is kept across runs: it stops the pod after `idle_minutes` minutes in which the GPU, CPU, disk and
+    network were all unused (typing in a terminal doesn't count as use). `idle_state` is "active", "idle" or
+    "unknown" (the use couldn't be read), `idle_since` when the pod went idle, `idle_stop_at` when it stops if it
+    stays idle, and `idle_checked_at` when the server last looked. `idle_signals` says what it saw then, by "gpu",
+    "cpu", "disk" and "network": True in use, False unused, None unread ("gpu" is None for a pod without GPUs).
+    These are None while the idle stop is off, or before the server has looked.
+
+    `stopping` is True while auto-stop is stopping the pod. Values the server didn't send are None.
+    """
+
+    timer_at: datetime | None = None
+    timer_after_minutes: int | None = None
+    idle_minutes: int | None = None
+    idle_state: str | None = None           # "active" | "idle" | "unknown"
+    idle_since: datetime | None = None
+    idle_stop_at: datetime | None = None
+    idle_checked_at: datetime | None = None
+    idle_signals: dict[str, bool | None] | None = None
+    stop_at: datetime | None = None
+    stop_kind: str | None = None            # "timer" | "idle"
+    stopping: bool | None = None
+    raw: dict = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "AutoStop":
+        signals = d.get("idleSignals")
+        return cls(timer_at=_parse_dt(d.get("timerAt")),
+                   timer_after_minutes=_auto_stop_minutes(d.get("timerAfterMinutes")),
+                   idle_minutes=_auto_stop_minutes(d.get("idleMinutes")),
+                   idle_state=_auto_stop_choice(d.get("idleState"), ("active", "idle", "unknown")),
+                   idle_since=_parse_dt(d.get("idleSince")),
+                   idle_stop_at=_parse_dt(d.get("idleStopAt")),
+                   idle_checked_at=_parse_dt(d.get("idleCheckedAt")),
+                   idle_signals=({name: signals.get(name) if isinstance(signals.get(name), bool) else None
+                                  for name in AUTO_STOP_SIGNALS} if isinstance(signals, dict) else None),
+                   stop_at=_parse_dt(d.get("stopAt")),
+                   stop_kind=_auto_stop_choice(d.get("stopKind"), ("timer", "idle")),
+                   stopping=d.get("stopping") if isinstance(d.get("stopping"), bool) else None,
+                   raw=d)
+
+
+def _auto_stop(value: object) -> AutoStop | None:
+    """A pod's `autoStop` → AutoStop; None when neither stop is on, and from servers without auto-stop."""
+    return AutoStop.from_dict(value) if isinstance(value, dict) else None
+
+
+@dataclass
+class AutoStopResult:
+    """PUT /v1/sdk/pods/{pod}/auto-stop and POST …/auto-stop/keep-running response: the pod's auto-stop after the
+    change. `auto_stop` is None when neither stop is on any more."""
+
+    auto_stop: AutoStop | None = None
+    raw: dict = field(default_factory=dict, repr=False)
+    replayed: bool = False         # see ResourceAction.replayed
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "AutoStopResult":
+        return cls(auto_stop=_auto_stop(d.get("autoStop")), raw=d, replayed=bool(d.get("replayed", False)))
+
+
 @dataclass
 class Pod:
     """GET /v1/sdk/pods[/{name}] item.
@@ -335,7 +418,9 @@ class Pod:
     can_restart_on_same_node: bool | None = None   # computed only when stopped
     can_restart_on_any_node: bool | None = None
     waiting_mode: str | None = None              # when waiting: same_node | any_node
-    stop_reason_code: str | None = None          # None or "user" = stopped by the user; anything else = stopped automatically by the system
+    # None or "user" = stopped by the user; "auto_stop_timer" / "auto_stop_idle" = stopped by the pod's auto-stop (see
+    # AutoStop), which the user set; anything else = stopped automatically by the system.
+    stop_reason_code: str | None = None
     stop_reason_detail: str | None = None
     stop_reason_at: datetime | None = None
     container_running_at: datetime | None = None  # when the connect Pod's container became Running
@@ -365,6 +450,9 @@ class Pod:
     # The create transaction, only on the answer for a pod that has no record yet: one being created, or one whose
     # creation failed before it existed. None otherwise.
     transaction_id: int | None = None
+    # When and why the pod stops itself (see AutoStop). None when neither the time stop nor the idle stop is on, and
+    # from servers without auto-stop.
+    auto_stop: AutoStop | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "Pod":
@@ -413,6 +501,7 @@ class Pod:
             last_exit=PodExit.from_dict(d["lastExit"]) if isinstance(d.get("lastExit"), dict) else None,
             creation_failure=_failure(d.get("creationFailure")),
             transaction_id=_optional_int(d.get("transactionId")),
+            auto_stop=_auto_stop(d.get("autoStop")),
             raw=d,
         )
 

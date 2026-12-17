@@ -363,10 +363,17 @@ def pod_body(name: str, template_id: int | str, *, gpu_model: str | None, gpu_co
              harvest_destination: Any = None, local_volumes: Any = None, cpu_line: str | None = None,
              template_ports: Any = None, model_set: str | None = None,
              watched_template_folders: Mapping[str, Any] | None = None,
-             hf_token_id: int | str | None = None, lock_public_ports: bool = True) -> dict[str, Any]:
+             hf_token_id: int | str | None = None, lock_public_ports: bool = True,
+             stop_after_minutes: int | None = None, stop_at: Any = None,
+             idle_stop_minutes: int | None = None) -> dict[str, Any]:
     """POST /pods (and its estimate) body. Every exposed port in `ports` carries `locked`: its own value, or
-    lock_public_ports. The ports the template opens get theirs from lock_template_ports, once the template is read."""
+    lock_public_ports. The ports the template opens get theirs from lock_template_ports, once the template is read.
+    The auto-stop arguments are sent as `autoStop` only when one is given (None = not set)."""
     template_id = _ref(template_id, "template_id")
+    auto_stop = auto_stop_body(**{name: value for name, value in (("stop_after_minutes", stop_after_minutes),
+                                                                  ("stop_at", stop_at),
+                                                                  ("idle_stop_minutes", idle_stop_minutes))
+                                  if value is not None})
     if not isinstance(lock_public_ports, bool):
         raise ValueError("lock_public_ports must be an explicit boolean")
     # How many GPUs one pod may take is the server's rule; only the type is checked here.
@@ -414,6 +421,8 @@ def pod_body(name: str, template_id: int | str, *, gpu_model: str | None, gpu_co
         # Quick Deploy templates whose model set is gated on Hugging Face: the user's own workspace token
         # (list_hf_tokens → id), as the console's Quick Deploy panel sends it. Omitted = none.
         "hfTokenId": _optional_ref(hf_token_id, "hf_token_id"),
+        # Auto-stop from the start, as the console's create screen sets it. Omitted = none.
+        "autoStop": auto_stop or None,
     })
 
 
@@ -672,6 +681,74 @@ def placement(value: str | None) -> str | None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError("placement must be a non-empty string, e.g. same_node or wait_any_node")
     return value.strip().lower()
+
+
+def _auto_stop_minutes(value: Any, name: str) -> int:
+    """Minutes for a time stop or an idle stop. Which counts are allowed is the server's rule; only the type is
+    checked here."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer (minutes)")
+    return value
+
+
+_AUTO_STOP_AT_HINT = ("an aware datetime, e.g. datetime.now().astimezone() + timedelta(hours=2) or "
+                      "datetime(2026, 12, 18, 1, 0, tzinfo=ZoneInfo('Asia/Seoul')), or an ISO 8601 string with an "
+                      "offset, e.g. 2026-12-18T01:00:00+09:00")
+
+
+def _auto_stop_at(value: Any) -> str:
+    """A time stop's moment as ISO 8601 with its offset. A time without a time zone is refused instead of guessed
+    (the server refuses it too): a naive datetime is local time to some code and UTC to other code, and the pod
+    would stop hours early or late."""
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, str) and value.strip():
+        text = value.strip()
+        try:
+            # Python 3.10's fromisoformat doesn't read a 'Z' suffix.
+            moment = datetime.fromisoformat(text[:-1] + "+00:00" if text[-1] in "Zz" else text)
+        except ValueError:
+            raise ValueError(f"stop_at must be {_AUTO_STOP_AT_HINT}; got {value!r}") from None
+    else:
+        raise ValueError(f"stop_at must be {_AUTO_STOP_AT_HINT}")
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        raise ValueError(f"stop_at needs a time zone: pass {_AUTO_STOP_AT_HINT}")
+    return moment.isoformat()
+
+
+def auto_stop_body(*, stop_after_minutes: Any = UNSET, stop_at: Any = UNSET,
+                   idle_stop_minutes: Any = UNSET) -> dict[str, Any]:
+    """PUT /pods/{pod}/auto-stop body, and the `autoStop` of a new pod. An argument left out (UNSET) leaves that
+    stop as it is; None turns it off. stop_after_minutes and stop_at both set the time stop, so only one of them
+    takes a value (None in either turns the time stop off). Returns {} when nothing is given."""
+    body: dict[str, Any] = {}
+    after_given, at_given = stop_after_minutes is not UNSET, stop_at is not UNSET
+    if after_given and at_given and not (stop_after_minutes is None and stop_at is None):
+        off = " (None in either turns the time stop off; pass it alone)" if None in (stop_after_minutes, stop_at) else ""
+        raise ValueError(f"pass stop_after_minutes or stop_at, not both{off}")
+    if after_given and stop_after_minutes is not None:
+        body["timer"] = {"mode": "after", "minutes": _auto_stop_minutes(stop_after_minutes, "stop_after_minutes")}
+    elif at_given and stop_at is not None:
+        body["timer"] = {"mode": "at", "at": _auto_stop_at(stop_at)}
+    elif after_given or at_given:
+        body["timer"] = {"mode": "off"}
+    if idle_stop_minutes is not UNSET:
+        body["idleMinutes"] = (None if idle_stop_minutes is None
+                               else _auto_stop_minutes(idle_stop_minutes, "idle_stop_minutes"))
+    return body
+
+
+AUTO_STOP_KINDS = ("timer", "idle")
+
+
+def keep_running_body(minutes: Any, kind: Any) -> dict[str, Any]:
+    """POST /pods/{pod}/auto-stop/keep-running body. kind None postpones both stops; how far is the server's rule."""
+    body: dict[str, Any] = {"minutes": _auto_stop_minutes(minutes, "minutes")}
+    if kind is not None:
+        if kind not in AUTO_STOP_KINDS:
+            raise ValueError('kind must be "timer", "idle" or None (both)')
+        body["kind"] = kind
+    return body
 
 
 def start_pod_params(workspace: str, placement_value: str | None, allow_data_loss: bool) -> dict[str, Any]:

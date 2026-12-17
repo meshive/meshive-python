@@ -4,6 +4,7 @@ from .formatting import format_hourly, format_usd
 from .secret_refs import SecretRef, hf_token_ref, is_secret_ref, parse_secret_ref, secret_ref
 from .exceptions import (
     AuthenticationError,
+    AutoStopUnavailableError,
     ConfigurationError,
     ConflictError,
     EndpointLockUnavailableError,
@@ -21,6 +22,8 @@ from .exceptions import (
     WaitTimeoutError,
 )
 from .models import (
+    AutoStop,
+    AutoStopResult,
     EnvSecretRef,
     HfTokenModel,
     HfTokenReferences,
@@ -303,6 +306,8 @@ __all__ = [
     "WorkspaceResources",
     "Pod",
     "PodExit",
+    "AutoStop",
+    "AutoStopResult",
     "Failure",
     "PodEndpoint",
     "PodStorage",
@@ -577,5 +582,6 @@ __all__ = [
     "PodCreationFailedError",
     "StorageConnectionError",
     "EndpointLockUnavailableError",
+    "AutoStopUnavailableError",
     "PortNotLockedError",
 ]

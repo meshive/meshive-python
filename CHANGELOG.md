@@ -27,6 +27,26 @@ Call things by the names you see in the console: `meshive pod-stop Personal trai
   `delete_serving("Qwen3", workspace="research")` (CLI: `-w research`): where to look the name up. An ID needs none.
 - **`MeshiveNotice`**, a warning for a call that worked but uses something to change, such as the name a workspace had
   before it got a number. The CLI prints it as one line on stderr.
+- **Pod auto-stop.** A pod can stop itself, the same way `stop_pod` stops it (its volumes stay, compute billing ends):
+  a time stop for one run, after some minutes (`stop_after_minutes`, counted from when the pod starts running if it
+  isn't running yet) or at a time (`stop_at`), and an idle stop that is kept across runs, after some minutes with no
+  GPU, CPU, disk or network use (`idle_stop_minutes`). With both on, the first one to come stops the pod, after a
+  2-minute warning in the console and in the pod's open terminals.
+  - `set_auto_stop(pod, workspace, ...)` turns them on, changes them or turns them off without a restart: only what you
+    pass changes, and None turns that stop off (`stop_after_minutes=None, idle_stop_minutes=None` turns both off).
+  - `keep_pod_running(pod, workspace, minutes=60, kind=None)` postpones a coming stop, like the console's Keep running.
+  - `create_pod` and `estimate_pod` take the same three arguments, so a pod can start with auto-stop on.
+  - `Pod.auto_stop` (an `AutoStop`) says when the pod stops and why (`stop_at`, `stop_kind`), and whether it is idle
+    now (`idle_state`, `idle_signals`). It is None when auto-stop is off.
+  - `stop_at` needs a time zone: an aware `datetime` or an ISO 8601 string with an offset. A time without one is
+    refused with `ValueError` instead of being guessed.
+  - `AutoStopUnavailableError` (a `NotFoundError`) means the platform has auto-stop turned off right now
+    (`reason` "disabled"; turning it off still works) or the server predates it (`reason` "unsupported"). A server
+    that predates it would create a pod without it, so `create_pod` checks first and sends nothing.
+  - CLI: `meshive pod-auto-stop <workspace> <pod> --stop-after 2h | --stop-at 01:00 | --idle-stop 30m` (`--timer-off`,
+    `--idle-off`, `--off`; without options it shows the pod's auto-stop), `meshive pod-keep-running <workspace> <pod>
+    [--for 2h] [--only timer|idle]`, and `--stop-after`, `--stop-at` and `--idle-stop` on `pod-create`. `--stop-at`
+    takes this computer's local time. `meshive pod` and `meshive pods` show when a pod stops itself.
 
 - **Monthly spending limit.** `get_spending_limit()`, `set_spending_limit(300, stop_at_limit=True)` and
   `remove_spending_limit()` (also on `AsyncMeshive`), and `meshive limits`, `meshive limits set --monthly 300

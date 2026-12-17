@@ -32,7 +32,7 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import certifi
 import httpx
@@ -48,6 +48,7 @@ from .exceptions import (
     InsufficientCreditError,
     MeshiveAPIError,
     MeshiveError,
+    MeshiveNotice,
     NotFoundError,
     PermissionDeniedError,
     PodCreationFailedError,
@@ -273,11 +274,11 @@ def _inference_requests_params(workspace: str, status: str | None, modality: str
     return params
 
 
-def _webhook_deliveries_params(workspace: str, webhook_id: int | None, request_id: str | None,
+def _webhook_deliveries_params(workspace: str, webhook_id: int | str | None, request_id: str | None,
                                limit: int) -> dict[str, Any]:
     params: dict[str, Any] = {"workspace": _query_value(workspace, "workspace"), "limit": _positive_int(limit, "limit")}
     if webhook_id is not None:
-        params["endpointId"] = _int_segment(webhook_id, "webhook_id")
+        params["endpointId"] = _ref_segment(webhook_id, "webhook_id")
     if request_id is not None:
         params["requestId"] = _query_value(request_id, "request_id")
     return params
@@ -334,7 +335,8 @@ def _path_segment(value: str, name: str) -> str:
         raise ValueError(f"{name} must be a non-empty string")
     if value in (".", ".."):
         raise ValueError(f"{name} must not be '.' or '..'")
-    return quote(value, safe="")
+    # A "/" in a name is encoded twice: proxies and servers decode a path once before routing, which would split it.
+    return quote(value.replace("/", "%2F"), safe="")
 
 
 def _query_value(value: str, name: str) -> str:
@@ -355,6 +357,32 @@ def _int_segment(value: int | str, name: str) -> str:
     if number < 0:
         raise ValueError(f"{name} must be a non-negative integer")
     return str(number)
+
+
+def _pass_on_notice(headers: httpx.Headers) -> None:
+    """The server did what was asked and has something the caller should change, such as a workspace called by the name it
+    had before it was renamed."""
+    notice = unquote(headers.get("X-Meshive-Notice", "")).strip()
+    if notice:
+        warnings.warn(notice[:1000], MeshiveNotice, stacklevel=4)
+
+
+def _ref_segment(value: int | str, name: str) -> str:
+    """Path segment for a resource with a numeric ID that also has a name: the ID (5 or "5"), or the name as is —
+    the server looks it up."""
+    if isinstance(value, str) and value.strip() and not (value.strip().isascii() and value.strip().isdigit()):
+        return _path_segment(value.strip(), name)
+    if isinstance(value, bool) or not isinstance(value, (int, str)) or not str(value).strip():
+        raise ValueError(f"{name} must be an ID or a name")
+    return _int_segment(value, name)
+
+
+def _in_workspace(workspace: str | None, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """`params` plus the workspace to look a name up in. Left out, the server looks in the caller's Personal space; an
+    ID needs no workspace."""
+    if workspace is None:
+        return params
+    return {**(params or {}), "workspace": _query_value(workspace, "workspace")}
 
 
 # --- Query parameter building (shared by the sync/async clients) -------------------
@@ -670,7 +698,7 @@ def _activity_params(kind: str, key_id: int | str | None, outcome: str | None, a
         raise ValueError("offset must be a non-negative integer")
     params: dict[str, Any] = {"kind": kind, "limit": limit, "offset": offset}
     if key_id is not None:
-        params["keyId"] = _int_segment(key_id, "key_id")
+        params["keyId"] = _ref_segment(key_id, "key_id")
     if outcome is not None:
         value = outcome.strip().lower() if isinstance(outcome, str) else ""
         if value not in ACTIVITY_OUTCOMES:
@@ -1121,11 +1149,15 @@ def _personal_of(workspaces: list[Workspace]) -> str:
     raise MeshiveError("This account has no Personal space: pass `workspace` (see list_workspaces).")
 
 
-def _only_workspace(workspaces: list[Workspace]) -> str:
-    """The workspace that methods use when `workspace` is left out: the account's only one in list_workspaces().
-    With several, none is picked — a resource must not land in a workspace the caller didn't choose."""
+def _default_of(workspaces: list[Workspace]) -> tuple[str, str]:
+    """The workspace that methods use when `workspace` is left out: the caller's Personal space, or on an account
+    without one its only workspace — (id, name). With several and no Personal space, none is picked — a resource must not land in a
+    workspace the caller didn't choose."""
+    for workspace in workspaces:
+        if workspace.is_personal:
+            return workspace.namespace_name, workspace.workspace_name
     if len(workspaces) == 1:
-        return workspaces[0].namespace_name
+        return workspaces[0].namespace_name, workspaces[0].workspace_name
     if not workspaces:
         raise MeshiveError("This account has no workspace yet: pass `workspace`, or create one with create_workspace.")
     names = ", ".join(f"'{w.workspace_name}' ({w.namespace_name})" for w in workspaces)
@@ -1139,9 +1171,10 @@ def _workspaces_params(include_personal: bool) -> dict | None:
 
 class _BaseClient:
     # Looked up once per client: the caller's Personal space id, and the workspace that methods taking an optional
-    # `workspace` use when it is left out (the account's only workspace).
+    # `workspace` use when it is left out (the Personal space, or the only workspace of an account without one).
     _personal_workspace: str | None = None
     _default_workspace: str | None = None
+    _default_workspace_name: str | None = None
 
     def __init__(
         self,
@@ -1187,6 +1220,7 @@ class _BaseClient:
         except ValueError:
             payload = response.text or None
         _raise_for_status(response.status_code, payload, response.headers)
+        _pass_on_notice(response.headers)
         return payload
 
     def _long_timeout(self) -> httpx.Timeout:
@@ -1472,11 +1506,11 @@ class Meshive(_BaseClient):
         return self._personal_workspace
 
     def _workspace_or_default(self, workspace: str | None) -> str:
-        """`workspace`, or when it is left out the account's only workspace (MeshiveError if it has none or several)."""
+        """`workspace` (a name or an ID, sent as given), or when it is left out the caller's Personal space."""
         if workspace is not None:
             return workspace
         if self._default_workspace is None:
-            self._default_workspace = _only_workspace(self.list_workspaces())
+            self._default_workspace, self._default_workspace_name = _default_of(self.list_workspaces(include_personal=True))
         return self._default_workspace
 
     def list_pods(self, workspace: str | None = None, *, name: str | None = None) -> list[Pod]:
@@ -1492,8 +1526,9 @@ class Meshive(_BaseClient):
         data = self._get("/pods", params={"workspace": workspace, "name": name})
         return _pods_named([Pod.from_dict(d) for d in data.get("pods", [])], name)
 
-    def get_pod(self, pod_name: str, workspace: str) -> Pod:
+    def get_pod(self, pod_name: str, workspace: str | None = None) -> Pod:
         """A single pod (GET /pods/{pod_name}?workspace=)."""
+        workspace = self._workspace_or_default(workspace)
         segment = _path_segment(pod_name, "pod_name")
         return Pod.from_dict(self._get(f"/pods/{segment}", params={"workspace": workspace}))
 
@@ -1510,7 +1545,7 @@ class Meshive(_BaseClient):
     def wait_for_pod(
         self,
         pod_name: str,
-        workspace: str,
+        workspace: str | None = None,
         *,
         until: str | Iterable[str] = "running",
         timeout: float = 600.0,
@@ -1524,6 +1559,8 @@ class Meshive(_BaseClient):
         with the reason, when the pod was cleaned up because creating it failed).
         A timeout raises WaitTimeoutError (both a MeshiveError and a built-in TimeoutError).
         """
+        if workspace is None:
+            workspace = self._workspace_or_default(None)
         return self._wait_for_pod(pod_name, workspace, until=until, timeout=timeout, interval=interval)
 
     def _wait_for_pod(self, pod_name: str, workspace: str, *, until: str | Iterable[str], timeout: float,
@@ -1559,7 +1596,7 @@ class Meshive(_BaseClient):
     def wait_for_new_pod(
         self,
         name: str,
-        workspace: str,
+        workspace: str | None = None,
         *,
         until: str | Iterable[str] = "running",
         timeout: float = 600.0,
@@ -1584,6 +1621,8 @@ class Meshive(_BaseClient):
         With `port_locks` (create_pod's `port_locks`) the pod's ports are checked once it is there: if a port that
         was created to be locked is exposed without the lock, PortNotLockedError is raised (its `pod` is the pod).
         """
+        if workspace is None:
+            workspace = self._workspace_or_default(None)
         if not name:
             raise ValueError("name is required")  # an empty name would match system pods, which have no label
         watch = _CreationWatch(name, transaction_id, _wait_targets(until)[0])
@@ -1626,8 +1665,9 @@ class Meshive(_BaseClient):
 
     # --- Read surface: workspaces, storage, metrics, account, templates, serverless, assets ---
 
-    def get_workspace(self, workspace: str) -> WorkspaceDetail:
+    def get_workspace(self, workspace: str | None = None) -> WorkspaceDetail:
         """Workspace details — cost/resource summary (GET /workspaces/{namespace})."""
+        workspace = self._workspace_or_default(workspace)
         return WorkspaceDetail.from_dict(
             self._get(f"/workspaces/{_path_segment(workspace, 'workspace')}"))
 
@@ -1653,10 +1693,11 @@ class Meshive(_BaseClient):
         return [Transaction.from_dict(d)
                 for d in self._get("/transactions", params={"workspace": workspace})]
 
-    def get_transaction(self, transaction_id: int | str, workspace: str) -> Transaction:
+    def get_transaction(self, transaction_id: int | str, workspace: str | None = None) -> Transaction:
         """One pod operation by id (GET /transactions/{transaction_id}?workspace=), such as create_pod's
         `transaction_id`. Unlike list_transactions there is no time window, so a finished or failed operation can be
         read later; `failure_reason` says why a failed one failed. NotFoundError for an id outside the workspace."""
+        workspace = self._workspace_or_default(workspace)
         segment = _int_segment(transaction_id, "transaction_id")
         try:
             data = self._get(f"/transactions/{segment}", params={"workspace": _query_value(workspace, "workspace")})
@@ -1676,11 +1717,12 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "storage operations") from None
         return [StorageTransaction.from_dict(d) for d in data or [] if isinstance(d, dict)]
 
-    def get_storage_transaction(self, transaction_id: int | str, workspace: str) -> StorageTransaction:
+    def get_storage_transaction(self, transaction_id: int | str, workspace: str | None = None) -> StorageTransaction:
         """One storage operation by id (GET /storage-transactions/{transaction_id}?workspace=), such as
         create_storage's or update_storage's `transaction_id`, with no time window. NotFoundError ('Transaction Not
         Found') for an id outside the workspace or one that isn't a storage operation (read pod operations with
         get_transaction)."""
+        workspace = self._workspace_or_default(workspace)
         segment = _int_segment(transaction_id, "transaction_id")
         try:
             data = self._get(f"/storage-transactions/{segment}",
@@ -1689,13 +1731,15 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "storage operations") from None
         return StorageTransaction.from_dict(data)
 
-    def get_storage(self, storage_name: str, workspace: str) -> Storage:
+    def get_storage(self, storage_name: str, workspace: str | None = None) -> Storage:
         """A single storage (GET /storages/{storage_name}?workspace=). Same argument order as get_pod."""
+        workspace = self._workspace_or_default(workspace)
         segment = _path_segment(storage_name, "storage_name")
         return Storage.from_dict(self._get(f"/storages/{segment}", params={"workspace": workspace}))
 
-    def get_pod_metrics(self, pod_name: str, workspace: str) -> PodMetrics:
+    def get_pod_metrics(self, pod_name: str, workspace: str | None = None) -> PodMetrics:
         """Pod resource usage (GET /pods/{pod_name}/metrics?workspace=)."""
+        workspace = self._workspace_or_default(workspace)
         segment = _path_segment(pod_name, "pod_name")
         return PodMetrics.from_dict(
             self._get(f"/pods/{segment}/metrics", params={"workspace": workspace}))
@@ -1779,10 +1823,10 @@ class Meshive(_BaseClient):
     def get_template(self, template_id: int | str, workspace: str | None = None) -> Template:
         """A single template (GET /templates/{template_id}). Pass workspace along for custom templates."""
         params = {"workspace": workspace} if workspace else None
-        segment = _int_segment(template_id, "template_id")
+        segment = _ref_segment(template_id, "template_id")
         return Template.from_dict(self._get(f"/templates/{segment}", params=params))
 
-    def inspect_image(self, image: str, *, workspace: str | None = None, registry_login_id: int | None = None,
+    def inspect_image(self, image: str, *, workspace: str | None = None, registry_login_id: int | str | None = None,
                       platform: str = "linux/amd64") -> ImageConfig:
         """Read what a container image declares, like the console's Load button in the template form (POST
         /images/inspect?workspace=): env variables, entrypoint and cmd, exposed ports, volumes and working directory.
@@ -1802,7 +1846,7 @@ class Meshive(_BaseClient):
     def create_template(self, name: str, image: str, *, workspace: str | None = None, description: str = "", command: str = "",
                         envs: Iterable[Any] | None = None, ports: Iterable[Any] | None = None,
                         volume_mounts: Iterable[Any] | None = None, semantic_paths: Iterable[Any] | None = None,
-                        registry_login_id: int | None = None, lock_public_ports: bool = True,
+                        registry_login_id: int | str | None = None, lock_public_ports: bool = True,
                         idempotency_key: str | None = None) -> TemplateSaved:
         """Create a custom pod template in a workspace, like the console's Templates > Add (POST /templates?workspace=,
         201). Needs the admin or billing role; costs nothing (pods made from it are billed through create_pod). The
@@ -1831,7 +1875,7 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "template editing") from None
         return TemplateSaved.from_dict(data)
 
-    def update_template(self, template_id: int | str, workspace: str, *, name: str | None = None,
+    def update_template(self, template_id: int | str, workspace: str | None = None, *, name: str | None = None,
                         description: str | None = None, command: str | None = None,
                         envs: Iterable[Any] | None = None, ports: Iterable[Any] | None = None,
                         volume_mounts: Iterable[Any] | None = None, semantic_paths: Iterable[Any] | None = None,
@@ -1846,6 +1890,7 @@ class Meshive(_BaseClient):
         image can't be changed. Pods already created keep their settings. NotFoundError ('Template Not Found') for an
         official template or one of another workspace; ConflictError ('Name Taken') for a name another custom
         template has."""
+        workspace = self._workspace_or_default(workspace)
         body = _write.template_body(name=name, description=description, command=command, envs=envs, ports=ports,
                                     volume_mounts=volume_mounts, semantic_paths=semantic_paths,
                                     registry_login_id=registry_login_id, lock_public_ports=lock_public_ports)
@@ -1853,7 +1898,7 @@ class Meshive(_BaseClient):
             raise ValueError("pass at least one change (name, description, command, envs, ports, volume_mounts, "
                              "semantic_paths or registry_login_id)")
         self._check_template_locks(body, "template_update")
-        segment = _int_segment(template_id, "template_id")
+        segment = _ref_segment(template_id, "template_id")
         try:
             data = self._send("PATCH", f"/templates/{segment}",
                               params={"workspace": _query_value(workspace, "workspace")}, json=body,
@@ -1862,12 +1907,13 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "template editing") from None
         return TemplateSaved.from_dict(data)
 
-    def delete_template(self, template_id: int | str, workspace: str, *,
+    def delete_template(self, template_id: int | str, workspace: str | None = None, *,
                         idempotency_key: str | None = None) -> ResourceAction:
         """Delete a custom template of a workspace (DELETE /templates/{template_id}?workspace=). Needs the admin or
         billing role and can't be undone; official templates can't be deleted (NotFoundError 'Template Not Found',
         as for one of another workspace). Pods already created from it keep running with their settings."""
-        segment = _int_segment(template_id, "template_id")
+        workspace = self._workspace_or_default(workspace)
+        segment = _ref_segment(template_id, "template_id")
         try:
             data = self._send("DELETE", f"/templates/{segment}",
                               params={"workspace": _query_value(workspace, "workspace")},
@@ -1890,11 +1936,12 @@ class Meshive(_BaseClient):
         if not _locks_supported(capabilities):
             raise _lock_unsupported(action)
 
-    def list_model_sets(self, workspace: str, template_id: int | str) -> ModelSetList:
+    def list_model_sets(self, workspace: str | None, template_id: int | str) -> ModelSetList:
         """The model sets a template can start with — the console's model-set tiles (GET /model-sets?workspace=&templateId=).
         Pass a set's slug to create_pod(model_set=...); a pod takes one set. `selectable` is False, with `reason`, when
         the template adds its own set automatically or has no model folders."""
-        params = {"workspace": _query_value(workspace, "workspace"), "templateId": _int_segment(template_id, "template_id")}
+        workspace = self._workspace_or_default(workspace)
+        params = {"workspace": _query_value(workspace, "workspace"), "templateId": _ref_segment(template_id, "template_id")}
         try:
             data = self._get("/model-sets", params=params)
         except MeshiveAPIError as err:
@@ -1906,9 +1953,9 @@ class Meshive(_BaseClient):
         workspace = self._workspace_or_default(workspace)
         return [Serving.from_dict(d) for d in self._get("/servings", params={"workspace": workspace})]
 
-    def get_serving(self, serving_id: int | str) -> Serving:
+    def get_serving(self, serving_id: int | str, *, workspace: str | None = None) -> Serving:
         """A single serving deployment (GET /servings/{serving_id})."""
-        return Serving.from_dict(self._get(f"/servings/{_int_segment(serving_id, 'serving_id')}"))
+        return Serving.from_dict(self._get(f"/servings/{_ref_segment(serving_id, 'serving_id')}", params=_in_workspace(workspace)))
 
     def list_tasks(self, workspace: str | None = None, *, status: str | Iterable[str] | None = None,
                    limit: int = 50, offset: int = 0) -> list[Task]:
@@ -1917,13 +1964,14 @@ class Meshive(_BaseClient):
         data = self._get("/tasks", params=_tasks_params(workspace, status, limit, offset))
         return [Task.from_dict(d) for d in data]
 
-    def get_task(self, task_id: str) -> Task:
+    def get_task(self, task_id: str, *, workspace: str | None = None) -> Task:
         """A single task with how it was submitted (script, args, env with secret values masked, input assets) and
         the split of its hourly price (GET /tasks/{task_id})."""
-        return Task.from_dict(self._get(f"/tasks/{_path_segment(task_id, 'task_id')}"))
+        return Task.from_dict(self._get(f"/tasks/{_path_segment(task_id, 'task_id')}", params=_in_workspace(workspace)))
 
-    def get_task_counts(self, workspace: str) -> TaskCounts:
+    def get_task_counts(self, workspace: str | None = None) -> TaskCounts:
         """A workspace's tasks per status (GET /tasks/counts?workspace=); deleted tasks aren't counted."""
+        workspace = self._workspace_or_default(workspace)
         try:
             data = self._get("/tasks/counts", params={"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
@@ -1954,44 +2002,45 @@ class Meshive(_BaseClient):
                                                           collection, include_catalog, pod))
         return AssetPage.from_dict(data, namespace_name=workspace)
 
-    def get_asset(self, asset_id: str) -> Asset:
+    def get_asset(self, asset_id: str, *, workspace: str | None = None) -> Asset:
         """Asset details — including the file list and where it's in use (GET /assets/{asset_id})."""
-        return Asset.from_dict(self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}"))
+        return Asset.from_dict(self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}", params=_in_workspace(workspace)))
 
-    def get_asset_storage(self, workspace: str) -> AssetStorage:
+    def get_asset_storage(self, workspace: str | None = None) -> AssetStorage:
         """Managed asset storage amount / estimated monthly cost / credit block state (GET /assets/storage-summary?workspace=)."""
+        workspace = self._workspace_or_default(workspace)
         return AssetStorage.from_dict(self._get("/assets/storage-summary", params={"workspace": workspace}))
 
     # --- Downloads (read scope) ------------------------------------------------------
 
-    def asset_download_urls(self, asset_id: str, *, paths: str | Iterable[str] | None = None) -> AssetDownload:
+    def asset_download_urls(self, asset_id: str, *, workspace: str | None = None, paths: str | Iterable[str] | None = None) -> AssetDownload:
         """Presigned GET URLs per asset file (GET /assets/{asset_id}/download-urls?path=). `paths` is a list of file path
         globs (fnmatch) — there's a per-request file limit, so large assets are fetched in parts. Linked external assets can't be downloaded."""
         try:
-            data = self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}/download-urls", params=_paths_param(paths))
+            data = self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}/download-urls", params=_in_workspace(workspace, _paths_param(paths)))
         except MeshiveAPIError as err:
             raise _not_supported(err, "asset downloads") from None
         return AssetDownload.from_dict(data, asset_id=asset_id)
 
     def download_asset(self, asset_id: str, dest: str | os.PathLike[str], *,
-                       paths: str | Iterable[str] | None = None) -> list[Path]:
+                       workspace: str | None = None, paths: str | Iterable[str] | None = None) -> list[Path]:
         """Download asset files under `dest`, keeping their relative paths inside the asset, and return the written paths (existing files are overwritten)."""
-        download = self.asset_download_urls(asset_id, paths=paths)
+        download = self.asset_download_urls(asset_id, paths=paths, workspace=workspace)
         if not download.complete:
             raise _incomplete(download)
         return [self._save(f, dest) for f in download.files]
 
-    def task_outputs(self, task_id: str) -> TaskOutputs:
+    def task_outputs(self, task_id: str, *, workspace: str | None = None) -> TaskOutputs:
         """Task output files and presigned URLs (GET /tasks/{task_id}/outputs)."""
         try:
-            data = self._get(f"/tasks/{_path_segment(task_id, 'task_id')}/outputs")
+            data = self._get(f"/tasks/{_path_segment(task_id, 'task_id')}/outputs", params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "task outputs") from None
         return TaskOutputs.from_dict(data, task_id=task_id)
 
-    def download_task_outputs(self, task_id: str, dest: str | os.PathLike[str]) -> list[Path]:
+    def download_task_outputs(self, task_id: str, dest: str | os.PathLike[str], *, workspace: str | None = None) -> list[Path]:
         """Download task outputs under `dest` and return the written paths."""
-        return [self._save(f, dest) for f in self.task_outputs(task_id).files]
+        return [self._save(f, dest) for f in self.task_outputs(task_id, workspace=workspace).files]
 
     def _save(self, file: DownloadFile, dest: str | os.PathLike[str]) -> Path:
         # Presigned URLs are sent without the auth header — the Meshive key never goes to storage.
@@ -2053,9 +2102,10 @@ class Meshive(_BaseClient):
         return WorkspaceUpdateEstimate.from_dict(data)
 
     def update_workspace(self, workspace: str, *, name: str, idempotency_key: str | None = None) -> WorkspaceUpdated:
-        """Rename a workspace (admin or billing role). Its ID stays the same, so whatever uses the ID keeps working, and
-        every member sees the new name. A name is up to 63 characters and must be unique among your workspaces: a taken
-        one is a ConflictError ('Name Taken'). Renaming to the current name changes nothing and succeeds.
+        """Rename a workspace (admin or billing role). Its ID stays the same, so whatever uses the ID keeps working.
+        Calls that use the old name stop with an error that says the new one (code workspace_renamed), other members'
+        too. A name is up to 63 characters and must be unique among your workspaces: a taken one is a ConflictError
+        ('Name Taken'). Renaming to the current name changes nothing and succeeds.
 
         The rename is applied at once. `updated.name` is the confirmed name; the workspace list can take a moment to
         show it, so keep using the ID rather than the name right after."""
@@ -2095,7 +2145,7 @@ class Meshive(_BaseClient):
 
     # --- Writes: pods (write scope) ---------------------------------------------------
 
-    def estimate_pod(self, name: str, template_id: int, *, workspace: str | None = None, gpu_model: str | None = None,
+    def estimate_pod(self, name: str, template_id: int | str, *, workspace: str | None = None, gpu_model: str | None = None,
                      gpu_count: int = 1, gpu_vram_gb: int | None = None, rental_type: str = "demand",
                      vcpu: int | None = None, ram_gb: int | None = None,
                      volumes: Any = None, env: dict[str, str] | None = None, secret_keys: Iterable[str] | None = None,
@@ -2105,7 +2155,7 @@ class Meshive(_BaseClient):
                      harvest_destination: Any = None, local_volumes: Any = None,
                      cpu_line: str | None = None, template_ports: Any = None,
                      model_set: str | None = None, watched_template_folders: Any = None,
-                     hf_token_id: int | None = None, lock_public_ports: bool = True) -> PodEstimate:
+                     hf_token_id: int | str | None = None, lock_public_ports: bool = True) -> PodEstimate:
         """Pod estimate — creates nothing (read scope is enough). Same arguments as create_pod; the price includes any
         new local_volumes (breakdown "local_storage"), and `model_set` describes the model set when one is given.
         `port_locks` lists the lock each public port would get, and a lock the server can't give is refused here
@@ -2131,7 +2181,7 @@ class Meshive(_BaseClient):
         estimate.port_locks = locks
         return estimate
 
-    def create_pod(self, name: str, template_id: int, *, workspace: str | None = None, gpu_model: str | None = None,
+    def create_pod(self, name: str, template_id: int | str, *, workspace: str | None = None, gpu_model: str | None = None,
                    gpu_count: int = 1, gpu_vram_gb: int | None = None, rental_type: str = "demand",
                    vcpu: int | None = None, ram_gb: int | None = None,
                    volumes: Any = None, env: dict[str, str] | None = None, secret_keys: Iterable[str] | None = None,
@@ -2141,7 +2191,7 @@ class Meshive(_BaseClient):
                    harvest_destination: Any = None, idempotency_key: str | None = None, local_volumes: Any = None,
                    cpu_line: str | None = None, template_ports: Any = None,
                    model_set: str | None = None, watched_template_folders: Any = None,
-                   hf_token_id: int | None = None, lock_public_ports: bool = True) -> PodCreated:
+                   hf_token_id: int | str | None = None, lock_public_ports: bool = True) -> PodCreated:
         """Create a pod (202 accepted). It is billed hourly — check the price with estimate_pod first;
         max_price_per_hour caps the final hourly compute price. Placement above it can fail asynchronously.
         Storage (including the automatic PV) and asset storage charges are separate and not covered by the cap.
@@ -2214,13 +2264,14 @@ class Meshive(_BaseClient):
         created.port_locks = locks
         return created
 
-    def stop_pod(self, pod_name: str, workspace: str, *, idempotency_key: str | None = None) -> ResourceAction:
+    def stop_pod(self, pod_name: str, workspace: str | None = None, *, idempotency_key: str | None = None) -> ResourceAction:
         """Stop a pod (replicas=0). Pod billing stops; storage billing continues."""
+        workspace = self._workspace_or_default(workspace)
         data = self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/stop",
                              params={"workspace": _query_value(workspace, "workspace")}, idempotency_key=idempotency_key)
         return ResourceAction.from_dict(data, resource="pod")
 
-    def start_pod(self, pod_name: str, workspace: str, *, placement: str | None = None,
+    def start_pod(self, pod_name: str, workspace: str | None = None, *, placement: str | None = None,
                   allow_data_loss: bool = False, idempotency_key: str | None = None) -> ResourceAction:
         """Start a stopped pod. placement: same_node (its original node) | any_node (any node with capacity) |
         wait_same_node / wait_any_node (the pod waits until capacity frees up, then starts). The server decides which
@@ -2231,26 +2282,29 @@ class Meshive(_BaseClient):
         Moving to another node (any_node, wait_any_node) permanently deletes any scratch disk the pod has;
         allow_data_loss=True is a separate data-loss consent for this pod/move request. Without it such a start is
         refused with ConflictError 'Data Loss Consent Required', whose raw["detail"]["placement"] names the placement."""
+        workspace = self._workspace_or_default(workspace)
         data = self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/start",
                              params=_write.start_pod_params(_query_value(workspace, "workspace"), placement, allow_data_loss),
                              idempotency_key=idempotency_key)
         return ResourceAction.from_dict(data, resource="pod")
 
-    def restart_pod(self, pod_name: str, workspace: str, *, idempotency_key: str | None = None) -> ResourceAction:
+    def restart_pod(self, pod_name: str, workspace: str | None = None, *, idempotency_key: str | None = None) -> ResourceAction:
+        workspace = self._workspace_or_default(workspace)
         data = self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/restart",
                              params={"workspace": _query_value(workspace, "workspace")}, idempotency_key=idempotency_key)
         return ResourceAction.from_dict(data, resource="pod")
 
-    def delete_pod(self, pod_name: str, workspace: str, *, delete_local_storages: Iterable[str] | None = None,
+    def delete_pod(self, pod_name: str, workspace: str | None = None, *, delete_local_storages: Iterable[str] | None = None,
                    idempotency_key: str | None = None) -> ResourceAction:
         """Delete a pod. Local (hostPath) storage is deleted along with it only if its pv_name is listed in delete_local_storages."""
+        workspace = self._workspace_or_default(workspace)
         data = self._send("DELETE", f"/pods/{_path_segment(pod_name, 'pod_name')}",
                              params=_write.delete_pod_params(_query_value(workspace, "workspace"), delete_local_storages),
                              idempotency_key=idempotency_key)
         return ResourceAction.from_dict(data, resource="pod")
 
-    def estimate_pod_update(self, pod_name: str, workspace: str, *, name: str | None = None,
-                            template_id: int | None = None, rental_type: str | None = None, gpu_model: str | None = None,
+    def estimate_pod_update(self, pod_name: str, workspace: str | None = None, *, name: str | None = None,
+                            template_id: int | str | None = None, rental_type: str | None = None, gpu_model: str | None = None,
                             gpu_vram_gb: int | None = None, gpu_count: int | None = None, vcpu: int | None = None,
                             ram_gb: int | None = None, cpu_line: str | None = None, env: dict[str, str] | None = None,
                             secret_keys: Iterable[str] | None = None, remove_env: Iterable[str] | None = None,
@@ -2265,6 +2319,7 @@ class Meshive(_BaseClient):
         """What update_pod would change, whether a running pod restarts, and the new hourly price — changes nothing
         (read scope is enough). Same arguments as update_pod. `port_locks` lists the lock values the change would
         send, and a lock the server can't give is refused here as it would be by update_pod."""
+        workspace = self._workspace_or_default(workspace)
         params = {"workspace": _query_value(workspace, "workspace")}
         body = _write.pod_update_body(
             name=name, template_id=template_id, rental_type=rental_type, gpu_model=gpu_model, gpu_vram_gb=gpu_vram_gb,
@@ -2286,8 +2341,8 @@ class Meshive(_BaseClient):
         estimate.port_locks = locks
         return estimate
 
-    def update_pod(self, pod_name: str, workspace: str, *, name: str | None = None,
-                   template_id: int | None = None, rental_type: str | None = None, gpu_model: str | None = None,
+    def update_pod(self, pod_name: str, workspace: str | None = None, *, name: str | None = None,
+                   template_id: int | str | None = None, rental_type: str | None = None, gpu_model: str | None = None,
                    gpu_vram_gb: int | None = None, gpu_count: int | None = None, vcpu: int | None = None,
                    ram_gb: int | None = None, cpu_line: str | None = None, env: dict[str, str] | None = None,
                    secret_keys: Iterable[str] | None = None, remove_env: Iterable[str] | None = None,
@@ -2340,6 +2395,7 @@ class Meshive(_BaseClient):
         To tell which ports are public already, the pod is read first when the change exposes a port or moves
         the pod to another template; a change that makes nothing public sends no lock value and reads nothing.
         A lock the server can't give is refused with EndpointLockUnavailableError and nothing is changed."""
+        workspace = self._workspace_or_default(workspace)
         params = {"workspace": _query_value(workspace, "workspace")}
         body = _write.pod_update_body(
             name=name, template_id=template_id, rental_type=rental_type, gpu_model=gpu_model, gpu_vram_gb=gpu_vram_gb,
@@ -2363,7 +2419,7 @@ class Meshive(_BaseClient):
 
     # --- Port locks and access keys ------------------------------------------------------
 
-    def _pod_port_locks(self, body: dict[str, Any], template_id: int | None, workspace: str, lock: bool,
+    def _pod_port_locks(self, body: dict[str, Any], template_id: int | str | None, workspace: str, lock: bool,
                         action: str, pod_name: str | None = None) -> dict[int, bool]:
         """Finish a pod body's port locks and make sure the server will keep them. Returns {port: locked}.
 
@@ -2394,7 +2450,7 @@ class Meshive(_BaseClient):
                 raise _lock_unsupported(action)
         return locks
 
-    def set_port_lock(self, pod_name: str, workspace: str, port: int, locked: bool, *,
+    def set_port_lock(self, pod_name: str, workspace: str | None, port: int, locked: bool, *,
                       idempotency_key: str | None = None) -> PortLock:
         """Lock (True) or unlock (False) one public port of a pod, without restarting it (write scope). A locked
         port lets through only workspace members signed in to the console and programs that send one of the port's
@@ -2402,6 +2458,7 @@ class Meshive(_BaseClient):
         again when it is locked again. Only ports exposed over HTTPS can be locked (400 'Not A Public Endpoint').
         The choice may take a few seconds to take effect: `state` on the result is "locking" or "unlocking" until it
         does, and the port can still be reached without a key meanwhile (see wait_for_port_lock)."""
+        workspace = self._workspace_or_default(workspace)
         path = f"/pods/{_path_segment(pod_name, 'pod_name')}/ports/{_write.port_segment(port)}/lock"
         try:
             data = self._send("PATCH", path, params={"workspace": _query_value(workspace, "workspace")},
@@ -2410,13 +2467,15 @@ class Meshive(_BaseClient):
             raise _port_route_error(err) from None
         return PortLock.from_dict(data)
 
-    def wait_for_port_lock(self, pod_name: str, workspace: str, port: int, *, timeout: float = 60.0,
+    def wait_for_port_lock(self, pod_name: str, workspace: str | None, port: int, *, timeout: float = 60.0,
                            interval: float = 1.0) -> PodEndpoint:
         """Wait until the lock choice of one public port is in effect, and return that endpoint. Right after
         set_port_lock the port's `lock_state` is "locking" (chosen, not confirmed yet: the port may still be open) or
         "unlocking" (requests may still be refused); this reads the pod every `interval` seconds until it is "locked"
         or "unlocked". It returns at once for a server that doesn't report lock states. When `timeout` seconds pass
         first it raises WaitTimeoutError, whose `last` is the endpoint as last read."""
+        if workspace is None:
+            workspace = self._workspace_or_default(None)
         number = int(_write.port_segment(port))
         deadline = time.monotonic() + timeout
         while True:
@@ -2426,7 +2485,7 @@ class Meshive(_BaseClient):
             _port_lock_wait_expired(deadline, pod_name, number, endpoint)
             time.sleep(min(interval, max(deadline - time.monotonic(), 0.0)))
 
-    def set_port_preflight(self, pod_name: str, workspace: str, port: int, allow: bool, *,
+    def set_port_preflight(self, pod_name: str, workspace: str | None, port: int, allow: bool, *,
                            idempotency_key: str | None = None) -> PortPreflight:
         """Let CORS preflight requests (OPTIONS) to a locked public port reach the app without a key (True), or
         refuse them like any other request without a key (False, the default for every port). Write scope; no
@@ -2434,6 +2493,7 @@ class Meshive(_BaseClient):
         key, and the app's own CORS settings decide which sites may call it. A key put in a web page is visible to
         everyone who opens that page. The setting is kept when the port is unlocked and locked again. Only public
         ports have it (400 'Not A Public Endpoint')."""
+        workspace = self._workspace_or_default(workspace)
         path = f"/pods/{_path_segment(pod_name, 'pod_name')}/ports/{_write.port_segment(port)}/preflight"
         try:
             data = self._send("PATCH", path, params={"workspace": _query_value(workspace, "workspace")},
@@ -2442,12 +2502,13 @@ class Meshive(_BaseClient):
             raise _port_route_error(err, _PREFLIGHT_FEATURE) from None
         return PortPreflight.from_dict(data)
 
-    def revoke_browser_sessions(self, pod_name: str, workspace: str, *,
+    def revoke_browser_sessions(self, pod_name: str, workspace: str | None = None, *,
                                 idempotency_key: str | None = None) -> BrowserSessionsRevoked:
         """Sign out every browser session on the pod's locked ports (write scope): workspace members who opened them
         in a browser have to enter again through the console, within seconds. Access keys keep working, and
         connections that are already open (a WebSocket, for example) stay open. It can't be undone, and calling it
         again is safe."""
+        workspace = self._workspace_or_default(workspace)
         path = f"/pods/{_path_segment(pod_name, 'pod_name')}/browser-sessions/revoke"
         try:
             data = self._send("POST", path, params={"workspace": _query_value(workspace, "workspace")},
@@ -2456,11 +2517,12 @@ class Meshive(_BaseClient):
             raise _not_supported(err, _SESSIONS_FEATURE) from None
         return BrowserSessionsRevoked.from_dict(data if isinstance(data, dict) else {})
 
-    def revoke_workspace_browser_sessions(self, workspace: str, *,
+    def revoke_workspace_browser_sessions(self, workspace: str | None = None, *,
                                           idempotency_key: str | None = None) -> BrowserSessionsRevoked:
         """Sign out every browser session on the locked ports of every pod in the workspace (write scope), as
         revoke_browser_sessions does for one pod. Access keys keep working, and connections that are already open
         stay open. It can't be undone, and calling it again is safe. The result's `pod_name` is empty."""
+        workspace = self._workspace_or_default(workspace)
         path = f"/workspaces/{_path_segment(workspace, 'workspace')}/browser-sessions/revoke"
         try:
             data = self._send("POST", path, idempotency_key=idempotency_key)
@@ -2468,10 +2530,11 @@ class Meshive(_BaseClient):
             raise _not_supported(err, _WORKSPACE_SESSIONS_FEATURE) from None
         return BrowserSessionsRevoked.from_dict(data if isinstance(data, dict) else {})
 
-    def list_access_keys(self, pod_name: str, workspace: str, port: int) -> list[AccessKey]:
+    def list_access_keys(self, pod_name: str, workspace: str | None, port: int) -> list[AccessKey]:
         """The access keys of one port: name, first characters, who issued them and when they expire. A key that has
         expired (`expired`) stays in the list for 30 days; it no longer works, but it can be rolled or revoked.
         A key's value is never listed; it is shown once, by create_access_key or roll_access_key."""
+        workspace = self._workspace_or_default(workspace)
         path = f"/pods/{_path_segment(pod_name, 'pod_name')}/ports/{_write.port_segment(port)}/keys"
         try:
             data = self._get(path, params={"workspace": _query_value(workspace, "workspace")})
@@ -2479,7 +2542,7 @@ class Meshive(_BaseClient):
             raise _port_route_error(err) from None
         return [AccessKey.from_dict(d) for d in data.get("keys") or [] if isinstance(d, dict)]
 
-    def create_access_key(self, pod_name: str, workspace: str, port: int, name: str, *,
+    def create_access_key(self, pod_name: str, workspace: str | None, port: int, name: str, *,
                           expires_in_days: int = 90) -> AccessKeyCreated:
         """Create an access key for a locked port (write scope). Programs send its value as
         `Authorization: Bearer <key>`, or as `X-Meshive-Key: <key>` when the app uses Authorization itself.
@@ -2489,6 +2552,7 @@ class Meshive(_BaseClient):
         Many Keys').
         Not idempotent: every call creates another key, so a failed call is resent only when the server surely never
         started on it. After a timeout, check list_access_keys before calling again, and revoke a key you can't use."""
+        workspace = self._workspace_or_default(workspace)
         path = f"/pods/{_path_segment(pod_name, 'pod_name')}/ports/{_write.port_segment(port)}/keys"
         try:
             data = self._send("POST", path, params={"workspace": _query_value(workspace, "workspace")},
@@ -2497,7 +2561,7 @@ class Meshive(_BaseClient):
             raise _port_route_error(err) from None
         return AccessKeyCreated.from_dict(data)
 
-    def roll_access_key(self, pod_name: str, workspace: str, port: int, key_id: int | str, *,
+    def roll_access_key(self, pod_name: str, workspace: str | None, port: int, key_id: int | str, *,
                         overlap_seconds: int = 3600) -> AccessKeyCreated:
         """Replace an access key's value (write scope): same name and port, a new value in `access_key` (returned
         this once), and a new id. The old value keeps working for overlap_seconds — 3600 (the default), 86400 or
@@ -2507,8 +2571,9 @@ class Meshive(_BaseClient):
         `previous_value_valid_until` is None.
         Not idempotent: every call issues another value, so it is resent only when the server surely never started
         on it. After a timeout, check list_access_keys before calling again."""
+        workspace = self._workspace_or_default(workspace)
         path = (f"/pods/{_path_segment(pod_name, 'pod_name')}/ports/{_write.port_segment(port)}"
-                f"/keys/{_int_segment(key_id, 'key_id')}/roll")
+                f"/keys/{_ref_segment(key_id, 'key_id')}/roll")
         try:
             data = self._send("POST", path, params={"workspace": _query_value(workspace, "workspace")},
                               json=_write.access_key_roll_body(overlap_seconds), once=True)
@@ -2516,12 +2581,13 @@ class Meshive(_BaseClient):
             raise _port_route_error(err) from None
         return AccessKeyCreated.from_dict(data)
 
-    def revoke_access_key(self, pod_name: str, workspace: str, port: int, key_id: int | str, *,
+    def revoke_access_key(self, pod_name: str, workspace: str | None, port: int, key_id: int | str, *,
                           idempotency_key: str | None = None) -> ResourceAction:
         """Revoke an access key (write scope): its value stops working within seconds, and so does a previous value
         that was still working after a roll. A connection that is already open (a WebSocket, for example) stays open
         until it closes. It can't be undone; create a new key instead."""
-        key = _int_segment(key_id, "key_id")
+        workspace = self._workspace_or_default(workspace)
+        key = _ref_segment(key_id, "key_id")
         path = f"/pods/{_path_segment(pod_name, 'pod_name')}/ports/{_write.port_segment(port)}/keys/{key}"
         namespace = _query_value(workspace, "workspace")
         try:
@@ -2570,18 +2636,20 @@ class Meshive(_BaseClient):
         return StorageCreated.from_dict(self._send("POST", "/storages", params={"workspace": _query_value(workspace, "workspace")},
                                                     json=body, idempotency_key=idempotency_key))
 
-    def delete_storage(self, storage_name: str, workspace: str, *, idempotency_key: str | None = None) -> ResourceAction:
+    def delete_storage(self, storage_name: str, workspace: str | None = None, *, idempotency_key: str | None = None) -> ResourceAction:
         """Delete storage. If a user pod has it mounted: ConflictError('Storage In Use', raw.detail.linkedPods)."""
+        workspace = self._workspace_or_default(workspace)
         data = self._send("DELETE", f"/storages/{_path_segment(storage_name, 'storage_name')}",
                              params={"workspace": _query_value(workspace, "workspace")}, idempotency_key=idempotency_key)
         return ResourceAction.from_dict(data, resource="storage")
 
-    def estimate_storage_update(self, pv_name: str, workspace: str, *, name: str | None = None,
+    def estimate_storage_update(self, pv_name: str, workspace: str | None = None, *, name: str | None = None,
                                 size_gb: int | None = None, usage_warning: bool | None = None,
                                 usage_warning_threshold: float | None = None, size_mode: str | None = None,
                                 max_size_gb: Any = _write.UNSET) -> StorageUpdateEstimate:
         """What update_storage would do — the new size, price and usage warning next to the current ones. Changes
         nothing (read scope is enough). Same arguments as update_storage."""
+        workspace = self._workspace_or_default(workspace)
         body = _write.storage_update_body(name=name, size_gb=size_gb, usage_warning=usage_warning,
                                           usage_warning_threshold=usage_warning_threshold, size_mode=size_mode,
                                           max_size_gb=max_size_gb)
@@ -2592,7 +2660,7 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "storage editing") from None
         return StorageUpdateEstimate.from_dict(data)
 
-    def update_storage(self, pv_name: str, workspace: str, *, name: str | None = None,
+    def update_storage(self, pv_name: str, workspace: str | None = None, *, name: str | None = None,
                        size_gb: int | None = None, usage_warning: bool | None = None,
                        usage_warning_threshold: float | None = None, size_mode: str | None = None,
                        max_size_gb: Any = _write.UNSET,
@@ -2607,6 +2675,7 @@ class Meshive(_BaseClient):
         max_size_gb sets a flexible storage's max size in GiB, at least its current size; None removes the max.
         Leaving it out keeps the current one. On fixed storage a max size is refused (400, code
         "max_size_needs_flexible"): pass size_mode="flexible" with it."""
+        workspace = self._workspace_or_default(workspace)
         body = _write.storage_update_body(name=name, size_gb=size_gb, usage_warning=usage_warning,
                                           usage_warning_threshold=usage_warning_threshold, size_mode=size_mode,
                                           max_size_gb=max_size_gb)
@@ -2618,9 +2687,10 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "storage editing") from None
         return StorageUpdated.from_dict(data)
 
-    def get_storage_connection(self, pv_name: str, workspace: str) -> StorageConnection:
+    def get_storage_connection(self, pv_name: str, workspace: str | None = None) -> StorageConnection:
         """Where a storage's SSH access stands (GET /storages/{pv}/connect): phase preparing | ready | error, the
         access pod and, for encrypted storage, when it locks again. `ssh` is not filled here — see connect_storage."""
+        workspace = self._workspace_or_default(workspace)
         try:
             data = self._get(f"/storages/{_path_segment(pv_name, 'pv_name')}/connect",
                              params={"workspace": _query_value(workspace, "workspace")})
@@ -2628,7 +2698,7 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "storage SSH access") from None
         return StorageConnection.from_dict(data)
 
-    def connect_storage(self, pv_name: str, workspace: str, *, wait: bool = True, timeout: float = 300.0,
+    def connect_storage(self, pv_name: str, workspace: str | None = None, *, wait: bool = True, timeout: float = 300.0,
                         interval: float = 3.0, idempotency_key: str | None = None) -> StorageConnection:
         """Open a storage for SSH and SFTP, as the console's Connect does (write scope; safe to call again).
 
@@ -2638,6 +2708,7 @@ class Meshive(_BaseClient):
         for the access pod (as ssh_access does — don't leave the password in logs). With wait=False it returns the
         status as it is, with `ssh` filled only if the storage is ready already. Raises StorageConnectionError when
         the server reports phase "error", and WaitTimeoutError when it isn't ready within `timeout` seconds."""
+        workspace = self._workspace_or_default(workspace)
         deadline = time.monotonic() + timeout
         try:
             data = self._send("POST", f"/storages/{_path_segment(pv_name, 'pv_name')}/connect",
@@ -2656,10 +2727,10 @@ class Meshive(_BaseClient):
 
     # --- Writes: serving -----------------------------------------------------------------
 
-    def deploy_serving(self, model_registration_id: int, *, workspace: str | None = None, price_cap_per_hour: Any,
+    def deploy_serving(self, model_registration_id: int | str, *, workspace: str | None = None, price_cap_per_hour: Any,
                        min_replicas: int = 1, max_replicas: int = 3, autoscale: bool = True,
                        max_context_tokens: int | None = None, share_idle_capacity: bool = False,
-                       output_bucket_id: int | None = None,
+                       output_bucket_id: int | str | None = None,
                        idempotency_key: str | None = None) -> ResourceAction:
         """Deploy a registered model (registration id — list_models / register_model) as a serving (201).
         Cost cap = price_cap_per_hour × max_replicas. With autoscale off a new serving starts at most 10 replicas
@@ -2676,9 +2747,9 @@ class Meshive(_BaseClient):
                              idempotency_key=idempotency_key)
         return ResourceAction.from_dict(data, resource="serving")
 
-    def scale_serving(self, serving_id: int | str, *, min_replicas: int | None = None, max_replicas: int | None = None,
+    def scale_serving(self, serving_id: int | str, *, workspace: str | None = None, min_replicas: int | None = None, max_replicas: int | None = None,
                       autoscale: bool | None = None, price_cap_per_hour: Any = None,
-                      output_bucket_id: int | None = None, managed_output: bool = False,
+                      output_bucket_id: int | str | None = None, managed_output: bool = False,
                       share_idle_capacity: bool | None = None,
                       idempotency_key: str | None = None) -> ResourceAction:
         """Change a serving's replica range, autoscale, per-replica price cap, output bucket or sharing; only what is
@@ -2690,24 +2761,25 @@ class Meshive(_BaseClient):
         body = _write.serving_scale_body(min_replicas=min_replicas, max_replicas=max_replicas, autoscale=autoscale,
                                          price_cap_per_hour=price_cap_per_hour, output_bucket_id=output_bucket_id,
                                          managed_output=managed_output, share_idle_capacity=share_idle_capacity)
-        data = self._send("PATCH", f"/servings/{_int_segment(serving_id, 'serving_id')}/scale", json=body,
-                             idempotency_key=idempotency_key)
+        data = self._send("PATCH", f"/servings/{_ref_segment(serving_id, 'serving_id')}/scale", json=body,
+                             idempotency_key=idempotency_key, params=_in_workspace(workspace))
         return ResourceAction.from_dict(data, resource="serving")
 
-    def pause_serving(self, serving_id: int | str, *, paused: bool = True,
+    def pause_serving(self, serving_id: int | str, *, workspace: str | None = None, paused: bool = True,
                       idempotency_key: str | None = None) -> ResourceAction:
         """paused=True pauses, False resumes."""
-        data = self._send("PATCH", f"/servings/{_int_segment(serving_id, 'serving_id')}/pause",
-                             json={"paused": bool(paused)}, idempotency_key=idempotency_key)
+        data = self._send("PATCH", f"/servings/{_ref_segment(serving_id, 'serving_id')}/pause",
+                             json={"paused": bool(paused)}, idempotency_key=idempotency_key, params=_in_workspace(workspace))
         return ResourceAction.from_dict(data, resource="serving")
 
-    def delete_serving(self, serving_id: int | str, *, idempotency_key: str | None = None) -> ResourceAction:
-        data = self._send("DELETE", f"/servings/{_int_segment(serving_id, 'serving_id')}", idempotency_key=idempotency_key)
+    def delete_serving(self, serving_id: int | str, *, workspace: str | None = None, idempotency_key: str | None = None) -> ResourceAction:
+        data = self._send("DELETE", f"/servings/{_ref_segment(serving_id, 'serving_id')}", idempotency_key=idempotency_key, params=_in_workspace(workspace))
         return ResourceAction.from_dict(data, resource="serving")
 
-    def ssh_access(self, pod_name: str, workspace: str) -> SshAccess:
+    def ssh_access(self, pod_name: str, workspace: str | None = None) -> SshAccess:
         """One-time SSH access (write scope, expires after a few minutes) — connect with `command` and enter `password`.
         Each call returns a new password. Don't leave the password in logs or files."""
+        workspace = self._workspace_or_default(workspace)
         try:
             data = self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/ssh",
                               params={"workspace": _query_value(workspace, "workspace")})
@@ -2715,10 +2787,11 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "SSH access") from None
         return SshAccess.from_dict(data)
 
-    def get_ssh_connection(self, pod_name: str, workspace: str) -> SshConnection:
+    def get_ssh_connection(self, pod_name: str, workspace: str | None = None) -> SshConnection:
         """How to reach a pod with the account's own SSH key: host, port, user name (`handle`) and whether key access
         works now (`key_access`). Nothing is issued and nothing here is a secret. Read it again before each connection:
         the host changes when the pod moves to another machine."""
+        workspace = self._workspace_or_default(workspace)
         try:
             data = self._get(f"/pods/{_path_segment(pod_name, 'pod_name')}/ssh-access",
                              params={"workspace": _query_value(workspace, "workspace")})
@@ -2752,7 +2825,7 @@ class Meshive(_BaseClient):
     def delete_ssh_key(self, key_id: int | str, *, idempotency_key: str | None = None) -> ResourceAction:
         """Remove a public key from the account (write scope). New connections with it are refused once the change has
         reached the machines (within minutes); sessions that are already open stay open."""
-        key = _int_segment(key_id, "key_id")
+        key = _ref_segment(key_id, "key_id")
         try:
             data = self._send("DELETE", f"/ssh-keys/{key}", idempotency_key=idempotency_key)
         except MeshiveAPIError as err:
@@ -2763,12 +2836,13 @@ class Meshive(_BaseClient):
 
     # --- Commands in a pod (write scope) ------------------------------------------------------------
 
-    def run_command(self, pod_name: str, workspace: str, command: str, *, timeout: int = 20,
+    def run_command(self, pod_name: str, workspace: str | None, command: str, *, timeout: int = 20,
                     background: bool = False) -> CommandResult:
         """Run `command` with `sh -c` in a running pod's main container (write scope). It waits up to `timeout`
         seconds (1..25) and returns exit_code, stdout and stderr (64 KiB at most). With background=True it starts the
         command detached and returns a run_id at once - read it with get_command_run. Not idempotent: calling again
         runs the command again, so a failed call is resent only when the server surely never ran it."""
+        workspace = self._workspace_or_default(workspace)
         try:
             data = self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/exec",
                               params={"workspace": _query_value(workspace, "workspace")},
@@ -2777,9 +2851,10 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "running commands in pods") from None
         return CommandResult.from_dict(data)
 
-    def get_command_run(self, pod_name: str, workspace: str, run_id: str, *, tail: int = 100) -> CommandRun:
+    def get_command_run(self, pod_name: str, workspace: str | None, run_id: str, *, tail: int = 100) -> CommandRun:
         """A background command's state (running, exited, lost), exit code and last `tail` lines (1..1000) of output.
         The run is gone after the pod restarts (NotFoundError)."""
+        workspace = self._workspace_or_default(workspace)
         path = f"/pods/{_path_segment(pod_name, 'pod_name')}/exec/{_run_id_segment(run_id)}"
         try:
             data = self._get(path, params={"workspace": _query_value(workspace, "workspace"), "tail": tail})
@@ -2789,11 +2864,12 @@ class Meshive(_BaseClient):
 
     # --- Uploads to Asset Hub (write scope) -----------------------------------------------------------
 
-    def start_asset_upload(self, workspace: str, files: Iterable[dict[str, Any]], *, name: str | None = None,
+    def start_asset_upload(self, workspace: str | None, files: Iterable[dict[str, Any]], *, name: str | None = None,
                            asset_type: str | None = None, kind: str | None = None) -> UploadSession:
         """Start uploading files as a new asset. `files` = [{"relative_path", "size_bytes", "sha256"?}]. Each file of
         the returned session is "single" (PUT it to `url`) or "multipart" (get part URLs). Finish with
         complete_asset_upload; upload_asset does all of it for a local file or folder."""
+        workspace = self._workspace_or_default(workspace)
         try:
             # Resent only when the server surely never got it: it keeps no operation record, so a resend after a
             # timeout would leave a second, empty asset behind.
@@ -2945,19 +3021,21 @@ class Meshive(_BaseClient):
 
     # --- Watched folders (harvest folders of a running Pod) ------------------------------------
 
-    def get_watched_folders(self, pod_name: str, workspace: str) -> WatchedFolders:
+    def get_watched_folders(self, pod_name: str, workspace: str | None = None) -> WatchedFolders:
         """A Pod's watched folders (GET /pods/{pod}/harvest?workspace=) — to change them, pass revision as expected_version."""
+        workspace = self._workspace_or_default(workspace)
         try:
             data = self._get(f"/pods/{_path_segment(pod_name, 'pod_name')}/harvest", params={"workspace": workspace})
         except MeshiveAPIError as err:
             raise _not_supported(err, "watched folders") from None
         return WatchedFolders.from_dict(data)
 
-    def set_watched_folders(self, pod_name: str, workspace: str, *, expected_version: int,
+    def set_watched_folders(self, pod_name: str, workspace: str | None = None, *, expected_version: int,
                             template: dict[str, Any] | None = None, user: Any = None,
                             idempotency_key: str | None = None) -> WatchedFolders:
         """**Replace all** watched folders (applies without a restart). template = {template folder path: {"enabled", "include"}},
         user = list of user folders ("path" or {"path", "include", "include_existing"}). 409 on a version mismatch — read again."""
+        workspace = self._workspace_or_default(workspace)
         body = _write.watched_folders_body(expected_version, template, user)
         try:
             data = self._send("PUT", f"/pods/{_path_segment(pod_name, 'pod_name')}/harvest",
@@ -2971,7 +3049,7 @@ class Meshive(_BaseClient):
 
     def import_asset(self, target: str, *, workspace: str | None = None, name: str | None = None, asset_type: str | None = None,
                      revision: str | None = None, paths: str | Iterable[str] | None = None,
-                     hf_token_id: int | None = None, civitai_key_id: int | None = None,
+                     hf_token_id: int | str | None = None, civitai_key_id: int | str | None = None,
                      idempotency_key: str | None = None) -> AssetImported:
         """Register an HF repo (`owner/name` or URL), CivitAI URL or direct link as a linked asset (201, ready immediately). Bytes aren't copied, so
         there's no storage charge — Pods and tasks fetch from the source when they use it. For private/gated sources, pass the id of a token/key saved in the console."""
@@ -2995,7 +3073,7 @@ class Meshive(_BaseClient):
 
     # --- Asset changes and deletion (write scope; admin or billing role) ------------------------------
 
-    def update_asset(self, asset_id: str, *, name: str | None = None, asset_type: str | None = None,
+    def update_asset(self, asset_id: str, *, workspace: str | None = None, name: str | None = None, asset_type: str | None = None,
                      idempotency_key: str | None = None) -> AssetUpdated:
         """Rename an asset or change its type (dataset, model, adapter, checkpoint, config or file); pass only what
         changes. Output assets keep their type, and no asset can be made an output. Names are unique among a
@@ -3006,12 +3084,12 @@ class Meshive(_BaseClient):
         body = _write.asset_update_body(name=name, asset_type=asset_type)
         try:
             data = self._send("PATCH", f"/assets/{_path_segment(asset_id, 'asset_id')}", json=body,
-                              idempotency_key=idempotency_key)
+                              idempotency_key=idempotency_key, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "asset editing") from None
         return AssetUpdated.from_dict(data)
 
-    def delete_asset(self, asset_id: str, *, idempotency_key: str | None = None) -> ResourceAction:
+    def delete_asset(self, asset_id: str, *, workspace: str | None = None, idempotency_key: str | None = None) -> ResourceAction:
         """Delete a whole asset. Files kept in Meshive storage are removed for good shortly after and their storage
         charge stops; a linked asset (Hugging Face, CivitAI, a URL, the user's own bucket) only loses the link.
         Deleting a task's output asset also ends the task's output links. Refused while a pod or an unfinished task
@@ -3020,18 +3098,19 @@ class Meshive(_BaseClient):
         To delete only some files, use delete_asset_files."""
         try:
             data = self._send("DELETE", f"/assets/{_path_segment(asset_id, 'asset_id')}",
-                              idempotency_key=idempotency_key)
+                              idempotency_key=idempotency_key, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "asset deletion") from None
         return ResourceAction.from_dict(data, resource="asset")
 
-    def preview_asset_file_delete(self, workspace: str, *, file_ids: str | Iterable[str] | None = None,
+    def preview_asset_file_delete(self, workspace: str | None = None, *, file_ids: str | Iterable[str] | None = None,
                                   asset_id: str | None = None,
                                   paths: str | Iterable[str] | None = None) -> AssetFileDeletePlan:
         """What delete_asset_files would delete — changes nothing (read scope is enough, but the admin or billing role is
         still needed). Select the files with `file_ids` ("file_..." ids from any assets of the workspace, up to 1000)
         or with `asset_id` and `paths`, globs over that asset's file paths ("renders/*" is that folder and everything
         in it; `*` also crosses folders). See AssetFileDeletePlan for `action`."""
+        workspace = self._workspace_or_default(workspace)
         body = _write.asset_file_delete_body(file_ids=file_ids, asset_id=asset_id, paths=paths)
         try:
             data = self._send("POST", "/assets/files/delete/preflight",
@@ -3040,7 +3119,7 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "asset file deletion") from None
         return AssetFileDeletePlan.from_dict(data)
 
-    def delete_asset_files(self, workspace: str, *, file_ids: str | Iterable[str] | None = None,
+    def delete_asset_files(self, workspace: str | None = None, *, file_ids: str | Iterable[str] | None = None,
                            asset_id: str | None = None, paths: str | Iterable[str] | None = None,
                            expected_file_count: int | None = None,
                            idempotency_key: str | None = None) -> AssetFilesDeleted:
@@ -3050,6 +3129,7 @@ class Meshive(_BaseClient):
         delete_asset instead. The selection is matched again when this runs; pass the preview's deletable_file_count
         as `expected_file_count` and, if the match changed since, nothing is deleted (ConflictError 'Selection
         Changed'). An asset whose last file goes is deleted with it (`retired_asset_ids`)."""
+        workspace = self._workspace_or_default(workspace)
         body = _write.asset_file_delete_body(file_ids=file_ids, asset_id=asset_id, paths=paths,
                                              expected_file_count=expected_file_count)
         try:
@@ -3073,13 +3153,14 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "bucket storage") from None
         return [StorageCredential.from_dict(d) for d in data or [] if isinstance(d, dict)]
 
-    def browse_bucket(self, credential_id: int | str, workspace: str, *, prefix: str = "",
+    def browse_bucket(self, credential_id: int | str, workspace: str | None = None, *, prefix: str = "",
                       continuation_token: str | None = None) -> BucketListing:
         """One folder level of a connected bucket (GET /storage-credentials/{id}/objects?workspace=&prefix=&continuationToken=):
         sub-folders and objects under `prefix` ("" = the bucket's root; the connection's default prefix is not
         applied). Pass next_continuation_token back with the same prefix for more. Browsing is rate-limited per user.
         Keys the bucket can't be read with are a MeshiveAPIError 400 ('Storage Credential Error')."""
-        segment = _int_segment(credential_id, "credential_id")
+        workspace = self._workspace_or_default(workspace)
+        segment = _ref_segment(credential_id, "credential_id")
         try:
             data = self._get(f"/storage-credentials/{segment}/objects",
                              params=_bucket_params(workspace, prefix, continuation_token))
@@ -3087,9 +3168,10 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "bucket storage") from None
         return BucketListing.from_dict(data, credential_id=int(segment))
 
-    def get_asset_storage_setting(self, workspace: str) -> AssetStorageSetting:
+    def get_asset_storage_setting(self, workspace: str | None = None) -> AssetStorageSetting:
         """Where the workspace's task outputs go by default (GET /workspaces/{workspace}/asset-storage): Meshive
         storage (`managed`) or one of its connected buckets."""
+        workspace = self._workspace_or_default(workspace)
         try:
             data = self._get(f"/workspaces/{_path_segment(workspace, 'workspace')}/asset-storage")
         except MeshiveAPIError as err:
@@ -3123,7 +3205,7 @@ class Meshive(_BaseClient):
             raise _asset_literal_not_supported(err, "asset file views") from None
         return AssetFilePage.from_dict(data)
 
-    def list_asset_detail_files(self, asset_id: str, *, paths: str | Iterable[str] | None = None,
+    def list_asset_detail_files(self, asset_id: str, *, workspace: str | None = None, paths: str | Iterable[str] | None = None,
                                 media_kind: str | None = None, file_type: str | None = None, offset: int = 0,
                                 limit: int = 200) -> AssetFileList:
         """One asset's files, ordered by path, `limit` from `offset` (GET /assets/{asset_id}/files). `paths` are globs
@@ -3132,16 +3214,17 @@ class Meshive(_BaseClient):
         checkpoint, config, file ...) narrow further. `total` counts every match."""
         params = _asset_detail_files_params(paths, media_kind, file_type, offset, limit)
         try:
-            data = self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}/files", params=params)
+            data = self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}/files", params=_in_workspace(workspace, params))
         except MeshiveAPIError as err:
             raise _not_supported(err, "asset file views") from None
         return AssetFileList.from_dict(data)
 
-    def asset_file_download_urls(self, workspace: str, file_ids: str | Iterable[str]) -> FileDownload:
+    def asset_file_download_urls(self, workspace: str | None, file_ids: str | Iterable[str]) -> FileDownload:
         """Short-lived download links for files picked by id, across the workspace's assets (POST
         /assets/files/download-urls?workspace=, up to 500 "file_..." ids). Files that can't be linked are skipped and
         counted in `skipped_file_count`. Accounts without a completed payment have a daily export allowance
         (RateLimitError 'Daily Export Limit Reached')."""
+        workspace = self._workspace_or_default(workspace)
         body = _write.file_download_body(file_ids)
         try:
             data = self._send("POST", "/assets/files/download-urls",
@@ -3150,13 +3233,14 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "file download links") from None
         return FileDownload.from_dict(data)
 
-    def export_asset(self, asset_id: str, *, workspace: str, bucket_id: int, prefix: str | None = None,
+    def export_asset(self, asset_id: str, *, workspace: str | None = None, bucket_id: int | str, prefix: str | None = None,
                      idempotency_key: str | None = None) -> AssetExport:
         """Copy an asset kept in Meshive storage to a connected bucket (POST /assets/{asset_id}/export?workspace=).
         `bucket_id` is a credential_id from list_storage_credentials, `prefix` the folder (by default under the
         connection's default prefix). Objects with the same names there are overwritten. It runs in the background
         and nothing reports when it finishes. Admin or billing role. Assets already in your bucket or linked from a
         source can't be exported (MeshiveAPIError 400)."""
+        workspace = self._workspace_or_default(workspace)
         body = _write.asset_export_body(bucket_id=bucket_id, prefix=prefix)
         try:
             data = self._send("POST", f"/assets/{_path_segment(asset_id, 'asset_id')}/export",
@@ -3166,13 +3250,14 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "asset export") from None
         return AssetExport.from_dict(data)
 
-    def upload_asset_to_hf(self, asset_id: str, *, workspace: str, hf_repo: str, hf_token_id: int,
+    def upload_asset_to_hf(self, asset_id: str, *, workspace: str | None = None, hf_repo: str, hf_token_id: int | str,
                            private: bool = True, path_in_repo: str | None = None,
                            idempotency_key: str | None = None) -> AssetHfUpload:
         """Upload an asset kept in Meshive storage to a Hugging Face repo ("owner/name") with a saved token that can
         write to it (POST /assets/{asset_id}/upload-hf?workspace=). A repo that doesn't exist is created (private
         unless private=False), so a typo makes a new repo. You are responsible for the model's license. It runs in
         the background and nothing reports when it finishes: check `repo_url`. Admin or billing role."""
+        workspace = self._workspace_or_default(workspace)
         body = _write.asset_hf_upload_body(hf_repo=hf_repo, hf_token_id=hf_token_id, private=private,
                                            path_in_repo=path_in_repo)
         try:
@@ -3183,7 +3268,7 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "Hugging Face upload") from None
         return AssetHfUpload.from_dict(data)
 
-    def start_asset_file_upload(self, asset_id: str, files: Iterable[dict[str, Any]]) -> FileUploadBatch:
+    def start_asset_file_upload(self, asset_id: str, files: Iterable[dict[str, Any]], *, workspace: str | None = None) -> FileUploadBatch:
         """Start adding files to a collection kept in Meshive storage (POST /assets/{asset_id}/uploads). `files` =
         [{"relative_path", "size_bytes", "sha256"?}]; a path the collection already has is a ConflictError ('File Path
         Already Exists'), since adding never replaces. Each file is "single" (PUT it to `url`) or "multipart" (get
@@ -3193,7 +3278,7 @@ class Meshive(_BaseClient):
             # Resent only when the server surely never got it: the answer holds the upload's token, so the server
             # keeps no copy for a replay, and a second upload is refused while the first is open.
             data = self._send("POST", f"/assets/{_path_segment(asset_id, 'asset_id')}/uploads",
-                              json={"files": _upload_files_body(files)}, once=True)
+                              json={"files": _upload_files_body(files)}, once=True, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "adding files to assets") from None
         return FileUploadBatch.from_dict(data)
@@ -3221,14 +3306,14 @@ class Meshive(_BaseClient):
         is a ConflictError ('Upload Already Completed'): delete the files with delete_asset_files instead."""
         self._send("POST", _batch_path(asset_id, upload_batch_id, "abort"), headers=_upload_token_header(upload_token))
 
-    def add_asset_files(self, asset_id: str, path: str | os.PathLike[str]) -> FilesAdded:
+    def add_asset_files(self, asset_id: str, path: str | os.PathLike[str], *, workspace: str | None = None) -> FilesAdded:
         """Add a local file, or everything in a local folder, to a collection kept in Meshive storage (storage is
         billed). A file keeps its name; a folder's files keep their paths inside the folder, at the collection's top
         level. Big files go up in parts. On failure the upload is cancelled."""
         plan, _kind, _name, _empty = _upload_plan(path)
         hashes = {rel: _sha256_file(local) for rel, local, _ in plan}
         batch = self.start_asset_file_upload(
-            asset_id, [{"relative_path": rel, "size_bytes": size, "sha256": hashes[rel]} for rel, _, size in plan])
+            asset_id, [{"relative_path": rel, "size_bytes": size, "sha256": hashes[rel]} for rel, _, size in plan], workspace=workspace)
 
         def part_urls(file_id, numbers=()):
             return self.asset_file_upload_part_urls(asset_id, batch.upload_batch_id, batch.upload_token, file_id,
@@ -3263,7 +3348,7 @@ class Meshive(_BaseClient):
         return OpenAssetCatalog.from_dict(data)
 
     def import_open_assets(self, workspace: str | None = None, *, entries: str | Iterable[str] | None = None,
-                           model_set: str | None = None, hf_token_id: int | None = None,
+                           model_set: str | None = None, hf_token_id: int | str | None = None,
                            idempotency_key: str | None = None) -> OpenAssetImport:
         """Make catalog entries (`entries`, slugs from list_open_assets) or every file of one model set (`model_set`, a
         set slug) assets of the workspace, as linked assets: nothing is copied and nothing is billed for storage.
@@ -3281,29 +3366,30 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "catalog import") from None
         return OpenAssetImport.from_dict(data)
 
-    def get_comfy_layout(self, asset_id: str) -> ComfyLayout:
+    def get_comfy_layout(self, asset_id: str, *, workspace: str | None = None) -> ComfyLayout:
         """How an asset's folders map to ComfyUI model roles (GET /assets/{asset_id}/comfy-layout). enabled=False, with
         `reason`, means there is no confident layout: pick the files yourself."""
         try:
-            data = self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}/comfy-layout")
+            data = self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}/comfy-layout", params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "ComfyUI layouts") from None
         return ComfyLayout.from_dict(data)
 
-    def asset_serve_facts(self, asset_id: str) -> AssetServeFacts:
+    def asset_serve_facts(self, asset_id: str, *, workspace: str | None = None) -> AssetServeFacts:
         """Whether a model kept in Asset Hub can be served (GET /assets/{asset_id}/serve-facts), with the same names
         as detect_model. ready=False means it is still uploading."""
         try:
-            data = self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}/serve-facts")
+            data = self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}/serve-facts", params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "asset serve checks") from None
         return AssetServeFacts.from_dict(data)
 
     # --- Assets in a pod ---------------------------------------------------------------------------
 
-    def get_pod_assets(self, pod_name: str, workspace: str) -> PodAssets:
+    def get_pod_assets(self, pod_name: str, workspace: str | None = None) -> PodAssets:
         """A pod's input assets, input slots, download progress and asset volumes (GET /pods/{pod_name}/assets?
         workspace=), as the console's Assets tab shows them. Works for any member, and for a deleted pod too."""
+        workspace = self._workspace_or_default(workspace)
         try:
             data = self._get(f"/pods/{_path_segment(pod_name, 'pod_name')}/assets",
                              params={"workspace": _query_value(workspace, "workspace")})
@@ -3311,7 +3397,7 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "pod assets") from None
         return PodAssets.from_dict(data)
 
-    def add_pod_asset(self, pod_name: str, workspace: str, asset: str, *, role: str, target_dir: str | None = None,
+    def add_pod_asset(self, pod_name: str, workspace: str | None, asset: str, *, role: str, target_dir: str | None = None,
                       paths: str | Iterable[str] | None = None, strip_prefix: str | None = None,
                       idempotency_key: str | None = None) -> AssetInjection:
         """Add an Asset Hub asset, or some of its files, to an existing pod without restarting it (POST
@@ -3325,6 +3411,7 @@ class Meshive(_BaseClient):
         A pod that can't take assets while it runs is refused (ConflictError 'Pod Cannot Receive Assets'): use
         update_pod(add_input_assets=...), which restarts it. Other refusals ('Invalid Role', 'Slot Already Filled',
         'Asset Frozen', 'Asset Usage Blocked', ...) carry the server's explanation."""
+        workspace = self._workspace_or_default(workspace)
         body = _write.pod_asset_add_body(asset, role=role, target_dir=target_dir, paths=paths,
                                          strip_prefix=strip_prefix)
         try:
@@ -3335,7 +3422,7 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "pod assets") from None
         return AssetInjection.from_dict(data)
 
-    def remove_pod_asset(self, pod_name: str, workspace: str, connection_id: int, *,
+    def remove_pod_asset(self, pod_name: str, workspace: str | None, connection_id: int, *,
                          idempotency_key: str | None = None) -> PodAssetRemoval:
         """Remove an asset placed in a pod without restarting it (DELETE /pods/{pod_name}/assets/{connection_id}?
         workspace=, 202), like the console's Remove now and Cancel: an asset added while the pod runs has its files
@@ -3344,6 +3431,7 @@ class Meshive(_BaseClient):
         (ConflictError 'Pod Not Running'). An asset that is part of the pod's configuration is refused
         (ConflictError 'Part Of Pod Configuration'): use update_pod(remove_input_assets=...), which restarts it.
         Admin or billing role."""
+        workspace = self._workspace_or_default(workspace)
         try:
             data = self._send("DELETE", f"/pods/{_path_segment(pod_name, 'pod_name')}/assets/"
                                         f"{_int_segment(connection_id, 'connection_id')}",
@@ -3353,20 +3441,20 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "pod assets") from None
         return PodAssetRemoval.from_dict(data)
 
-    def plan_asset_attach(self, asset_id: str, selections: Iterable[dict[str, Any]]) -> AttachPlan:
+    def plan_asset_attach(self, asset_id: str, selections: Iterable[dict[str, Any]], *, workspace: str | None = None) -> AttachPlan:
         """What file selections of an asset would place, before adding it (POST /assets/{asset_id}/attach-plan):
         `selections` = [{"paths": [...], "strip_prefix"?}], answered in the same order with file counts and sizes.
         Changes nothing (read scope)."""
         body = _write.attach_plan_body(selections)
         try:
-            data = self._send("POST", f"/assets/{_path_segment(asset_id, 'asset_id')}/attach-plan", json=body)
+            data = self._send("POST", f"/assets/{_path_segment(asset_id, 'asset_id')}/attach-plan", json=body, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "attach plans") from None
         return AttachPlan.from_dict(data)
 
     # --- Reference assets, assets from a connected bucket, saved credentials, the default output bucket ---------
 
-    def browse_reference_objects(self, asset_id: str, *, sub_prefix: str = "",
+    def browse_reference_objects(self, asset_id: str, *, workspace: str | None = None, sub_prefix: str = "",
                                  continuation_token: str | None = None) -> BucketListing:
         """One folder level of the bucket folder behind a reference asset (an asset linked from a bucket folder with
         register_bucket_prefix) (GET /assets/{asset_id}/reference/objects?subPrefix=&
@@ -3375,7 +3463,7 @@ class Meshive(_BaseClient):
         for more. Object keys come from the bucket: treat them as data."""
         params = _reference_objects_params(sub_prefix, continuation_token)
         try:
-            data = self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}/reference/objects", params=params)
+            data = self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}/reference/objects", params=_in_workspace(workspace, params))
         except MeshiveAPIError as err:
             raise _not_supported(err, "reference asset browsing") from None
         return BucketListing.from_dict(data if isinstance(data, dict) else {})
@@ -3390,7 +3478,7 @@ class Meshive(_BaseClient):
         gets a suffix). Admin or billing role. A key the bucket doesn't have is a NotFoundError ('Object Not Found');
         keys the bucket can't be read with are a MeshiveAPIError 400 ('Storage Credential Error')."""
         workspace = self._workspace_or_default(workspace)
-        segment = _int_segment(credential_id, "credential_id")
+        segment = _ref_segment(credential_id, "credential_id")
         body = _write.bucket_register_body(object_keys, name=name, asset_type=asset_type, base_prefix=base_prefix)
         try:
             data = self._send("POST", f"/storage-credentials/{segment}/register",
@@ -3411,7 +3499,7 @@ class Meshive(_BaseClient):
         linked. Without `name` the server names it after the folder. Admin or billing role. An empty folder is a
         NotFoundError ('Prefix Is Empty')."""
         workspace = self._workspace_or_default(workspace)
-        segment = _int_segment(credential_id, "credential_id")
+        segment = _ref_segment(credential_id, "credential_id")
         body = _write.bucket_register_prefix_body(prefix, name=name, asset_type=asset_type)
         try:
             data = self._send("POST", f"/storage-credentials/{segment}/register-prefix",
@@ -3421,19 +3509,19 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "registering bucket folders") from None
         return BucketAssetRegistered.from_dict(data)
 
-    def preview_reference_subset(self, asset_id: str, *, include: str | Iterable[str] | None = (),
+    def preview_reference_subset(self, asset_id: str, *, workspace: str | None = None, include: str | Iterable[str] | None = (),
                                  exclude: str | Iterable[str] | None = ()) -> SubsetPreview:
         """Which files of a reference asset fetch_reference_subset would copy (POST /assets/{asset_id}/reference/
         preview). `include` / `exclude` are globs over the paths inside the asset (no include = every file). Changes
         nothing (read scope is enough)."""
         body = _write.reference_preview_body(include, exclude)
         try:
-            data = self._send("POST", f"/assets/{_path_segment(asset_id, 'asset_id')}/reference/preview", json=body)
+            data = self._send("POST", f"/assets/{_path_segment(asset_id, 'asset_id')}/reference/preview", json=body, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "copying from reference assets") from None
         return SubsetPreview.from_dict(data)
 
-    def fetch_reference_subset(self, asset_id: str, *, include: str | Iterable[str] | None = (),
+    def fetch_reference_subset(self, asset_id: str, *, workspace: str | None = None, include: str | Iterable[str] | None = (),
                                exclude: str | Iterable[str] | None = (),
                                object_keys: str | Iterable[str] | None = (), name: str | None = None,
                                asset_type: str | None = None,
@@ -3446,35 +3534,38 @@ class Meshive(_BaseClient):
         body = _write.reference_fetch_body(include, exclude, object_keys, name=name, asset_type=asset_type)
         try:
             data = self._send("POST", f"/assets/{_path_segment(asset_id, 'asset_id')}/reference/fetch", json=body,
-                              idempotency_key=idempotency_key)
+                              idempotency_key=idempotency_key, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "copying from reference assets") from None
         return AssetSubsetCopy.from_dict(data)
 
-    def get_hf_token_usage(self, token_id: int | str, workspace: str) -> list[CredentialUsage]:
+    def get_hf_token_usage(self, token_id: int | str, workspace: str | None = None) -> list[CredentialUsage]:
         """The assets linked with a saved Hugging Face token (GET /hf-tokens/{token_id}/usage?workspace=), with how
         many pods use each now. Admin or billing role."""
+        workspace = self._workspace_or_default(workspace)
         try:
-            data = self._get(f"/hf-tokens/{_int_segment(token_id, 'token_id')}/usage",
+            data = self._get(f"/hf-tokens/{_ref_segment(token_id, 'token_id')}/usage",
                              params={"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
             raise _not_supported(err, "credential usage") from None
         return _credential_usage(data)
 
-    def get_civitai_key_usage(self, key_id: int | str, workspace: str) -> list[CredentialUsage]:
+    def get_civitai_key_usage(self, key_id: int | str, workspace: str | None = None) -> list[CredentialUsage]:
         """The assets linked with a saved CivitAI key (GET /civitai-keys/{key_id}/usage?workspace=), with how many pods
         use each now. Admin or billing role."""
+        workspace = self._workspace_or_default(workspace)
         try:
-            data = self._get(f"/civitai-keys/{_int_segment(key_id, 'key_id')}/usage",
+            data = self._get(f"/civitai-keys/{_ref_segment(key_id, 'key_id')}/usage",
                              params={"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
             raise _not_supported(err, "credential usage") from None
         return _credential_usage(data)
 
-    def get_registry_login_usage(self, registry_login_id: int | str, workspace: str) -> RegistryLoginUsage:
+    def get_registry_login_usage(self, registry_login_id: int | str, workspace: str | None = None) -> RegistryLoginUsage:
         """What uses a registry login (GET /registry-logins/{registry_login_id}/usage?workspace=): the workspace's
         custom templates that pull with it, and the active pods from them and tasks with it. Any member."""
-        segment = _int_segment(registry_login_id, "registry_login_id")
+        workspace = self._workspace_or_default(workspace)
+        segment = _ref_segment(registry_login_id, "registry_login_id")
         try:
             data = self._get(f"/registry-logins/{segment}/usage",
                              params={"workspace": _query_value(workspace, "workspace")})
@@ -3482,35 +3573,39 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "credential usage") from None
         return RegistryLoginUsage.from_dict(data if isinstance(data, dict) else {}, registry_login_id=int(segment))
 
-    def delete_hf_token(self, token_id: int | str, workspace: str, *,
+    def delete_hf_token(self, token_id: int | str, workspace: str | None = None, *,
                         idempotency_key: str | None = None) -> ResourceAction:
         """Delete a saved Hugging Face token (DELETE /hf-tokens/{token_id}?workspace=). Assets linked with it stay
         listed but can't be downloaded again until a new token is saved; get_hf_token_usage lists them. Can't be
         undone. Admin or billing role."""
+        workspace = self._workspace_or_default(workspace)
         return self._delete_credential("/hf-tokens", token_id, "token_id", workspace,
                                        idempotency_key)
 
-    def delete_civitai_key(self, key_id: int | str, workspace: str, *,
+    def delete_civitai_key(self, key_id: int | str, workspace: str | None = None, *,
                            idempotency_key: str | None = None) -> ResourceAction:
         """Delete a saved CivitAI key (DELETE /civitai-keys/{key_id}?workspace=); like delete_hf_token."""
+        workspace = self._workspace_or_default(workspace)
         return self._delete_credential("/civitai-keys", key_id, "key_id", workspace,
                                        idempotency_key)
 
-    def delete_registry_login(self, registry_login_id: int | str, workspace: str, *,
+    def delete_registry_login(self, registry_login_id: int | str, workspace: str | None = None, *,
                               idempotency_key: str | None = None) -> ResourceAction:
         """Delete a saved container registry login (DELETE /registry-logins/{registry_login_id}?workspace=).
         Templates that use it lose the login, so new pods and tasks from them can fail to pull a private image. Can't
         be undone. Admin or billing role."""
+        workspace = self._workspace_or_default(workspace)
         return self._delete_credential("/registry-logins", registry_login_id, "registry_login_id", workspace,
                                        idempotency_key)
 
-    def get_hf_token_references(self, token_id: int | str, workspace: str) -> HfTokenReferences:
+    def get_hf_token_references(self, token_id: int | str, workspace: str | None = None) -> HfTokenReferences:
         """What points at a saved Hugging Face token instead of a copy of it (GET /hf-tokens/{token_id}/references?
         workspace=): pods, tasks and templates with "{{hf_token:ID}}" in their env, and the serving models registered
         with it. They read the token every time they start, so deleting it makes their next start fail (running ones
         keep going). get_hf_token_usage lists the linked assets. Admin or billing role."""
+        workspace = self._workspace_or_default(workspace)
         try:
-            data = self._get(f"/hf-tokens/{_int_segment(token_id, 'token_id')}/references",
+            data = self._get(f"/hf-tokens/{_ref_segment(token_id, 'token_id')}/references",
                              params={"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
             raise _not_supported(err, "saved value references") from None
@@ -3530,49 +3625,53 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "workspace secrets") from None
         return [WorkspaceSecret.from_dict(d) for d in _items(data, "items") if isinstance(d, dict)]
 
-    def get_secret_usage(self, secret_id: int | str, workspace: str) -> SecretUsage:
+    def get_secret_usage(self, secret_id: int | str, workspace: str | None = None) -> SecretUsage:
         """The pods, tasks and templates whose env uses a saved secret (GET /secrets/{secret_id}/usage?workspace=).
         Admin or billing role."""
+        workspace = self._workspace_or_default(workspace)
         try:
-            data = self._get(f"/secrets/{_int_segment(secret_id, 'secret_id')}/usage",
+            data = self._get(f"/secrets/{_ref_segment(secret_id, 'secret_id')}/usage",
                              params={"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
             raise _not_supported(err, "workspace secrets") from None
         return SecretUsage.from_dict(data if isinstance(data, dict) else {})
 
-    def delete_secret(self, secret_id: int | str, workspace: str, *,
+    def delete_secret(self, secret_id: int | str, workspace: str | None = None, *,
                       idempotency_key: str | None = None) -> ResourceAction:
         """Delete a saved secret (DELETE /secrets/{secret_id}?workspace=); `result` holds {"kind": "secret", "label":
         its name}. Running pods keep the value they started with; every pod and task that uses it fails to start
         from then on until its env is changed (get_secret_usage lists them). Can't be undone. Admin or billing role."""
+        workspace = self._workspace_or_default(workspace)
         return self._delete_credential("/secrets", secret_id, "secret_id", workspace, idempotency_key,
                                        what="workspace secrets")
 
     def check_storage_credential_delete(self, credential_id: int | str,
-                                        workspace: str) -> StorageCredentialDeleteCheck:
+                                        workspace: str | None = None) -> StorageCredentialDeleteCheck:
         """What removing a bucket connection touches (GET /storage-credentials/{credential_id}/delete-check?
         workspace=): the assets registered from it, whether it is the default output bucket, and the pods and tasks
         using it now. Changes nothing. Admin or billing role."""
+        workspace = self._workspace_or_default(workspace)
         try:
-            data = self._get(f"/storage-credentials/{_int_segment(credential_id, 'credential_id')}/delete-check",
+            data = self._get(f"/storage-credentials/{_ref_segment(credential_id, 'credential_id')}/delete-check",
                              params={"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
             raise _not_supported(err, "removing bucket connections") from None
         return StorageCredentialDeleteCheck.from_dict(data if isinstance(data, dict) else {})
 
-    def delete_storage_credential(self, credential_id: int | str, workspace: str, *,
+    def delete_storage_credential(self, credential_id: int | str, workspace: str | None = None, *,
                                   idempotency_key: str | None = None) -> ResourceAction:
         """Remove a bucket connection (DELETE /storage-credentials/{credential_id}?workspace=). Nothing in the bucket
         is deleted and jobs already uploading finish. It has to be connected again in the console to be used for new
         work; if it was the default output bucket, task outputs go back to Meshive storage. Check the impact with
         check_storage_credential_delete first. Admin or billing role."""
+        workspace = self._workspace_or_default(workspace)
         return self._delete_credential("/storage-credentials", credential_id, "credential_id", workspace,
                                        idempotency_key, what="removing bucket connections")
 
     def _delete_credential(self, collection: str, credential_id: int | str, name: str, workspace: str,
                            idempotency_key: str | None, *,
                            what: str = "deleting saved credentials") -> ResourceAction:
-        segment = _int_segment(credential_id, name)
+        segment = _ref_segment(credential_id, name)
         try:
             data = self._send("DELETE", f"{collection}/{segment}", params={"workspace": _query_value(workspace, "workspace")},
                               idempotency_key=idempotency_key)
@@ -3580,12 +3679,13 @@ class Meshive(_BaseClient):
             raise _not_supported(err, what) from None
         return _credential_deleted(data, segment, workspace)
 
-    def set_asset_storage_setting(self, workspace: str, credential_id: int | None, *,
+    def set_asset_storage_setting(self, workspace: str | None, credential_id: int | str | None, *,
                                   idempotency_key: str | None = None) -> AssetStorageSetting:
         """Choose where the workspace's task outputs go by default (PUT /workspaces/{workspace}/asset-storage): a
         verified connected bucket's credential_id, or None for Meshive storage (billed per GiB-month). Tasks that pass
         their own output bucket, tasks already running, console uploads and pod watched folders are not affected.
         Admin or billing role. An unverified bucket is a MeshiveAPIError 400 ('Storage Not Verified')."""
+        workspace = self._workspace_or_default(workspace)
         body = _write.asset_storage_setting_body(credential_id)
         try:
             data = self._send("PUT", f"/workspaces/{_path_segment(workspace, 'workspace')}/asset-storage", json=body,
@@ -3612,7 +3712,7 @@ class Meshive(_BaseClient):
         except MeshiveAPIError as err:
             raise _not_supported(err, "model registration") from None
 
-    def detect_model(self, huggingface_repo: str, *, workspace: str | None = None, hf_token_id: int | None = None) -> ModelDetection:
+    def detect_model(self, huggingface_repo: str, *, workspace: str | None = None, hf_token_id: int | str | None = None) -> ModelDetection:
         """Detect whether an HF repo can be served (POST /models/detect). Creates nothing (read scope)."""
         workspace = self._workspace_or_default(workspace)
         body = _write.model_body(huggingface_repo, hf_token_id=hf_token_id)
@@ -3624,7 +3724,7 @@ class Meshive(_BaseClient):
         return ModelDetection.from_dict(data)
 
     def register_model(self, huggingface_repo: str, *, workspace: str | None = None, name: str | None = None,
-                       framework: str | None = None, hf_token_id: int | None = None,
+                       framework: str | None = None, hf_token_id: int | str | None = None,
                        context_length: int | None = None, input_modalities: str | Iterable[str] | None = None,
                        idempotency_key: str | None = None) -> ResourceAction:
         """Register a serving model (201) — `id` is the registration id. No cost (the download happens at deploy). The same repo returns the existing registration.
@@ -3652,27 +3752,28 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "the official model catalog") from None
         return [ServingModel.from_dict(d) for d in data if isinstance(d, dict)]
 
-    def get_model_availability(self, registration_id: int | str, *, workspace: str,
+    def get_model_availability(self, registration_id: int | str, *, workspace: str | None = None,
                                max_context_tokens: int | None = None) -> ModelAvailability:
         """Which GPUs can serve a model now and what a replica costs per hour (GET
         /models/{registration_id}/availability?workspace=&contextLength=), for a model of the workspace or an
         official one. `max_context_tokens` sizes the GPUs for a smaller context. It can take a few seconds and needs the
         admin or billing role. `status` "error" means the check failed, not that nothing is free."""
+        workspace = self._workspace_or_default(workspace)
         params = {"workspace": _query_value(workspace, "workspace")}
         context = _write._optional_int(max_context_tokens, "max_context_tokens")
         if context is not None:
             params["contextLength"] = context
         try:
-            data = self._get(f"/models/{_int_segment(registration_id, 'registration_id')}/availability", params)
+            data = self._get(f"/models/{_ref_segment(registration_id, 'registration_id')}/availability", params)
         except MeshiveAPIError as err:
             raise _not_supported(err, "model availability") from None
         return ModelAvailability.from_dict(data)
 
-    def delete_model(self, registration_id: int | str, *, idempotency_key: str | None = None) -> ResourceAction:
+    def delete_model(self, registration_id: int | str, *, workspace: str | None = None, idempotency_key: str | None = None) -> ResourceAction:
         """Delete a registration — 409 if a deployment of that model is still alive."""
         try:
-            data = self._send("DELETE", f"/models/{_int_segment(registration_id, 'registration_id')}",
-                              idempotency_key=idempotency_key)
+            data = self._send("DELETE", f"/models/{_ref_segment(registration_id, 'registration_id')}",
+                              idempotency_key=idempotency_key, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "model registration") from None
         return ResourceAction.from_dict(data, resource="model")
@@ -3680,14 +3781,14 @@ class Meshive(_BaseClient):
     # --- Writes: tasks ----------------------------------------------------------------
 
     def estimate_task(self, name: str, script: str | None = None, *, workspace: str | None = None, image: str | None = None,
-                      template_id: int | None = None, requirements: str | None = None,
+                      template_id: int | str | None = None, requirements: str | None = None,
                       env: dict[str, str] | None = None, secret_keys: Iterable[str] | None = None,
                       args: Iterable[str] | None = None, gpu_model: str | None = None, gpu_count: int | None = None,
                       gpu_vram_gb: int | None = None, cpu_preset: str | None = None, max_duration: int = 3600,
                       webhook_url: str | None = None, input_assets: Any = None,
                       max_price_per_hour: Any = None,
                       output_include: str | Iterable[str] | None = None, project: Mapping[str, Any] | None = None,
-                      registry_login_id: int | None = None, output_bucket: int | str | None = None) -> TaskEstimate:
+                      registry_login_id: int | str | None = None, output_bucket: int | str | None = None) -> TaskEstimate:
         workspace = self._workspace_or_default(workspace)
         body = _write.task_body(name, script, image=image, template_id=template_id, requirements=requirements, env=env,
                                 secret_keys=secret_keys, args=args, gpu_model=gpu_model, gpu_count=gpu_count,
@@ -3699,13 +3800,13 @@ class Meshive(_BaseClient):
                                                   params={"workspace": _query_value(workspace, "workspace")}, json=body))
 
     def submit_task(self, name: str, script: str | None = None, *, workspace: str | None = None, image: str | None = None,
-                    template_id: int | None = None, requirements: str | None = None,
+                    template_id: int | str | None = None, requirements: str | None = None,
                     env: dict[str, str] | None = None, secret_keys: Iterable[str] | None = None,
                     args: Iterable[str] | None = None, gpu_model: str | None = None, gpu_count: int | None = None,
                     gpu_vram_gb: int | None = None, cpu_preset: str | None = None, max_duration: int = 3600,
                     webhook_url: str | None = None, input_assets: Any = None, max_price_per_hour: Any = None,
                     output_include: str | Iterable[str] | None = None, project: Mapping[str, Any] | None = None,
-                    registry_login_id: int | None = None, output_bucket: int | str | None = None,
+                    registry_login_id: int | str | None = None, output_bucket: int | str | None = None,
                     idempotency_key: str | None = None) -> TaskSubmitted:
         """Submit a one-shot task (202). To get logs, use print(..., flush=True) in the script (mind buffering).
 
@@ -3734,16 +3835,17 @@ class Meshive(_BaseClient):
             "POST", "/tasks", params={"workspace": _query_value(workspace, "workspace")}, json=body,
             idempotency_key=idempotency_key)))
 
-    def stop_task(self, task_id: str, *, idempotency_key: str | None = None) -> ResourceAction:
-        data = self._send("POST", f"/tasks/{_path_segment(task_id, 'task_id')}/stop", idempotency_key=idempotency_key)
+    def stop_task(self, task_id: str, *, workspace: str | None = None, idempotency_key: str | None = None) -> ResourceAction:
+        data = self._send("POST", f"/tasks/{_path_segment(task_id, 'task_id')}/stop", idempotency_key=idempotency_key, params=_in_workspace(workspace))
         return ResourceAction.from_dict(data, resource="task")
 
-    def delete_tasks(self, workspace: str, task_ids: str | Iterable[str], *,
+    def delete_tasks(self, workspace: str | None, task_ids: str | Iterable[str], *,
                      idempotency_key: str | None = None) -> TasksDeleted:
         """Delete finished tasks (POST /tasks/delete?workspace=, up to 100 ids, duplicates dropped). A deleted task
         disappears from lists, details and logs and its script, requirements, env and args are erased; its output
         assets and billing history stay. This can't be undone. Tasks that can't go yet come back in `skipped` with a
         reason (TaskDeleteSkip); an id of another workspace is not_found. Needs the admin or billing role."""
+        workspace = self._workspace_or_default(workspace)
         body = _write.task_delete_body(task_ids)
         try:
             data = self._send("POST", "/tasks/delete", params={"workspace": _query_value(workspace, "workspace")},
@@ -3752,7 +3854,7 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "deleting tasks") from None
         return TasksDeleted.from_dict(data)
 
-    def discard_task_outputs(self, task_id: str, *, idempotency_key: str | None = None) -> TaskOutputsDiscarded:
+    def discard_task_outputs(self, task_id: str, *, workspace: str | None = None, idempotency_key: str | None = None) -> TaskOutputsDiscarded:
         """Stop saving a finished task's /outputs while they are still uploading (POST
         /tasks/{task_id}/outputs/discard). Files already uploaded stay and become an asset; the rest are lost, and the
         /outputs disk stops being billed. It takes effect within about 30 seconds. When nothing is uploading any
@@ -3760,7 +3862,7 @@ class Meshive(_BaseClient):
         role."""
         try:
             data = self._send("POST", f"/tasks/{_path_segment(task_id, 'task_id')}/outputs/discard",
-                              idempotency_key=idempotency_key)
+                              idempotency_key=idempotency_key, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "discarding task outputs") from None
         return TaskOutputsDiscarded.from_dict(data)
@@ -3819,7 +3921,7 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "webhooks") from None
         return [WebhookEndpoint.from_dict(d) for d in _items(data, "items", "endpoints") if isinstance(d, dict)]
 
-    def list_webhook_deliveries(self, workspace: str | None = None, *, webhook_id: int | None = None, request_id: str | None = None,
+    def list_webhook_deliveries(self, workspace: str | None = None, *, webhook_id: int | str | None = None, request_id: str | None = None,
                                 limit: int = 50) -> list[WebhookDelivery]:
         """Events sent, or tried, to the workspace's webhook endpoints, newest first (GET
         /webhooks/deliveries?workspace=&endpointId=&requestId=&limit=), optionally of one endpoint or one inference
@@ -3840,7 +3942,7 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "webhooks") from None
         return [WebhookEventType.from_dict(d) for d in _items(data, "events", "items") if isinstance(d, dict)]
 
-    def create_webhook(self, workspace: str, url: str, event_types: str | Iterable[str], *, label: str | None = None,
+    def create_webhook(self, workspace: str | None, url: str, event_types: str | Iterable[str], *, label: str | None = None,
                        idempotency_key: str | None = None) -> WebhookEndpoint:
         """Add a webhook endpoint (POST /webhooks?workspace=, 201): Meshive POSTs each event of `event_types` (names
         from list_webhook_event_types) to `url` (the request or task id, its status, where the output is and live
@@ -3848,6 +3950,7 @@ class Meshive(_BaseClient):
         endpoints are signed with the workspace's signing secret, which is copied from the console. Needs the admin or
         billing role; an unusable URL is a 400 ('Invalid webhook URL'). A replayed result (`replayed=True`) shows the
         URL cut to scheme and host (`https://host/…`), since the URL path can be a secret."""
+        workspace = self._workspace_or_default(workspace)
         body = _write.webhook_create_body(url, event_types, label=label)
         try:
             data = self._send("POST", "/webhooks", params={"workspace": _query_value(workspace, "workspace")},
@@ -3856,7 +3959,7 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "webhooks") from None
         return WebhookEndpoint.from_dict(data if isinstance(data, dict) else {})
 
-    def update_webhook(self, webhook_id: int | str, *, url: str | None = None, label: str | None = None,
+    def update_webhook(self, webhook_id: int | str, *, workspace: str | None = None, url: str | None = None, label: str | None = None,
                        event_types: str | Iterable[str] | None = None, enabled: bool | None = None,
                        idempotency_key: str | None = None) -> WebhookEndpoint:
         """Change a webhook endpoint (PATCH /webhooks/{webhook_id}): only what is passed changes. enabled=True turns an
@@ -3865,31 +3968,31 @@ class Meshive(_BaseClient):
         (`replayed=True`) shows the URL cut to scheme and host (`https://host/…`)."""
         body = _write.webhook_update_body(url=url, label=label, event_types=event_types, enabled=enabled)
         try:
-            data = self._send("PATCH", f"/webhooks/{_int_segment(webhook_id, 'webhook_id')}", json=body,
-                              idempotency_key=idempotency_key)
+            data = self._send("PATCH", f"/webhooks/{_ref_segment(webhook_id, 'webhook_id')}", json=body,
+                              idempotency_key=idempotency_key, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "webhooks") from None
         return WebhookEndpoint.from_dict(data if isinstance(data, dict) else {})
 
-    def delete_webhook(self, webhook_id: int | str, *, idempotency_key: str | None = None) -> ResourceAction:
+    def delete_webhook(self, webhook_id: int | str, *, workspace: str | None = None, idempotency_key: str | None = None) -> ResourceAction:
         """Delete a webhook endpoint (DELETE /webhooks/{webhook_id}): events stop going to it at once. It can't be
         undone; its delivery history stays. The answer's `workspace` is the endpoint's. Needs the admin or billing
         role."""
-        webhook = _int_segment(webhook_id, "webhook_id")
+        webhook = _ref_segment(webhook_id, "webhook_id")
         try:
-            data = self._send("DELETE", f"/webhooks/{webhook}", idempotency_key=idempotency_key)
+            data = self._send("DELETE", f"/webhooks/{webhook}", idempotency_key=idempotency_key, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "webhooks") from None
         return _resource_action(data, "webhook", webhook, "delete")
 
-    def test_webhook(self, webhook_id: int | str, *, idempotency_key: str | None = None) -> WebhookTestResult:
+    def test_webhook(self, webhook_id: int | str, *, workspace: str | None = None, idempotency_key: str | None = None) -> WebhookTestResult:
         """Send the fixed test event to a saved webhook endpoint (POST /webhooks/{webhook_id}/test). A failed test
         doesn't turn the endpoint off. A turned-off endpoint is a 400 ('Endpoint disabled'), and test sends are
         rate-limited (RateLimitError). Resending with the same idempotency_key replays the answer instead of sending
         again. Needs the admin or billing role."""
         try:
-            data = self._send("POST", f"/webhooks/{_int_segment(webhook_id, 'webhook_id')}/test",
-                              idempotency_key=idempotency_key)
+            data = self._send("POST", f"/webhooks/{_ref_segment(webhook_id, 'webhook_id')}/test",
+                              idempotency_key=idempotency_key, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "webhooks") from None
         return WebhookTestResult.from_dict(data if isinstance(data, dict) else {})
@@ -3924,26 +4027,28 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "inference keys") from None
         return InferenceKeyCreated.from_dict(data if isinstance(data, dict) else {})
 
-    def roll_inference_key(self, key_id: int | str, workspace: str) -> InferenceKeyCreated:
+    def roll_inference_key(self, key_id: int | str, workspace: str | None = None) -> InferenceKeyCreated:
         """Replace an inference key's value (POST /inference-keys/{key_id}/roll?workspace=, write scope): the current
         value stops working at once (there is no overlap), and the key gets a new `key_id` and a new value in
         `inference_key` (returned this once). Like a new key, it keeps working after the API key used to roll it is
         revoked.
         Not idempotent: every call issues another value, so it is resent only when the server surely never started on
         it. After a timeout, check list_inference_keys before calling again."""
-        path = f"/inference-keys/{_int_segment(key_id, 'key_id')}/roll"
+        workspace = self._workspace_or_default(workspace)
+        path = f"/inference-keys/{_ref_segment(key_id, 'key_id')}/roll"
         try:
             data = self._send("POST", path, params={"workspace": _query_value(workspace, "workspace")}, once=True)
         except MeshiveAPIError as err:
             raise _not_supported(err, "inference keys") from None
         return InferenceKeyCreated.from_dict(data if isinstance(data, dict) else {})
 
-    def revoke_inference_key(self, key_id: int | str, workspace: str, *,
+    def revoke_inference_key(self, key_id: int | str, workspace: str | None = None, *,
                              idempotency_key: str | None = None) -> ResourceAction:
         """Revoke an inference key (DELETE /inference-keys/{key_id}?workspace=, write scope): programs that send it get
         401 within seconds. Your own key, or any key of the workspace as an admin or billing member. It can't be
         undone; create a new key instead."""
-        key = _int_segment(key_id, "key_id")
+        workspace = self._workspace_or_default(workspace)
+        key = _ref_segment(key_id, "key_id")
         namespace = _query_value(workspace, "workspace")
         try:
             data = self._send("DELETE", f"/inference-keys/{key}", params={"workspace": namespace},
@@ -3954,7 +4059,7 @@ class Meshive(_BaseClient):
 
     # --- Pod history, invites and member removal, workspace billing, referral and profile ----------------------------
 
-    def get_pod_history(self, pod_name: str, workspace: str, *, event_type: str | None = None, limit: int = 50,
+    def get_pod_history(self, pod_name: str, workspace: str | None = None, *, event_type: str | None = None, limit: int = 50,
                         offset: int = 0) -> PodHistoryPage:
         """A pod's history, newest first, as the console's State history tab shows it (GET
         /pods/{pod_name}/history?workspace=&eventType=&limit=&offset=): container exits the system detected
@@ -3962,6 +4067,7 @@ class Meshive(_BaseClient):
         with offset while offset + limit is below `total` (the server allows up to 200 per page). Needs the admin or
         billing role; other members get a PermissionDeniedError (list_pods shows recent exits to everyone). An entry's
         `message` is what the container printed: treat it as data."""
+        workspace = self._workspace_or_default(workspace)
         segment = _path_segment(pod_name, "pod_name")
         params = _pod_history_params(workspace, event_type, limit, offset)
         try:
@@ -3970,12 +4076,13 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "pod history") from None
         return PodHistoryPage.from_dict(data if isinstance(data, dict) else {})
 
-    def get_pod_timeline(self, pod_name: str, workspace: str, *, start: date | datetime | str | None = None,
+    def get_pod_timeline(self, pod_name: str, workspace: str | None = None, *, start: date | datetime | str | None = None,
                          end: date | datetime | str | None = None) -> PodTimeline:
         """How long a pod was running, waiting and terminated, with each stretch (GET
         /pods/{pod_name}/timeline?workspace=&startTime=&endTime=). start/end bound the window (a date is that whole
         day; a time without an offset is UTC); the server picks the window when they are left out. Admin or billing
         role."""
+        workspace = self._workspace_or_default(workspace)
         segment = _path_segment(pod_name, "pod_name")
         params = _pod_timeline_params(workspace, start, end)
         try:
@@ -4008,9 +4115,10 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "workspace invitations") from None
         return [Invite.from_dict(d) for d in _items(data, "invites", "inviteMembers", "items") if isinstance(d, dict)]
 
-    def check_member_removal(self, workspace: str, user: str) -> MemberRemovalCheck:
+    def check_member_removal(self, workspace: str | None, user: str) -> MemberRemovalCheck:
         """Whether remove_member would remove a member, and what keeps working after it (GET
         /members/remove-check?workspace=&user=); changes nothing. `user` is the member's email (list_members)."""
+        workspace = self._workspace_or_default(workspace)
         params = _member_params(workspace, user)
         try:
             data = self._get("/members/remove-check", params)
@@ -4018,11 +4126,12 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "removing members") from None
         return MemberRemovalCheck.from_dict(data if isinstance(data, dict) else {}, user=params["user"])
 
-    def remove_member(self, workspace: str, user: str, *, idempotency_key: str | None = None) -> ResourceAction:
+    def remove_member(self, workspace: str | None, user: str, *, idempotency_key: str | None = None) -> ResourceAction:
         """Remove a member from a workspace (DELETE /members?workspace=&user=), `user` being their email. They lose
         access at once, and browser sessions on the workspace's locked ports are signed out. Their inference keys and
         the port access keys they created keep working; check_member_removal counts them. You can't remove yourself,
         the only admin or the billing owner (a 400 says which). Needs the admin or billing role."""
+        workspace = self._workspace_or_default(workspace)
         params = _member_params(workspace, user)
         try:
             data = self._send("DELETE", "/members", params=params, idempotency_key=idempotency_key)
@@ -4030,11 +4139,12 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "removing members") from None
         return _member_removed(data, params["user"], params["workspace"])
 
-    def cancel_invite(self, invite_id: int | str, workspace: str, *,
+    def cancel_invite(self, invite_id: int | str, workspace: str | None = None, *,
                       idempotency_key: str | None = None) -> ResourceAction:
         """Cancel a pending invitation (DELETE /invites/{invite_id}?workspace=): its link stops working. An invite of
         another workspace is a NotFoundError ('Invite Not Found'). Needs the admin or billing role."""
-        invite = _int_segment(invite_id, "invite_id")
+        workspace = self._workspace_or_default(workspace)
+        invite = _ref_segment(invite_id, "invite_id")
         namespace = _query_value(workspace, "workspace")
         try:
             data = self._send("DELETE", f"/invites/{invite}", params={"workspace": namespace},
@@ -4043,21 +4153,23 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "canceling invitations") from None
         return _invite_cancelled(data, invite, namespace)
 
-    def get_workspace_billing(self, workspace: str) -> WorkspaceBilling:
+    def get_workspace_billing(self, workspace: str | None = None) -> WorkspaceBilling:
         """The console's workspace Billing page (GET /workspaces/{workspace}/billing): the hourly price now, the 7-day
         daily average, the charges per day for the workspace's whole life, and this month's shared-model spend and
         credits. Any member."""
+        workspace = self._workspace_or_default(workspace)
         try:
             data = self._get(f"/workspaces/{_path_segment(workspace, 'workspace')}/billing")
         except MeshiveAPIError as err:
             raise _not_supported(err, "workspace billing") from None
         return WorkspaceBilling.from_dict(data if isinstance(data, dict) else {})
 
-    def get_shared_earnings(self, workspace: str, *, start_date: date | datetime | str | None = None,
+    def get_shared_earnings(self, workspace: str | None = None, *, start_date: date | datetime | str | None = None,
                             end_date: date | datetime | str | None = None) -> SharedEarnings:
         """What the workspace earned by sharing its servings' idle capacity (GET
         /workspaces/{workspace}/shared-earnings?startDate=&endDate=): settlements newest first and totals per model.
         A date bound is that whole day; without bounds, the last 90 days. Any member."""
+        workspace = self._workspace_or_default(workspace)
         path = f"/workspaces/{_path_segment(workspace, 'workspace')}/shared-earnings"
         params = _shared_earnings_params(start_date, end_date)
         try:
@@ -4379,7 +4491,7 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "host messages") from None
         return MessagesRead.from_dict(data)
 
-    def message_host(self, workspace: str, *, title: str, content: str = "", pod: str | None = None,
+    def message_host(self, workspace: str | None = None, *, title: str, content: str = "", pod: str | None = None,
                      machine_id: str | None = None, idempotency_key: str | None = None) -> MessageToHostSent:
         """Write from a workspace to the host of a machine it uses, like the console's message to a host (POST
         /workspaces/{workspace}/host-messages, 201). Name the machine with `pod` (the pod_name of a pod of the
@@ -4388,6 +4500,7 @@ class Meshive(_BaseClient):
         name. A machine the workspace doesn't use and has no conversation with is refused (400 'Host Not
         Reachable'); a pod that isn't placed on a machine yet is a ConflictError ('Pod Not Placed'). Replies show in
         get_workspace(...).host_messages."""
+        workspace = self._workspace_or_default(workspace)
         body = _write.message_to_host_body(title=title, content=content, pod=pod, machine_id=machine_id)
         try:
             data = self._send("POST", f"/workspaces/{_path_segment(workspace, 'workspace')}/host-messages",
@@ -4396,11 +4509,12 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "messages to hosts") from None
         return MessageToHostSent.from_dict(data)
 
-    def mark_workspace_messages_read(self, workspace: str, message_ids: int | Iterable[int], *,
+    def mark_workspace_messages_read(self, workspace: str | None, message_ids: int | Iterable[int], *,
                                      idempotency_key: str | None = None) -> WorkspaceMessagesRead:
         """Mark messages hosts sent to a workspace read (POST /workspaces/{workspace}/host-messages/read); the ids are
         WorkspaceDetail.host_messages ids with direction "in". An id that isn't such a message of this workspace is a
         NotFoundError ('Message Not Found') and nothing is marked."""
+        workspace = self._workspace_or_default(workspace)
         body = _write.message_ids_body(message_ids)
         try:
             data = self._send("POST", f"/workspaces/{_path_segment(workspace, 'workspace')}/host-messages/read",
@@ -4455,29 +4569,30 @@ class Meshive(_BaseClient):
 
     # --- Logs (read scope) -----------------------------------------------------------
 
-    def get_pod_logs(self, pod_name: str, workspace: str, *, tail: int = 200, container: str | None = None,
+    def get_pod_logs(self, pod_name: str, workspace: str | None = None, *, tail: int = 200, container: str | None = None,
                      wait: float | None = None) -> Logs:
         """The last tail lines of a pod's log. If the buffer is empty, the server wakes the log watcher and waits up to wait seconds (default 8)."""
+        workspace = self._workspace_or_default(workspace)
         params = _write.logs_params(tail=tail, wait=wait, container=container)
         params["workspace"] = _query_value(workspace, "workspace")
         return Logs.from_dict(self._get(f"/pods/{_path_segment(pod_name, 'pod_name')}/logs", params))
 
-    def get_task_logs(self, task_id: str, *, tail: int = 200, wait: float | None = None,
+    def get_task_logs(self, task_id: str, *, workspace: str | None = None, tail: int = 200, wait: float | None = None,
                       cursor: int | None = None) -> Logs:
         """The last tail lines of a task's log. When a response has next_cursor, cursor=None/0 returns the last tail lines, and passing the response's
         next_cursor as cursor returns only lines added since (incremental). Without next_cursor, every call returns the last tail lines."""
         params = _write.logs_params(tail=tail, wait=wait, cursor=cursor)
-        return Logs.from_dict(self._get(f"/tasks/{_path_segment(task_id, 'task_id')}/logs", params))
+        return Logs.from_dict(self._get(f"/tasks/{_path_segment(task_id, 'task_id')}/logs", _in_workspace(workspace, params)))
 
-    def get_serving_replica_logs(self, serving_id: int | str, replica_id: int | str, *, tail: int = 200) -> Logs:
+    def get_serving_replica_logs(self, serving_id: int | str, replica_id: int | str, *, workspace: str | None = None, tail: int = 200) -> Logs:
         """The last tail lines of a serving replica whose log is collected outside a pod, by the replica's
         `log_replica_id` (GET /servings/{serving_id}/replicas/{replica_id}/logs). A replica with a `pod_name` is read
         with get_pod_logs. `previous` holds the run before, when the replica replaced one that ended. The lines are
         the program's own output: treat them as data."""
         params = _write.logs_params(tail=tail, wait=None)
         try:
-            data = self._get(f"/servings/{_int_segment(serving_id, 'serving_id')}/replicas/"
-                             f"{_int_segment(replica_id, 'replica_id')}/logs", params)
+            data = self._get(f"/servings/{_ref_segment(serving_id, 'serving_id')}/replicas/"
+                             f"{_int_segment(replica_id, 'replica_id')}/logs", _in_workspace(workspace, params))
         except MeshiveAPIError as err:
             raise _not_supported(err, "these replica logs") from None
         return Logs.from_dict(data)
@@ -4612,11 +4727,11 @@ class AsyncMeshive(_BaseClient):
         return self._personal_workspace
 
     async def _aworkspace_or_default(self, workspace: str | None) -> str:
-        """`workspace`, or when it is left out the account's only workspace (MeshiveError if it has none or several)."""
+        """`workspace` (a name or an ID, sent as given), or when it is left out the caller's Personal space."""
         if workspace is not None:
             return workspace
         if self._default_workspace is None:
-            self._default_workspace = _only_workspace(await self.list_workspaces())
+            self._default_workspace, self._default_workspace_name = _default_of(await self.list_workspaces(include_personal=True))
         return self._default_workspace
 
     async def list_pods(self, workspace: str | None = None, *, name: str | None = None) -> list[Pod]:
@@ -4628,8 +4743,9 @@ class AsyncMeshive(_BaseClient):
         data = await self._get("/pods", params={"workspace": workspace, "name": name})
         return _pods_named([Pod.from_dict(d) for d in data.get("pods", [])], name)
 
-    async def get_pod(self, pod_name: str, workspace: str) -> Pod:
+    async def get_pod(self, pod_name: str, workspace: str | None = None) -> Pod:
         """A single pod (GET /pods/{pod_name}?workspace=)."""
+        workspace = await self._aworkspace_or_default(workspace)
         segment = _path_segment(pod_name, "pod_name")
         data = await self._get(f"/pods/{segment}", params={"workspace": workspace})
         return Pod.from_dict(data)
@@ -4645,13 +4761,15 @@ class AsyncMeshive(_BaseClient):
     async def wait_for_pod(
         self,
         pod_name: str,
-        workspace: str,
+        workspace: str | None = None,
         *,
         until: str | Iterable[str] = "running",
         timeout: float = 600.0,
         interval: float = 5.0,
     ) -> Pod:
         """Poll until the pod reaches the `until` state (same rules as the sync wait_for_pod)."""
+        if workspace is None:
+            workspace = await self._aworkspace_or_default(None)
         return await self._wait_for_pod(pod_name, workspace, until=until, timeout=timeout, interval=interval)
 
     async def _wait_for_pod(self, pod_name: str, workspace: str, *, until: str | Iterable[str], timeout: float,
@@ -4686,7 +4804,7 @@ class AsyncMeshive(_BaseClient):
     async def wait_for_new_pod(
         self,
         name: str,
-        workspace: str,
+        workspace: str | None = None,
         *,
         until: str | Iterable[str] = "running",
         timeout: float = 600.0,
@@ -4698,6 +4816,8 @@ class AsyncMeshive(_BaseClient):
         """Wait for a pod just created with `create_pod(name, ...)` to appear and reach `until` (same rules as the
         sync wait_for_new_pod, including `transaction_id` to report a failed creation right away, `port_locks`
         to check the new pod's locked ports and `pod_name` to find it by create_pod's `pod_name`)."""
+        if workspace is None:
+            workspace = await self._aworkspace_or_default(None)
         if not name:
             raise ValueError("name is required")  # an empty name would match system pods, which have no label
         watch = _CreationWatch(name, transaction_id, _wait_targets(until)[0])
@@ -4729,8 +4849,9 @@ class AsyncMeshive(_BaseClient):
 
     # --- Read surface (same rules as the sync client) ---------------------------
 
-    async def get_workspace(self, workspace: str) -> WorkspaceDetail:
+    async def get_workspace(self, workspace: str | None = None) -> WorkspaceDetail:
         """Workspace details (GET /workspaces/{namespace})."""
+        workspace = await self._aworkspace_or_default(workspace)
         return WorkspaceDetail.from_dict(
             await self._get(f"/workspaces/{_path_segment(workspace, 'workspace')}"))
 
@@ -4752,8 +4873,9 @@ class AsyncMeshive(_BaseClient):
         data = await self._get("/transactions", params={"workspace": workspace})
         return [Transaction.from_dict(d) for d in data]
 
-    async def get_transaction(self, transaction_id: int | str, workspace: str) -> Transaction:
+    async def get_transaction(self, transaction_id: int | str, workspace: str | None = None) -> Transaction:
         """One pod operation by id (GET /transactions/{transaction_id}?workspace=). Same contract as the sync client."""
+        workspace = await self._aworkspace_or_default(workspace)
         segment = _int_segment(transaction_id, "transaction_id")
         try:
             data = await self._get(f"/transactions/{segment}",
@@ -4773,9 +4895,10 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "storage operations") from None
         return [StorageTransaction.from_dict(d) for d in data or [] if isinstance(d, dict)]
 
-    async def get_storage_transaction(self, transaction_id: int | str, workspace: str) -> StorageTransaction:
+    async def get_storage_transaction(self, transaction_id: int | str, workspace: str | None = None) -> StorageTransaction:
         """One storage operation by id (GET /storage-transactions/{transaction_id}?workspace=). Same contract as the
         sync client."""
+        workspace = await self._aworkspace_or_default(workspace)
         segment = _int_segment(transaction_id, "transaction_id")
         try:
             data = await self._get(f"/storage-transactions/{segment}",
@@ -4784,14 +4907,16 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "storage operations") from None
         return StorageTransaction.from_dict(data)
 
-    async def get_storage(self, storage_name: str, workspace: str) -> Storage:
+    async def get_storage(self, storage_name: str, workspace: str | None = None) -> Storage:
         """A single storage (GET /storages/{storage_name}?workspace=)."""
+        workspace = await self._aworkspace_or_default(workspace)
         segment = _path_segment(storage_name, "storage_name")
         data = await self._get(f"/storages/{segment}", params={"workspace": workspace})
         return Storage.from_dict(data)
 
-    async def get_pod_metrics(self, pod_name: str, workspace: str) -> PodMetrics:
+    async def get_pod_metrics(self, pod_name: str, workspace: str | None = None) -> PodMetrics:
         """Pod resource usage (GET /pods/{pod_name}/metrics?workspace=)."""
+        workspace = await self._aworkspace_or_default(workspace)
         segment = _path_segment(pod_name, "pod_name")
         data = await self._get(f"/pods/{segment}/metrics", params={"workspace": workspace})
         return PodMetrics.from_dict(data)
@@ -4865,10 +4990,10 @@ class AsyncMeshive(_BaseClient):
     async def get_template(self, template_id: int | str, workspace: str | None = None) -> Template:
         """A single template (GET /templates/{template_id}). Pass workspace along for custom templates."""
         params = {"workspace": workspace} if workspace else None
-        segment = _int_segment(template_id, "template_id")
+        segment = _ref_segment(template_id, "template_id")
         return Template.from_dict(await self._get(f"/templates/{segment}", params=params))
 
-    async def inspect_image(self, image: str, *, workspace: str | None = None, registry_login_id: int | None = None,
+    async def inspect_image(self, image: str, *, workspace: str | None = None, registry_login_id: int | str | None = None,
                             platform: str = "linux/amd64") -> ImageConfig:
         """Read what a container image declares (POST /images/inspect?workspace=). Creates nothing. Same contract as
         the sync client."""
@@ -4884,7 +5009,7 @@ class AsyncMeshive(_BaseClient):
     async def create_template(self, name: str, image: str, *, workspace: str | None = None, description: str = "", command: str = "",
                               envs: Iterable[Any] | None = None, ports: Iterable[Any] | None = None,
                               volume_mounts: Iterable[Any] | None = None, semantic_paths: Iterable[Any] | None = None,
-                              registry_login_id: int | None = None, lock_public_ports: bool = True,
+                              registry_login_id: int | str | None = None, lock_public_ports: bool = True,
                               idempotency_key: str | None = None) -> TemplateSaved:
         """Create a custom pod template in a workspace (POST /templates?workspace=). Same contract as the sync
         client."""
@@ -4902,7 +5027,7 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "template editing") from None
         return TemplateSaved.from_dict(data)
 
-    async def update_template(self, template_id: int | str, workspace: str, *, name: str | None = None,
+    async def update_template(self, template_id: int | str, workspace: str | None = None, *, name: str | None = None,
                               description: str | None = None, command: str | None = None,
                               envs: Iterable[Any] | None = None, ports: Iterable[Any] | None = None,
                               volume_mounts: Iterable[Any] | None = None, semantic_paths: Iterable[Any] | None = None,
@@ -4910,6 +5035,7 @@ class AsyncMeshive(_BaseClient):
                               idempotency_key: str | None = None) -> TemplateSaved:
         """Change a custom template of a workspace (PATCH /templates/{template_id}?workspace=). Same contract as the
         sync client."""
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.template_body(name=name, description=description, command=command, envs=envs, ports=ports,
                                     volume_mounts=volume_mounts, semantic_paths=semantic_paths,
                                     registry_login_id=registry_login_id, lock_public_ports=lock_public_ports)
@@ -4917,7 +5043,7 @@ class AsyncMeshive(_BaseClient):
             raise ValueError("pass at least one change (name, description, command, envs, ports, volume_mounts, "
                              "semantic_paths or registry_login_id)")
         await self._check_template_locks(body, "template_update")
-        segment = _int_segment(template_id, "template_id")
+        segment = _ref_segment(template_id, "template_id")
         try:
             data = await self._send("PATCH", f"/templates/{segment}",
                                     params={"workspace": _query_value(workspace, "workspace")}, json=body,
@@ -4926,11 +5052,12 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "template editing") from None
         return TemplateSaved.from_dict(data)
 
-    async def delete_template(self, template_id: int | str, workspace: str, *,
+    async def delete_template(self, template_id: int | str, workspace: str | None = None, *,
                               idempotency_key: str | None = None) -> ResourceAction:
         """Delete a custom template of a workspace (DELETE /templates/{template_id}?workspace=). Same contract as the
         sync client."""
-        segment = _int_segment(template_id, "template_id")
+        workspace = await self._aworkspace_or_default(workspace)
+        segment = _ref_segment(template_id, "template_id")
         try:
             data = await self._send("DELETE", f"/templates/{segment}",
                                     params={"workspace": _query_value(workspace, "workspace")},
@@ -4953,9 +5080,10 @@ class AsyncMeshive(_BaseClient):
         if not _locks_supported(capabilities):
             raise _lock_unsupported(action)
 
-    async def list_model_sets(self, workspace: str, template_id: int | str) -> ModelSetList:
+    async def list_model_sets(self, workspace: str | None, template_id: int | str) -> ModelSetList:
         """The model sets a template can start with (GET /model-sets?workspace=&templateId=). Same contract as the sync client."""
-        params = {"workspace": _query_value(workspace, "workspace"), "templateId": _int_segment(template_id, "template_id")}
+        workspace = await self._aworkspace_or_default(workspace)
+        params = {"workspace": _query_value(workspace, "workspace"), "templateId": _ref_segment(template_id, "template_id")}
         try:
             data = await self._get("/model-sets", params=params)
         except MeshiveAPIError as err:
@@ -4968,10 +5096,10 @@ class AsyncMeshive(_BaseClient):
         data = await self._get("/servings", params={"workspace": workspace})
         return [Serving.from_dict(d) for d in data]
 
-    async def get_serving(self, serving_id: int | str) -> Serving:
+    async def get_serving(self, serving_id: int | str, *, workspace: str | None = None) -> Serving:
         """A single serving deployment (GET /servings/{serving_id})."""
-        segment = _int_segment(serving_id, "serving_id")
-        return Serving.from_dict(await self._get(f"/servings/{segment}"))
+        segment = _ref_segment(serving_id, "serving_id")
+        return Serving.from_dict(await self._get(f"/servings/{segment}", params=_in_workspace(workspace)))
 
     async def list_tasks(self, workspace: str | None = None, *, status: str | Iterable[str] | None = None,
                          limit: int = 50, offset: int = 0) -> list[Task]:
@@ -4980,13 +5108,14 @@ class AsyncMeshive(_BaseClient):
         data = await self._get("/tasks", params=_tasks_params(workspace, status, limit, offset))
         return [Task.from_dict(d) for d in data]
 
-    async def get_task(self, task_id: str) -> Task:
+    async def get_task(self, task_id: str, *, workspace: str | None = None) -> Task:
         """A single task with how it was submitted (script, args, env with secret values masked, input assets) and
         the split of its hourly price (GET /tasks/{task_id})."""
-        return Task.from_dict(await self._get(f"/tasks/{_path_segment(task_id, 'task_id')}"))
+        return Task.from_dict(await self._get(f"/tasks/{_path_segment(task_id, 'task_id')}", params=_in_workspace(workspace)))
 
-    async def get_task_counts(self, workspace: str) -> TaskCounts:
+    async def get_task_counts(self, workspace: str | None = None) -> TaskCounts:
         """A workspace's tasks per status (GET /tasks/counts?workspace=); deleted tasks aren't counted."""
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             data = await self._get("/tasks/counts", params={"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
@@ -5013,46 +5142,47 @@ class AsyncMeshive(_BaseClient):
                                                                 collection, include_catalog, pod))
         return AssetPage.from_dict(data, namespace_name=workspace)
 
-    async def get_asset(self, asset_id: str) -> Asset:
+    async def get_asset(self, asset_id: str, *, workspace: str | None = None) -> Asset:
         """Asset details — including the file list and where it's in use (GET /assets/{asset_id})."""
-        return Asset.from_dict(await self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}"))
+        return Asset.from_dict(await self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}", params=_in_workspace(workspace)))
 
-    async def get_asset_storage(self, workspace: str) -> AssetStorage:
+    async def get_asset_storage(self, workspace: str | None = None) -> AssetStorage:
         """Managed asset storage amount / estimated monthly cost / credit block state (GET /assets/storage-summary?workspace=)."""
+        workspace = await self._aworkspace_or_default(workspace)
         data = await self._get("/assets/storage-summary", params={"workspace": workspace})
         return AssetStorage.from_dict(data)
 
     # --- Downloads (read scope) ------------------------------------------------------
 
     async def asset_download_urls(self, asset_id: str, *,
-                                  paths: str | Iterable[str] | None = None) -> AssetDownload:
+                                  workspace: str | None = None, paths: str | Iterable[str] | None = None) -> AssetDownload:
         """Presigned GET URLs per asset file (GET /assets/{asset_id}/download-urls?path=)."""
         try:
             data = await self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}/download-urls",
-                                   params=_paths_param(paths))
+                                   params=_in_workspace(workspace, _paths_param(paths)))
         except MeshiveAPIError as err:
             raise _not_supported(err, "asset downloads") from None
         return AssetDownload.from_dict(data, asset_id=asset_id)
 
     async def download_asset(self, asset_id: str, dest: str | os.PathLike[str], *,
-                             paths: str | Iterable[str] | None = None) -> list[Path]:
+                             workspace: str | None = None, paths: str | Iterable[str] | None = None) -> list[Path]:
         """Download asset files under `dest`, keeping their relative paths, and return the written paths."""
-        download = await self.asset_download_urls(asset_id, paths=paths)
+        download = await self.asset_download_urls(asset_id, paths=paths, workspace=workspace)
         if not download.complete:
             raise _incomplete(download)
         return [await self._save(f, dest) for f in download.files]
 
-    async def task_outputs(self, task_id: str) -> TaskOutputs:
+    async def task_outputs(self, task_id: str, *, workspace: str | None = None) -> TaskOutputs:
         """Task output files and presigned URLs (GET /tasks/{task_id}/outputs)."""
         try:
-            data = await self._get(f"/tasks/{_path_segment(task_id, 'task_id')}/outputs")
+            data = await self._get(f"/tasks/{_path_segment(task_id, 'task_id')}/outputs", params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "task outputs") from None
         return TaskOutputs.from_dict(data, task_id=task_id)
 
-    async def download_task_outputs(self, task_id: str, dest: str | os.PathLike[str]) -> list[Path]:
+    async def download_task_outputs(self, task_id: str, dest: str | os.PathLike[str], *, workspace: str | None = None) -> list[Path]:
         """Download task outputs under `dest` and return the written paths."""
-        return [await self._save(f, dest) for f in (await self.task_outputs(task_id)).files]
+        return [await self._save(f, dest) for f in (await self.task_outputs(task_id, workspace=workspace)).files]
 
     async def _save(self, file: DownloadFile, dest: str | os.PathLike[str]) -> Path:
         # Presigned URLs are sent without the auth header — the Meshive key never goes to storage.
@@ -5137,7 +5267,7 @@ class AsyncMeshive(_BaseClient):
 
     # --- Writes: pods (write scope) ---------------------------------------------------
 
-    async def estimate_pod(self, name: str, template_id: int, *, workspace: str | None = None, gpu_model: str | None = None,
+    async def estimate_pod(self, name: str, template_id: int | str, *, workspace: str | None = None, gpu_model: str | None = None,
                      gpu_count: int = 1, gpu_vram_gb: int | None = None, rental_type: str = "demand",
                      vcpu: int | None = None, ram_gb: int | None = None,
                      volumes: Any = None, env: dict[str, str] | None = None, secret_keys: Iterable[str] | None = None,
@@ -5147,7 +5277,7 @@ class AsyncMeshive(_BaseClient):
                      harvest_destination: Any = None, local_volumes: Any = None,
                      cpu_line: str | None = None, template_ports: Any = None,
                      model_set: str | None = None, watched_template_folders: Any = None,
-                     hf_token_id: int | None = None, lock_public_ports: bool = True) -> PodEstimate:
+                     hf_token_id: int | str | None = None, lock_public_ports: bool = True) -> PodEstimate:
         """Pod estimate — creates nothing (read scope is enough). Same arguments as create_pod; the price includes any
         new local_volumes (breakdown "local_storage"), and `model_set` describes the model set when one is given.
         `port_locks` lists the lock each public port would get, and a lock the server can't give is refused here
@@ -5173,7 +5303,7 @@ class AsyncMeshive(_BaseClient):
         estimate.port_locks = locks
         return estimate
 
-    async def create_pod(self, name: str, template_id: int, *, workspace: str | None = None, gpu_model: str | None = None,
+    async def create_pod(self, name: str, template_id: int | str, *, workspace: str | None = None, gpu_model: str | None = None,
                    gpu_count: int = 1, gpu_vram_gb: int | None = None, rental_type: str = "demand",
                    vcpu: int | None = None, ram_gb: int | None = None,
                    volumes: Any = None, env: dict[str, str] | None = None, secret_keys: Iterable[str] | None = None,
@@ -5183,7 +5313,7 @@ class AsyncMeshive(_BaseClient):
                    harvest_destination: Any = None, idempotency_key: str | None = None, local_volumes: Any = None,
                    cpu_line: str | None = None, template_ports: Any = None,
                    model_set: str | None = None, watched_template_folders: Any = None,
-                   hf_token_id: int | None = None, lock_public_ports: bool = True) -> PodCreated:
+                   hf_token_id: int | str | None = None, lock_public_ports: bool = True) -> PodCreated:
         """Create a pod (202 accepted). It is billed hourly — check the price with estimate_pod first;
         max_price_per_hour caps the final hourly compute price. Placement above it can fail asynchronously.
         Storage (including the automatic PV) and asset storage charges are separate and not covered by the cap.
@@ -5251,13 +5381,14 @@ class AsyncMeshive(_BaseClient):
         created.port_locks = locks
         return created
 
-    async def stop_pod(self, pod_name: str, workspace: str, *, idempotency_key: str | None = None) -> ResourceAction:
+    async def stop_pod(self, pod_name: str, workspace: str | None = None, *, idempotency_key: str | None = None) -> ResourceAction:
         """Stop a pod (replicas=0). Pod billing stops; storage billing continues."""
+        workspace = await self._aworkspace_or_default(workspace)
         data = await self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/stop",
                              params={"workspace": _query_value(workspace, "workspace")}, idempotency_key=idempotency_key)
         return ResourceAction.from_dict(data, resource="pod")
 
-    async def start_pod(self, pod_name: str, workspace: str, *, placement: str | None = None,
+    async def start_pod(self, pod_name: str, workspace: str | None = None, *, placement: str | None = None,
                   allow_data_loss: bool = False, idempotency_key: str | None = None) -> ResourceAction:
         """Start a stopped pod. placement: same_node (its original node) | any_node (any node with capacity) |
         wait_same_node / wait_any_node (the pod waits until capacity frees up, then starts). The server decides which
@@ -5268,26 +5399,29 @@ class AsyncMeshive(_BaseClient):
         Moving to another node (any_node, wait_any_node) permanently deletes any scratch disk the pod has;
         allow_data_loss=True is a separate data-loss consent for this pod/move request. Without it such a start is
         refused with ConflictError 'Data Loss Consent Required', whose raw["detail"]["placement"] names the placement."""
+        workspace = await self._aworkspace_or_default(workspace)
         data = await self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/start",
                              params=_write.start_pod_params(_query_value(workspace, "workspace"), placement, allow_data_loss),
                              idempotency_key=idempotency_key)
         return ResourceAction.from_dict(data, resource="pod")
 
-    async def restart_pod(self, pod_name: str, workspace: str, *, idempotency_key: str | None = None) -> ResourceAction:
+    async def restart_pod(self, pod_name: str, workspace: str | None = None, *, idempotency_key: str | None = None) -> ResourceAction:
+        workspace = await self._aworkspace_or_default(workspace)
         data = await self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/restart",
                              params={"workspace": _query_value(workspace, "workspace")}, idempotency_key=idempotency_key)
         return ResourceAction.from_dict(data, resource="pod")
 
-    async def delete_pod(self, pod_name: str, workspace: str, *, delete_local_storages: Iterable[str] | None = None,
+    async def delete_pod(self, pod_name: str, workspace: str | None = None, *, delete_local_storages: Iterable[str] | None = None,
                    idempotency_key: str | None = None) -> ResourceAction:
         """Delete a pod. Local (hostPath) storage is deleted along with it only if its pv_name is listed in delete_local_storages."""
+        workspace = await self._aworkspace_or_default(workspace)
         data = await self._send("DELETE", f"/pods/{_path_segment(pod_name, 'pod_name')}",
                              params=_write.delete_pod_params(_query_value(workspace, "workspace"), delete_local_storages),
                              idempotency_key=idempotency_key)
         return ResourceAction.from_dict(data, resource="pod")
 
-    async def estimate_pod_update(self, pod_name: str, workspace: str, *, name: str | None = None,
-                                  template_id: int | None = None, rental_type: str | None = None, gpu_model: str | None = None,
+    async def estimate_pod_update(self, pod_name: str, workspace: str | None = None, *, name: str | None = None,
+                                  template_id: int | str | None = None, rental_type: str | None = None, gpu_model: str | None = None,
                                   gpu_vram_gb: int | None = None, gpu_count: int | None = None, vcpu: int | None = None,
                                   ram_gb: int | None = None, cpu_line: str | None = None, env: dict[str, str] | None = None,
                                   secret_keys: Iterable[str] | None = None, remove_env: Iterable[str] | None = None,
@@ -5300,6 +5434,7 @@ class AsyncMeshive(_BaseClient):
                                   remove_input_assets: Iterable[int] | None = None,
                                   lock_public_ports: bool = True) -> PodUpdateEstimate:
         """What update_pod would change and cost (POST /pods/{pod}/estimate). Same contract as the sync client."""
+        workspace = await self._aworkspace_or_default(workspace)
         params = {"workspace": _query_value(workspace, "workspace")}
         body = _write.pod_update_body(
             name=name, template_id=template_id, rental_type=rental_type, gpu_model=gpu_model, gpu_vram_gb=gpu_vram_gb,
@@ -5321,8 +5456,8 @@ class AsyncMeshive(_BaseClient):
         estimate.port_locks = locks
         return estimate
 
-    async def update_pod(self, pod_name: str, workspace: str, *, name: str | None = None,
-                         template_id: int | None = None, rental_type: str | None = None, gpu_model: str | None = None,
+    async def update_pod(self, pod_name: str, workspace: str | None = None, *, name: str | None = None,
+                         template_id: int | str | None = None, rental_type: str | None = None, gpu_model: str | None = None,
                          gpu_vram_gb: int | None = None, gpu_count: int | None = None, vcpu: int | None = None,
                          ram_gb: int | None = None, cpu_line: str | None = None, env: dict[str, str] | None = None,
                          secret_keys: Iterable[str] | None = None, remove_env: Iterable[str] | None = None,
@@ -5336,6 +5471,7 @@ class AsyncMeshive(_BaseClient):
         """Change a pod (PATCH /pods/{pod}, 202). Same contract as the sync client: a port the call newly makes
         public is locked unless lock_public_ports=False or its item says otherwise, and a port that is public
         already keeps its lock."""
+        workspace = await self._aworkspace_or_default(workspace)
         params = {"workspace": _query_value(workspace, "workspace")}
         body = _write.pod_update_body(
             name=name, template_id=template_id, rental_type=rental_type, gpu_model=gpu_model, gpu_vram_gb=gpu_vram_gb,
@@ -5359,7 +5495,7 @@ class AsyncMeshive(_BaseClient):
 
     # --- Port locks and access keys ------------------------------------------------------
 
-    async def _pod_port_locks(self, body: dict[str, Any], template_id: int | None, workspace: str, lock: bool,
+    async def _pod_port_locks(self, body: dict[str, Any], template_id: int | str | None, workspace: str, lock: bool,
                               action: str, pod_name: str | None = None) -> dict[int, bool]:
         """Finish a pod body's port locks and make sure the server will keep them (see the sync client)."""
         public_now: set[int] = set()
@@ -5382,10 +5518,11 @@ class AsyncMeshive(_BaseClient):
                 raise _lock_unsupported(action)
         return locks
 
-    async def set_port_lock(self, pod_name: str, workspace: str, port: int, locked: bool, *,
+    async def set_port_lock(self, pod_name: str, workspace: str | None, port: int, locked: bool, *,
                             idempotency_key: str | None = None) -> PortLock:
         """Lock (True) or unlock (False) one public port of a pod, without restarting it. Same contract as the sync
         client."""
+        workspace = await self._aworkspace_or_default(workspace)
         path = f"/pods/{_path_segment(pod_name, 'pod_name')}/ports/{_write.port_segment(port)}/lock"
         try:
             data = await self._send("PATCH", path, params={"workspace": _query_value(workspace, "workspace")},
@@ -5394,11 +5531,13 @@ class AsyncMeshive(_BaseClient):
             raise _port_route_error(err) from None
         return PortLock.from_dict(data)
 
-    async def wait_for_port_lock(self, pod_name: str, workspace: str, port: int, *, timeout: float = 60.0,
+    async def wait_for_port_lock(self, pod_name: str, workspace: str | None, port: int, *, timeout: float = 60.0,
                                  interval: float = 1.0) -> PodEndpoint:
         """Wait until the lock choice of one public port is in effect. Same contract as the sync client: it returns
         the endpoint once `lock_state` is "locked" or "unlocked", and raises WaitTimeoutError after `timeout`
         seconds."""
+        if workspace is None:
+            workspace = await self._aworkspace_or_default(None)
         number = int(_write.port_segment(port))
         deadline = time.monotonic() + timeout
         while True:
@@ -5408,10 +5547,11 @@ class AsyncMeshive(_BaseClient):
             _port_lock_wait_expired(deadline, pod_name, number, endpoint)
             await asyncio.sleep(min(interval, max(deadline - time.monotonic(), 0.0)))
 
-    async def set_port_preflight(self, pod_name: str, workspace: str, port: int, allow: bool, *,
+    async def set_port_preflight(self, pod_name: str, workspace: str | None, port: int, allow: bool, *,
                                  idempotency_key: str | None = None) -> PortPreflight:
         """Let CORS preflight requests to a locked public port reach the app without a key, or not. Same contract
         as the sync client."""
+        workspace = await self._aworkspace_or_default(workspace)
         path = f"/pods/{_path_segment(pod_name, 'pod_name')}/ports/{_write.port_segment(port)}/preflight"
         try:
             data = await self._send("PATCH", path, params={"workspace": _query_value(workspace, "workspace")},
@@ -5420,10 +5560,11 @@ class AsyncMeshive(_BaseClient):
             raise _port_route_error(err, _PREFLIGHT_FEATURE) from None
         return PortPreflight.from_dict(data)
 
-    async def revoke_browser_sessions(self, pod_name: str, workspace: str, *,
+    async def revoke_browser_sessions(self, pod_name: str, workspace: str | None = None, *,
                                       idempotency_key: str | None = None) -> BrowserSessionsRevoked:
         """Sign out every browser session on the pod's locked ports; access keys and open connections are not
         affected. Same contract as the sync client."""
+        workspace = await self._aworkspace_or_default(workspace)
         path = f"/pods/{_path_segment(pod_name, 'pod_name')}/browser-sessions/revoke"
         try:
             data = await self._send("POST", path, params={"workspace": _query_value(workspace, "workspace")},
@@ -5432,10 +5573,11 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, _SESSIONS_FEATURE) from None
         return BrowserSessionsRevoked.from_dict(data if isinstance(data, dict) else {})
 
-    async def revoke_workspace_browser_sessions(self, workspace: str, *,
+    async def revoke_workspace_browser_sessions(self, workspace: str | None = None, *,
                                                 idempotency_key: str | None = None) -> BrowserSessionsRevoked:
         """Sign out every browser session on the locked ports of every pod in the workspace. Same contract as the
         sync client."""
+        workspace = await self._aworkspace_or_default(workspace)
         path = f"/workspaces/{_path_segment(workspace, 'workspace')}/browser-sessions/revoke"
         try:
             data = await self._send("POST", path, idempotency_key=idempotency_key)
@@ -5443,9 +5585,10 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, _WORKSPACE_SESSIONS_FEATURE) from None
         return BrowserSessionsRevoked.from_dict(data if isinstance(data, dict) else {})
 
-    async def list_access_keys(self, pod_name: str, workspace: str, port: int) -> list[AccessKey]:
+    async def list_access_keys(self, pod_name: str, workspace: str | None, port: int) -> list[AccessKey]:
         """The access keys of one port, expired ones included for 30 days (never their values). Same contract as the
         sync client."""
+        workspace = await self._aworkspace_or_default(workspace)
         path = f"/pods/{_path_segment(pod_name, 'pod_name')}/ports/{_write.port_segment(port)}/keys"
         try:
             data = await self._get(path, params={"workspace": _query_value(workspace, "workspace")})
@@ -5453,10 +5596,11 @@ class AsyncMeshive(_BaseClient):
             raise _port_route_error(err) from None
         return [AccessKey.from_dict(d) for d in data.get("keys") or [] if isinstance(d, dict)]
 
-    async def create_access_key(self, pod_name: str, workspace: str, port: int, name: str, *,
+    async def create_access_key(self, pod_name: str, workspace: str | None, port: int, name: str, *,
                                 expires_in_days: int = 90) -> AccessKeyCreated:
         """Create an access key for a locked port; `access_key` on the result is its value, returned this once. Same
         contract as the sync client: not idempotent, and resent only when the server surely never started on it."""
+        workspace = await self._aworkspace_or_default(workspace)
         path = f"/pods/{_path_segment(pod_name, 'pod_name')}/ports/{_write.port_segment(port)}/keys"
         try:
             data = await self._send("POST", path, params={"workspace": _query_value(workspace, "workspace")},
@@ -5465,12 +5609,13 @@ class AsyncMeshive(_BaseClient):
             raise _port_route_error(err) from None
         return AccessKeyCreated.from_dict(data)
 
-    async def roll_access_key(self, pod_name: str, workspace: str, port: int, key_id: int | str, *,
+    async def roll_access_key(self, pod_name: str, workspace: str | None, port: int, key_id: int | str, *,
                               overlap_seconds: int = 3600) -> AccessKeyCreated:
         """Replace an access key's value; the old one keeps working for overlap_seconds. Same contract as the sync
         client: not idempotent, and resent only when the server surely never started on it."""
+        workspace = await self._aworkspace_or_default(workspace)
         path = (f"/pods/{_path_segment(pod_name, 'pod_name')}/ports/{_write.port_segment(port)}"
-                f"/keys/{_int_segment(key_id, 'key_id')}/roll")
+                f"/keys/{_ref_segment(key_id, 'key_id')}/roll")
         try:
             data = await self._send("POST", path, params={"workspace": _query_value(workspace, "workspace")},
                                     json=_write.access_key_roll_body(overlap_seconds), once=True)
@@ -5478,10 +5623,11 @@ class AsyncMeshive(_BaseClient):
             raise _port_route_error(err) from None
         return AccessKeyCreated.from_dict(data)
 
-    async def revoke_access_key(self, pod_name: str, workspace: str, port: int, key_id: int | str, *,
+    async def revoke_access_key(self, pod_name: str, workspace: str | None, port: int, key_id: int | str, *,
                                 idempotency_key: str | None = None) -> ResourceAction:
         """Revoke an access key: its value stops working within seconds. Same contract as the sync client."""
-        key = _int_segment(key_id, "key_id")
+        workspace = await self._aworkspace_or_default(workspace)
+        key = _ref_segment(key_id, "key_id")
         path = f"/pods/{_path_segment(pod_name, 'pod_name')}/ports/{_write.port_segment(port)}/keys/{key}"
         namespace = _query_value(workspace, "workspace")
         try:
@@ -5530,17 +5676,19 @@ class AsyncMeshive(_BaseClient):
         return StorageCreated.from_dict(await self._send("POST", "/storages", params={"workspace": _query_value(workspace, "workspace")},
                                                     json=body, idempotency_key=idempotency_key))
 
-    async def delete_storage(self, storage_name: str, workspace: str, *, idempotency_key: str | None = None) -> ResourceAction:
+    async def delete_storage(self, storage_name: str, workspace: str | None = None, *, idempotency_key: str | None = None) -> ResourceAction:
         """Delete storage. If a user pod has it mounted: ConflictError('Storage In Use', raw.detail.linkedPods)."""
+        workspace = await self._aworkspace_or_default(workspace)
         data = await self._send("DELETE", f"/storages/{_path_segment(storage_name, 'storage_name')}",
                              params={"workspace": _query_value(workspace, "workspace")}, idempotency_key=idempotency_key)
         return ResourceAction.from_dict(data, resource="storage")
 
-    async def estimate_storage_update(self, pv_name: str, workspace: str, *, name: str | None = None,
+    async def estimate_storage_update(self, pv_name: str, workspace: str | None = None, *, name: str | None = None,
                                       size_gb: int | None = None, usage_warning: bool | None = None,
                                       usage_warning_threshold: float | None = None, size_mode: str | None = None,
                                       max_size_gb: Any = _write.UNSET) -> StorageUpdateEstimate:
         """What update_storage would change and cost (POST /storages/{pv}/estimate). Same contract as the sync client."""
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.storage_update_body(name=name, size_gb=size_gb, usage_warning=usage_warning,
                                           usage_warning_threshold=usage_warning_threshold, size_mode=size_mode,
                                           max_size_gb=max_size_gb)
@@ -5551,12 +5699,13 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "storage editing") from None
         return StorageUpdateEstimate.from_dict(data)
 
-    async def update_storage(self, pv_name: str, workspace: str, *, name: str | None = None,
+    async def update_storage(self, pv_name: str, workspace: str | None = None, *, name: str | None = None,
                              size_gb: int | None = None, usage_warning: bool | None = None,
                              usage_warning_threshold: float | None = None, size_mode: str | None = None,
                              max_size_gb: Any = _write.UNSET,
                              idempotency_key: str | None = None) -> StorageUpdated:
         """Change a storage (PATCH /storages/{pv}, 202). Same contract as the sync client."""
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.storage_update_body(name=name, size_gb=size_gb, usage_warning=usage_warning,
                                           usage_warning_threshold=usage_warning_threshold, size_mode=size_mode,
                                           max_size_gb=max_size_gb)
@@ -5568,8 +5717,9 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "storage editing") from None
         return StorageUpdated.from_dict(data)
 
-    async def get_storage_connection(self, pv_name: str, workspace: str) -> StorageConnection:
+    async def get_storage_connection(self, pv_name: str, workspace: str | None = None) -> StorageConnection:
         """A storage's SSH access status (GET /storages/{pv}/connect). Same contract as the sync client."""
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             data = await self._get(f"/storages/{_path_segment(pv_name, 'pv_name')}/connect",
                              params={"workspace": _query_value(workspace, "workspace")})
@@ -5577,9 +5727,10 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "storage SSH access") from None
         return StorageConnection.from_dict(data)
 
-    async def connect_storage(self, pv_name: str, workspace: str, *, wait: bool = True, timeout: float = 300.0,
+    async def connect_storage(self, pv_name: str, workspace: str | None = None, *, wait: bool = True, timeout: float = 300.0,
                         interval: float = 3.0, idempotency_key: str | None = None) -> StorageConnection:
         """Open a storage for SSH and SFTP and wait until it is ready. Same contract as the sync client."""
+        workspace = await self._aworkspace_or_default(workspace)
         deadline = time.monotonic() + timeout
         try:
             data = await self._send("POST", f"/storages/{_path_segment(pv_name, 'pv_name')}/connect",
@@ -5598,10 +5749,10 @@ class AsyncMeshive(_BaseClient):
 
     # --- Writes: serving -----------------------------------------------------------------
 
-    async def deploy_serving(self, model_registration_id: int, *, workspace: str | None = None, price_cap_per_hour: Any,
+    async def deploy_serving(self, model_registration_id: int | str, *, workspace: str | None = None, price_cap_per_hour: Any,
                        min_replicas: int = 1, max_replicas: int = 3, autoscale: bool = True,
                        max_context_tokens: int | None = None, share_idle_capacity: bool = False,
-                       output_bucket_id: int | None = None,
+                       output_bucket_id: int | str | None = None,
                        idempotency_key: str | None = None) -> ResourceAction:
         """Deploy a registered model (registration id — list_models / register_model) as a serving (201).
         Cost cap = price_cap_per_hour × max_replicas. With autoscale off a new serving starts at most 10 replicas
@@ -5618,9 +5769,9 @@ class AsyncMeshive(_BaseClient):
                              idempotency_key=idempotency_key)
         return ResourceAction.from_dict(data, resource="serving")
 
-    async def scale_serving(self, serving_id: int | str, *, min_replicas: int | None = None, max_replicas: int | None = None,
+    async def scale_serving(self, serving_id: int | str, *, workspace: str | None = None, min_replicas: int | None = None, max_replicas: int | None = None,
                       autoscale: bool | None = None, price_cap_per_hour: Any = None,
-                      output_bucket_id: int | None = None, managed_output: bool = False,
+                      output_bucket_id: int | str | None = None, managed_output: bool = False,
                       share_idle_capacity: bool | None = None,
                       idempotency_key: str | None = None) -> ResourceAction:
         """Change a serving's replica range, autoscale, per-replica price cap, output bucket or sharing; only what is
@@ -5632,23 +5783,24 @@ class AsyncMeshive(_BaseClient):
         body = _write.serving_scale_body(min_replicas=min_replicas, max_replicas=max_replicas, autoscale=autoscale,
                                          price_cap_per_hour=price_cap_per_hour, output_bucket_id=output_bucket_id,
                                          managed_output=managed_output, share_idle_capacity=share_idle_capacity)
-        data = await self._send("PATCH", f"/servings/{_int_segment(serving_id, 'serving_id')}/scale", json=body,
-                             idempotency_key=idempotency_key)
+        data = await self._send("PATCH", f"/servings/{_ref_segment(serving_id, 'serving_id')}/scale", json=body,
+                             idempotency_key=idempotency_key, params=_in_workspace(workspace))
         return ResourceAction.from_dict(data, resource="serving")
 
-    async def pause_serving(self, serving_id: int | str, *, paused: bool = True,
+    async def pause_serving(self, serving_id: int | str, *, workspace: str | None = None, paused: bool = True,
                       idempotency_key: str | None = None) -> ResourceAction:
         """paused=True pauses, False resumes."""
-        data = await self._send("PATCH", f"/servings/{_int_segment(serving_id, 'serving_id')}/pause",
-                             json={"paused": bool(paused)}, idempotency_key=idempotency_key)
+        data = await self._send("PATCH", f"/servings/{_ref_segment(serving_id, 'serving_id')}/pause",
+                             json={"paused": bool(paused)}, idempotency_key=idempotency_key, params=_in_workspace(workspace))
         return ResourceAction.from_dict(data, resource="serving")
 
-    async def delete_serving(self, serving_id: int | str, *, idempotency_key: str | None = None) -> ResourceAction:
-        data = await self._send("DELETE", f"/servings/{_int_segment(serving_id, 'serving_id')}", idempotency_key=idempotency_key)
+    async def delete_serving(self, serving_id: int | str, *, workspace: str | None = None, idempotency_key: str | None = None) -> ResourceAction:
+        data = await self._send("DELETE", f"/servings/{_ref_segment(serving_id, 'serving_id')}", idempotency_key=idempotency_key, params=_in_workspace(workspace))
         return ResourceAction.from_dict(data, resource="serving")
 
-    async def ssh_access(self, pod_name: str, workspace: str) -> SshAccess:
+    async def ssh_access(self, pod_name: str, workspace: str | None = None) -> SshAccess:
         """One-time SSH access (write scope, expires after a few minutes)."""
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             data = await self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/ssh",
                                     params={"workspace": _query_value(workspace, "workspace")})
@@ -5656,8 +5808,9 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "SSH access") from None
         return SshAccess.from_dict(data)
 
-    async def get_ssh_connection(self, pod_name: str, workspace: str) -> SshConnection:
+    async def get_ssh_connection(self, pod_name: str, workspace: str | None = None) -> SshConnection:
         """How to reach a pod with the account's own SSH key (see Meshive.get_ssh_connection)."""
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             data = await self._get(f"/pods/{_path_segment(pod_name, 'pod_name')}/ssh-access",
                                    params={"workspace": _query_value(workspace, "workspace")})
@@ -5687,7 +5840,7 @@ class AsyncMeshive(_BaseClient):
 
     async def delete_ssh_key(self, key_id: int | str, *, idempotency_key: str | None = None) -> ResourceAction:
         """Remove a public key from the account (write scope; see Meshive.delete_ssh_key)."""
-        key = _int_segment(key_id, "key_id")
+        key = _ref_segment(key_id, "key_id")
         try:
             data = await self._send("DELETE", f"/ssh-keys/{key}", idempotency_key=idempotency_key)
         except MeshiveAPIError as err:
@@ -5698,9 +5851,10 @@ class AsyncMeshive(_BaseClient):
 
     # --- Commands in a pod (write scope) ------------------------------------------------------------
 
-    async def run_command(self, pod_name: str, workspace: str, command: str, *, timeout: int = 20,
+    async def run_command(self, pod_name: str, workspace: str | None, command: str, *, timeout: int = 20,
                           background: bool = False) -> CommandResult:
         """Run `command` with `sh -c` in a running pod's main container (see Meshive.run_command)."""
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             data = await self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/exec",
                                     params={"workspace": _query_value(workspace, "workspace")},
@@ -5709,8 +5863,9 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "running commands in pods") from None
         return CommandResult.from_dict(data)
 
-    async def get_command_run(self, pod_name: str, workspace: str, run_id: str, *, tail: int = 100) -> CommandRun:
+    async def get_command_run(self, pod_name: str, workspace: str | None, run_id: str, *, tail: int = 100) -> CommandRun:
         """A background command's state, exit code and last lines of output (see Meshive.get_command_run)."""
+        workspace = await self._aworkspace_or_default(workspace)
         path = f"/pods/{_path_segment(pod_name, 'pod_name')}/exec/{_run_id_segment(run_id)}"
         try:
             data = await self._get(path, params={"workspace": _query_value(workspace, "workspace"), "tail": tail})
@@ -5720,9 +5875,10 @@ class AsyncMeshive(_BaseClient):
 
     # --- Uploads to Asset Hub (write scope) -----------------------------------------------------------
 
-    async def start_asset_upload(self, workspace: str, files: Iterable[dict[str, Any]], *, name: str | None = None,
+    async def start_asset_upload(self, workspace: str | None, files: Iterable[dict[str, Any]], *, name: str | None = None,
                                  asset_type: str | None = None, kind: str | None = None) -> UploadSession:
         """Start uploading files as a new asset (see Meshive.start_asset_upload)."""
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             data = await self._send("POST", "/assets/uploads",
                                     params={"workspace": _query_value(workspace, "workspace")},
@@ -5749,8 +5905,9 @@ class AsyncMeshive(_BaseClient):
 
     # --- Watched folders (harvest folders of a running Pod) ------------------------------------
 
-    async def get_watched_folders(self, pod_name: str, workspace: str) -> WatchedFolders:
+    async def get_watched_folders(self, pod_name: str, workspace: str | None = None) -> WatchedFolders:
         """A Pod's watched folders (GET /pods/{pod}/harvest?workspace=)."""
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             data = await self._get(f"/pods/{_path_segment(pod_name, 'pod_name')}/harvest",
                                    params={"workspace": workspace})
@@ -5758,10 +5915,11 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "watched folders") from None
         return WatchedFolders.from_dict(data)
 
-    async def set_watched_folders(self, pod_name: str, workspace: str, *, expected_version: int,
+    async def set_watched_folders(self, pod_name: str, workspace: str | None = None, *, expected_version: int,
                                   template: dict[str, Any] | None = None, user: Any = None,
                                   idempotency_key: str | None = None) -> WatchedFolders:
         """Replace all watched folders (applies without a restart). 409 on a version mismatch."""
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.watched_folders_body(expected_version, template, user)
         try:
             data = await self._send("PUT", f"/pods/{_path_segment(pod_name, 'pod_name')}/harvest",
@@ -5775,8 +5933,8 @@ class AsyncMeshive(_BaseClient):
 
     async def import_asset(self, target: str, *, workspace: str | None = None, name: str | None = None,
                            asset_type: str | None = None, revision: str | None = None,
-                           paths: str | Iterable[str] | None = None, hf_token_id: int | None = None,
-                           civitai_key_id: int | None = None, idempotency_key: str | None = None) -> AssetImported:
+                           paths: str | Iterable[str] | None = None, hf_token_id: int | str | None = None,
+                           civitai_key_id: int | str | None = None, idempotency_key: str | None = None) -> AssetImported:
         """Register an HF repo, CivitAI URL or direct link as a linked asset (201, ready immediately)."""
         workspace = await self._aworkspace_or_default(workspace)
         body = _write.asset_import_body(target, name=name, asset_type=asset_type, revision=revision, paths=paths,
@@ -5799,30 +5957,31 @@ class AsyncMeshive(_BaseClient):
 
     # --- Asset changes and deletion (write scope; admin or billing role) ------------------------------
 
-    async def update_asset(self, asset_id: str, *, name: str | None = None, asset_type: str | None = None,
+    async def update_asset(self, asset_id: str, *, workspace: str | None = None, name: str | None = None, asset_type: str | None = None,
                            idempotency_key: str | None = None) -> AssetUpdated:
         """Rename an asset or change its type (see Meshive.update_asset)."""
         body = _write.asset_update_body(name=name, asset_type=asset_type)
         try:
             data = await self._send("PATCH", f"/assets/{_path_segment(asset_id, 'asset_id')}", json=body,
-                                    idempotency_key=idempotency_key)
+                                    idempotency_key=idempotency_key, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "asset editing") from None
         return AssetUpdated.from_dict(data)
 
-    async def delete_asset(self, asset_id: str, *, idempotency_key: str | None = None) -> ResourceAction:
+    async def delete_asset(self, asset_id: str, *, workspace: str | None = None, idempotency_key: str | None = None) -> ResourceAction:
         """Delete a whole asset (see Meshive.delete_asset)."""
         try:
             data = await self._send("DELETE", f"/assets/{_path_segment(asset_id, 'asset_id')}",
-                                    idempotency_key=idempotency_key)
+                                    idempotency_key=idempotency_key, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "asset deletion") from None
         return ResourceAction.from_dict(data, resource="asset")
 
-    async def preview_asset_file_delete(self, workspace: str, *, file_ids: str | Iterable[str] | None = None,
+    async def preview_asset_file_delete(self, workspace: str | None = None, *, file_ids: str | Iterable[str] | None = None,
                                         asset_id: str | None = None,
                                         paths: str | Iterable[str] | None = None) -> AssetFileDeletePlan:
         """What delete_asset_files would delete — changes nothing (see Meshive.preview_asset_file_delete)."""
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.asset_file_delete_body(file_ids=file_ids, asset_id=asset_id, paths=paths)
         try:
             data = await self._send("POST", "/assets/files/delete/preflight",
@@ -5831,11 +5990,12 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "asset file deletion") from None
         return AssetFileDeletePlan.from_dict(data)
 
-    async def delete_asset_files(self, workspace: str, *, file_ids: str | Iterable[str] | None = None,
+    async def delete_asset_files(self, workspace: str | None = None, *, file_ids: str | Iterable[str] | None = None,
                                  asset_id: str | None = None, paths: str | Iterable[str] | None = None,
                                  expected_file_count: int | None = None,
                                  idempotency_key: str | None = None) -> AssetFilesDeleted:
         """Delete some files of assets (see Meshive.delete_asset_files)."""
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.asset_file_delete_body(file_ids=file_ids, asset_id=asset_id, paths=paths,
                                              expected_file_count=expected_file_count)
         try:
@@ -5859,10 +6019,11 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "bucket storage") from None
         return [StorageCredential.from_dict(d) for d in data or [] if isinstance(d, dict)]
 
-    async def browse_bucket(self, credential_id: int | str, workspace: str, *, prefix: str = "",
+    async def browse_bucket(self, credential_id: int | str, workspace: str | None = None, *, prefix: str = "",
                             continuation_token: str | None = None) -> BucketListing:
         """One folder level of a connected bucket (see Meshive.browse_bucket)."""
-        segment = _int_segment(credential_id, "credential_id")
+        workspace = await self._aworkspace_or_default(workspace)
+        segment = _ref_segment(credential_id, "credential_id")
         try:
             data = await self._get(f"/storage-credentials/{segment}/objects",
                                    params=_bucket_params(workspace, prefix, continuation_token))
@@ -5870,8 +6031,9 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "bucket storage") from None
         return BucketListing.from_dict(data, credential_id=int(segment))
 
-    async def get_asset_storage_setting(self, workspace: str) -> AssetStorageSetting:
+    async def get_asset_storage_setting(self, workspace: str | None = None) -> AssetStorageSetting:
         """Where the workspace's task outputs go by default (see Meshive.get_asset_storage_setting)."""
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             data = await self._get(f"/workspaces/{_path_segment(workspace, 'workspace')}/asset-storage")
         except MeshiveAPIError as err:
@@ -5901,19 +6063,20 @@ class AsyncMeshive(_BaseClient):
             raise _asset_literal_not_supported(err, "asset file views") from None
         return AssetFilePage.from_dict(data)
 
-    async def list_asset_detail_files(self, asset_id: str, *, paths: str | Iterable[str] | None = None,
+    async def list_asset_detail_files(self, asset_id: str, *, workspace: str | None = None, paths: str | Iterable[str] | None = None,
                                       media_kind: str | None = None, file_type: str | None = None, offset: int = 0,
                                       limit: int = 200) -> AssetFileList:
         """One asset's files, ordered by path and filtered by path globs, media kind or file type (see Meshive.list_asset_detail_files)."""
         params = _asset_detail_files_params(paths, media_kind, file_type, offset, limit)
         try:
-            data = await self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}/files", params=params)
+            data = await self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}/files", params=_in_workspace(workspace, params))
         except MeshiveAPIError as err:
             raise _not_supported(err, "asset file views") from None
         return AssetFileList.from_dict(data)
 
-    async def asset_file_download_urls(self, workspace: str, file_ids: str | Iterable[str]) -> FileDownload:
+    async def asset_file_download_urls(self, workspace: str | None, file_ids: str | Iterable[str]) -> FileDownload:
         """Short-lived download links for files picked by id, across assets (see Meshive.asset_file_download_urls)."""
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.file_download_body(file_ids)
         try:
             data = await self._send("POST", "/assets/files/download-urls",
@@ -5922,9 +6085,10 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "file download links") from None
         return FileDownload.from_dict(data)
 
-    async def export_asset(self, asset_id: str, *, workspace: str, bucket_id: int, prefix: str | None = None,
+    async def export_asset(self, asset_id: str, *, workspace: str | None = None, bucket_id: int | str, prefix: str | None = None,
                            idempotency_key: str | None = None) -> AssetExport:
         """Copy an asset kept in Meshive storage to a connected bucket (see Meshive.export_asset)."""
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.asset_export_body(bucket_id=bucket_id, prefix=prefix)
         try:
             data = await self._send("POST", f"/assets/{_path_segment(asset_id, 'asset_id')}/export",
@@ -5934,10 +6098,11 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "asset export") from None
         return AssetExport.from_dict(data)
 
-    async def upload_asset_to_hf(self, asset_id: str, *, workspace: str, hf_repo: str, hf_token_id: int,
+    async def upload_asset_to_hf(self, asset_id: str, *, workspace: str | None = None, hf_repo: str, hf_token_id: int | str,
                                  private: bool = True, path_in_repo: str | None = None,
                                  idempotency_key: str | None = None) -> AssetHfUpload:
         """Upload an asset kept in Meshive storage to a Hugging Face repo (see Meshive.upload_asset_to_hf)."""
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.asset_hf_upload_body(hf_repo=hf_repo, hf_token_id=hf_token_id, private=private,
                                            path_in_repo=path_in_repo)
         try:
@@ -5948,13 +6113,13 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "Hugging Face upload") from None
         return AssetHfUpload.from_dict(data)
 
-    async def start_asset_file_upload(self, asset_id: str, files: Iterable[dict[str, Any]]) -> FileUploadBatch:
+    async def start_asset_file_upload(self, asset_id: str, files: Iterable[dict[str, Any]], *, workspace: str | None = None) -> FileUploadBatch:
         """Start adding files to a collection kept in Meshive storage (see Meshive.start_asset_file_upload)."""
         try:
             # Resent only when the server surely never got it: the answer holds the upload's token, so the server
             # keeps no copy for a replay, and a second upload is refused while the first is open.
             data = await self._send("POST", f"/assets/{_path_segment(asset_id, 'asset_id')}/uploads",
-                                    json={"files": _upload_files_body(files)}, once=True)
+                                    json={"files": _upload_files_body(files)}, once=True, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "adding files to assets") from None
         return FileUploadBatch.from_dict(data)
@@ -5988,7 +6153,7 @@ class AsyncMeshive(_BaseClient):
         return OpenAssetCatalog.from_dict(data)
 
     async def import_open_assets(self, workspace: str | None = None, *, entries: str | Iterable[str] | None = None,
-                                 model_set: str | None = None, hf_token_id: int | None = None,
+                                 model_set: str | None = None, hf_token_id: int | str | None = None,
                                  idempotency_key: str | None = None) -> OpenAssetImport:
         """Make catalog entries or a whole model set linked assets of the workspace (see Meshive.import_open_assets)."""
         workspace = await self._aworkspace_or_default(workspace)
@@ -6001,26 +6166,27 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "catalog import") from None
         return OpenAssetImport.from_dict(data)
 
-    async def get_comfy_layout(self, asset_id: str) -> ComfyLayout:
+    async def get_comfy_layout(self, asset_id: str, *, workspace: str | None = None) -> ComfyLayout:
         """How an asset's folders map to ComfyUI model roles (see Meshive.get_comfy_layout)."""
         try:
-            data = await self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}/comfy-layout")
+            data = await self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}/comfy-layout", params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "ComfyUI layouts") from None
         return ComfyLayout.from_dict(data)
 
-    async def asset_serve_facts(self, asset_id: str) -> AssetServeFacts:
+    async def asset_serve_facts(self, asset_id: str, *, workspace: str | None = None) -> AssetServeFacts:
         """Whether a model kept in Asset Hub can be served (see Meshive.asset_serve_facts)."""
         try:
-            data = await self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}/serve-facts")
+            data = await self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}/serve-facts", params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "asset serve checks") from None
         return AssetServeFacts.from_dict(data)
 
     # --- Assets in a pod ---------------------------------------------------------------------------
 
-    async def get_pod_assets(self, pod_name: str, workspace: str) -> PodAssets:
+    async def get_pod_assets(self, pod_name: str, workspace: str | None = None) -> PodAssets:
         """A pod's input assets, input slots, download progress and asset volumes (see Meshive.get_pod_assets)."""
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             data = await self._get(f"/pods/{_path_segment(pod_name, 'pod_name')}/assets",
                                    params={"workspace": _query_value(workspace, "workspace")})
@@ -6028,10 +6194,11 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "pod assets") from None
         return PodAssets.from_dict(data)
 
-    async def add_pod_asset(self, pod_name: str, workspace: str, asset: str, *, role: str,
+    async def add_pod_asset(self, pod_name: str, workspace: str | None, asset: str, *, role: str,
                             target_dir: str | None = None, paths: str | Iterable[str] | None = None,
                             strip_prefix: str | None = None, idempotency_key: str | None = None) -> AssetInjection:
         """Add an asset to an existing pod without restarting it (see Meshive.add_pod_asset)."""
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.pod_asset_add_body(asset, role=role, target_dir=target_dir, paths=paths,
                                          strip_prefix=strip_prefix)
         try:
@@ -6042,9 +6209,10 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "pod assets") from None
         return AssetInjection.from_dict(data)
 
-    async def remove_pod_asset(self, pod_name: str, workspace: str, connection_id: int, *,
+    async def remove_pod_asset(self, pod_name: str, workspace: str | None, connection_id: int, *,
                                idempotency_key: str | None = None) -> PodAssetRemoval:
         """Remove an asset placed in a pod without restarting it (see Meshive.remove_pod_asset)."""
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             data = await self._send("DELETE", f"/pods/{_path_segment(pod_name, 'pod_name')}/assets/"
                                               f"{_int_segment(connection_id, 'connection_id')}",
@@ -6054,23 +6222,23 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "pod assets") from None
         return PodAssetRemoval.from_dict(data)
 
-    async def plan_asset_attach(self, asset_id: str, selections: Iterable[dict[str, Any]]) -> AttachPlan:
+    async def plan_asset_attach(self, asset_id: str, selections: Iterable[dict[str, Any]], *, workspace: str | None = None) -> AttachPlan:
         """What file selections of an asset would place (see Meshive.plan_asset_attach)."""
         body = _write.attach_plan_body(selections)
         try:
-            data = await self._send("POST", f"/assets/{_path_segment(asset_id, 'asset_id')}/attach-plan", json=body)
+            data = await self._send("POST", f"/assets/{_path_segment(asset_id, 'asset_id')}/attach-plan", json=body, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "attach plans") from None
         return AttachPlan.from_dict(data)
 
     # --- Reference assets, assets from a connected bucket, saved credentials, the default output bucket ---------
 
-    async def browse_reference_objects(self, asset_id: str, *, sub_prefix: str = "",
+    async def browse_reference_objects(self, asset_id: str, *, workspace: str | None = None, sub_prefix: str = "",
                                        continuation_token: str | None = None) -> BucketListing:
         """One folder level of the bucket folder behind a reference asset (see Meshive.browse_reference_objects)."""
         params = _reference_objects_params(sub_prefix, continuation_token)
         try:
-            data = await self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}/reference/objects", params=params)
+            data = await self._get(f"/assets/{_path_segment(asset_id, 'asset_id')}/reference/objects", params=_in_workspace(workspace, params))
         except MeshiveAPIError as err:
             raise _not_supported(err, "reference asset browsing") from None
         return BucketListing.from_dict(data if isinstance(data, dict) else {})
@@ -6080,7 +6248,7 @@ class AsyncMeshive(_BaseClient):
                                       idempotency_key: str | None = None) -> BucketAssetRegistered:
         """Register objects of a connected bucket as one new asset (see Meshive.register_bucket_objects)."""
         workspace = await self._aworkspace_or_default(workspace)
-        segment = _int_segment(credential_id, "credential_id")
+        segment = _ref_segment(credential_id, "credential_id")
         body = _write.bucket_register_body(object_keys, name=name, asset_type=asset_type, base_prefix=base_prefix)
         try:
             data = await self._send("POST", f"/storage-credentials/{segment}/register",
@@ -6095,7 +6263,7 @@ class AsyncMeshive(_BaseClient):
                                      idempotency_key: str | None = None) -> BucketAssetRegistered:
         """Link a folder of a connected bucket as one reference asset (see Meshive.register_bucket_prefix)."""
         workspace = await self._aworkspace_or_default(workspace)
-        segment = _int_segment(credential_id, "credential_id")
+        segment = _ref_segment(credential_id, "credential_id")
         body = _write.bucket_register_prefix_body(prefix, name=name, asset_type=asset_type)
         try:
             data = await self._send("POST", f"/storage-credentials/{segment}/register-prefix",
@@ -6105,17 +6273,17 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "registering bucket folders") from None
         return BucketAssetRegistered.from_dict(data)
 
-    async def preview_reference_subset(self, asset_id: str, *, include: str | Iterable[str] | None = (),
+    async def preview_reference_subset(self, asset_id: str, *, workspace: str | None = None, include: str | Iterable[str] | None = (),
                                        exclude: str | Iterable[str] | None = ()) -> SubsetPreview:
         """Which files of a reference asset fetch_reference_subset would copy (see Meshive.preview_reference_subset)."""
         body = _write.reference_preview_body(include, exclude)
         try:
-            data = await self._send("POST", f"/assets/{_path_segment(asset_id, 'asset_id')}/reference/preview", json=body)
+            data = await self._send("POST", f"/assets/{_path_segment(asset_id, 'asset_id')}/reference/preview", json=body, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "copying from reference assets") from None
         return SubsetPreview.from_dict(data)
 
-    async def fetch_reference_subset(self, asset_id: str, *, include: str | Iterable[str] | None = (),
+    async def fetch_reference_subset(self, asset_id: str, *, workspace: str | None = None, include: str | Iterable[str] | None = (),
                                      exclude: str | Iterable[str] | None = (),
                                      object_keys: str | Iterable[str] | None = (), name: str | None = None,
                                      asset_type: str | None = None,
@@ -6124,32 +6292,35 @@ class AsyncMeshive(_BaseClient):
         body = _write.reference_fetch_body(include, exclude, object_keys, name=name, asset_type=asset_type)
         try:
             data = await self._send("POST", f"/assets/{_path_segment(asset_id, 'asset_id')}/reference/fetch", json=body,
-                                    idempotency_key=idempotency_key)
+                                    idempotency_key=idempotency_key, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "copying from reference assets") from None
         return AssetSubsetCopy.from_dict(data)
 
-    async def get_hf_token_usage(self, token_id: int | str, workspace: str) -> list[CredentialUsage]:
+    async def get_hf_token_usage(self, token_id: int | str, workspace: str | None = None) -> list[CredentialUsage]:
         """The assets linked with a saved Hugging Face token (see Meshive.get_hf_token_usage)."""
+        workspace = await self._aworkspace_or_default(workspace)
         try:
-            data = await self._get(f"/hf-tokens/{_int_segment(token_id, 'token_id')}/usage",
+            data = await self._get(f"/hf-tokens/{_ref_segment(token_id, 'token_id')}/usage",
                                    params={"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
             raise _not_supported(err, "credential usage") from None
         return _credential_usage(data)
 
-    async def get_civitai_key_usage(self, key_id: int | str, workspace: str) -> list[CredentialUsage]:
+    async def get_civitai_key_usage(self, key_id: int | str, workspace: str | None = None) -> list[CredentialUsage]:
         """The assets linked with a saved CivitAI key (see Meshive.get_civitai_key_usage)."""
+        workspace = await self._aworkspace_or_default(workspace)
         try:
-            data = await self._get(f"/civitai-keys/{_int_segment(key_id, 'key_id')}/usage",
+            data = await self._get(f"/civitai-keys/{_ref_segment(key_id, 'key_id')}/usage",
                                    params={"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
             raise _not_supported(err, "credential usage") from None
         return _credential_usage(data)
 
-    async def get_registry_login_usage(self, registry_login_id: int | str, workspace: str) -> RegistryLoginUsage:
+    async def get_registry_login_usage(self, registry_login_id: int | str, workspace: str | None = None) -> RegistryLoginUsage:
         """What uses a registry login (see Meshive.get_registry_login_usage)."""
-        segment = _int_segment(registry_login_id, "registry_login_id")
+        workspace = await self._aworkspace_or_default(workspace)
+        segment = _ref_segment(registry_login_id, "registry_login_id")
         try:
             data = await self._get(f"/registry-logins/{segment}/usage",
                                    params={"workspace": _query_value(workspace, "workspace")})
@@ -6157,28 +6328,32 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "credential usage") from None
         return RegistryLoginUsage.from_dict(data if isinstance(data, dict) else {}, registry_login_id=int(segment))
 
-    async def delete_hf_token(self, token_id: int | str, workspace: str, *,
+    async def delete_hf_token(self, token_id: int | str, workspace: str | None = None, *,
                               idempotency_key: str | None = None) -> ResourceAction:
         """Delete a saved Hugging Face token (see Meshive.delete_hf_token)."""
+        workspace = await self._aworkspace_or_default(workspace)
         return await self._delete_credential("/hf-tokens", token_id, "token_id", workspace,
                                              idempotency_key)
 
-    async def delete_civitai_key(self, key_id: int | str, workspace: str, *,
+    async def delete_civitai_key(self, key_id: int | str, workspace: str | None = None, *,
                                  idempotency_key: str | None = None) -> ResourceAction:
         """Delete a saved CivitAI key (see Meshive.delete_civitai_key)."""
+        workspace = await self._aworkspace_or_default(workspace)
         return await self._delete_credential("/civitai-keys", key_id, "key_id", workspace,
                                              idempotency_key)
 
-    async def delete_registry_login(self, registry_login_id: int | str, workspace: str, *,
+    async def delete_registry_login(self, registry_login_id: int | str, workspace: str | None = None, *,
                                     idempotency_key: str | None = None) -> ResourceAction:
         """Delete a saved container registry login (see Meshive.delete_registry_login)."""
+        workspace = await self._aworkspace_or_default(workspace)
         return await self._delete_credential("/registry-logins", registry_login_id, "registry_login_id", workspace,
                                              idempotency_key)
 
-    async def get_hf_token_references(self, token_id: int | str, workspace: str) -> HfTokenReferences:
+    async def get_hf_token_references(self, token_id: int | str, workspace: str | None = None) -> HfTokenReferences:
         """What points at a saved Hugging Face token (see Meshive.get_hf_token_references)."""
+        workspace = await self._aworkspace_or_default(workspace)
         try:
-            data = await self._get(f"/hf-tokens/{_int_segment(token_id, 'token_id')}/references",
+            data = await self._get(f"/hf-tokens/{_ref_segment(token_id, 'token_id')}/references",
                                    params={"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
             raise _not_supported(err, "saved value references") from None
@@ -6193,41 +6368,45 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "workspace secrets") from None
         return [WorkspaceSecret.from_dict(d) for d in _items(data, "items") if isinstance(d, dict)]
 
-    async def get_secret_usage(self, secret_id: int | str, workspace: str) -> SecretUsage:
+    async def get_secret_usage(self, secret_id: int | str, workspace: str | None = None) -> SecretUsage:
         """What uses a saved secret (see Meshive.get_secret_usage)."""
+        workspace = await self._aworkspace_or_default(workspace)
         try:
-            data = await self._get(f"/secrets/{_int_segment(secret_id, 'secret_id')}/usage",
+            data = await self._get(f"/secrets/{_ref_segment(secret_id, 'secret_id')}/usage",
                                    params={"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
             raise _not_supported(err, "workspace secrets") from None
         return SecretUsage.from_dict(data if isinstance(data, dict) else {})
 
-    async def delete_secret(self, secret_id: int | str, workspace: str, *,
+    async def delete_secret(self, secret_id: int | str, workspace: str | None = None, *,
                             idempotency_key: str | None = None) -> ResourceAction:
         """Delete a saved secret (see Meshive.delete_secret)."""
+        workspace = await self._aworkspace_or_default(workspace)
         return await self._delete_credential("/secrets", secret_id, "secret_id", workspace, idempotency_key,
                                              what="workspace secrets")
 
     async def check_storage_credential_delete(self, credential_id: int | str,
-                                              workspace: str) -> StorageCredentialDeleteCheck:
+                                              workspace: str | None = None) -> StorageCredentialDeleteCheck:
         """What removing a bucket connection touches (see Meshive.check_storage_credential_delete)."""
+        workspace = await self._aworkspace_or_default(workspace)
         try:
-            data = await self._get(f"/storage-credentials/{_int_segment(credential_id, 'credential_id')}/delete-check",
+            data = await self._get(f"/storage-credentials/{_ref_segment(credential_id, 'credential_id')}/delete-check",
                                    params={"workspace": _query_value(workspace, "workspace")})
         except MeshiveAPIError as err:
             raise _not_supported(err, "removing bucket connections") from None
         return StorageCredentialDeleteCheck.from_dict(data if isinstance(data, dict) else {})
 
-    async def delete_storage_credential(self, credential_id: int | str, workspace: str, *,
+    async def delete_storage_credential(self, credential_id: int | str, workspace: str | None = None, *,
                                         idempotency_key: str | None = None) -> ResourceAction:
         """Remove a bucket connection (see Meshive.delete_storage_credential)."""
+        workspace = await self._aworkspace_or_default(workspace)
         return await self._delete_credential("/storage-credentials", credential_id, "credential_id", workspace,
                                              idempotency_key, what="removing bucket connections")
 
     async def _delete_credential(self, collection: str, credential_id: int | str, name: str, workspace: str,
                                  idempotency_key: str | None, *,
                                  what: str = "deleting saved credentials") -> ResourceAction:
-        segment = _int_segment(credential_id, name)
+        segment = _ref_segment(credential_id, name)
         try:
             data = await self._send("DELETE", f"{collection}/{segment}", params={"workspace": _query_value(workspace, "workspace")},
                                     idempotency_key=idempotency_key)
@@ -6235,9 +6414,10 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, what) from None
         return _credential_deleted(data, segment, workspace)
 
-    async def set_asset_storage_setting(self, workspace: str, credential_id: int | None, *,
+    async def set_asset_storage_setting(self, workspace: str | None, credential_id: int | str | None, *,
                                         idempotency_key: str | None = None) -> AssetStorageSetting:
         """Choose where the workspace's task outputs go by default (see Meshive.set_asset_storage_setting)."""
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.asset_storage_setting_body(credential_id)
         try:
             data = await self._send("PUT", f"/workspaces/{_path_segment(workspace, 'workspace')}/asset-storage", json=body,
@@ -6265,7 +6445,7 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "model registration") from None
 
     async def detect_model(self, huggingface_repo: str, *, workspace: str | None = None,
-                           hf_token_id: int | None = None) -> ModelDetection:
+                           hf_token_id: int | str | None = None) -> ModelDetection:
         """Detect whether an HF repo can be served (POST /models/detect)."""
         workspace = await self._aworkspace_or_default(workspace)
         body = _write.model_body(huggingface_repo, hf_token_id=hf_token_id)
@@ -6277,7 +6457,7 @@ class AsyncMeshive(_BaseClient):
         return ModelDetection.from_dict(data)
 
     async def register_model(self, huggingface_repo: str, *, workspace: str | None = None, name: str | None = None,
-                             framework: str | None = None, hf_token_id: int | None = None,
+                             framework: str | None = None, hf_token_id: int | str | None = None,
                              context_length: int | None = None, input_modalities: str | Iterable[str] | None = None,
                              idempotency_key: str | None = None) -> ResourceAction:
         """Register a serving model (201) — `id` is the registration id.
@@ -6305,27 +6485,28 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "the official model catalog") from None
         return [ServingModel.from_dict(d) for d in data if isinstance(d, dict)]
 
-    async def get_model_availability(self, registration_id: int | str, *, workspace: str,
+    async def get_model_availability(self, registration_id: int | str, *, workspace: str | None = None,
                                max_context_tokens: int | None = None) -> ModelAvailability:
         """Which GPUs can serve a model now and what a replica costs per hour (GET
         /models/{registration_id}/availability?workspace=&contextLength=), for a model of the workspace or an
         official one. `max_context_tokens` sizes the GPUs for a smaller context. It can take a few seconds and needs the
         admin or billing role. `status` "error" means the check failed, not that nothing is free."""
+        workspace = await self._aworkspace_or_default(workspace)
         params = {"workspace": _query_value(workspace, "workspace")}
         context = _write._optional_int(max_context_tokens, "max_context_tokens")
         if context is not None:
             params["contextLength"] = context
         try:
-            data = await self._get(f"/models/{_int_segment(registration_id, 'registration_id')}/availability", params)
+            data = await self._get(f"/models/{_ref_segment(registration_id, 'registration_id')}/availability", params)
         except MeshiveAPIError as err:
             raise _not_supported(err, "model availability") from None
         return ModelAvailability.from_dict(data)
 
-    async def delete_model(self, registration_id: int | str, *, idempotency_key: str | None = None) -> ResourceAction:
+    async def delete_model(self, registration_id: int | str, *, workspace: str | None = None, idempotency_key: str | None = None) -> ResourceAction:
         """Delete a registration — 409 if a deployment of that model is still alive."""
         try:
-            data = await self._send("DELETE", f"/models/{_int_segment(registration_id, 'registration_id')}",
-                                    idempotency_key=idempotency_key)
+            data = await self._send("DELETE", f"/models/{_ref_segment(registration_id, 'registration_id')}",
+                                    idempotency_key=idempotency_key, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "model registration") from None
         return ResourceAction.from_dict(data, resource="model")
@@ -6333,14 +6514,14 @@ class AsyncMeshive(_BaseClient):
     # --- Writes: tasks ----------------------------------------------------------------
 
     async def estimate_task(self, name: str, script: str | None = None, *, workspace: str | None = None, image: str | None = None,
-                      template_id: int | None = None, requirements: str | None = None,
+                      template_id: int | str | None = None, requirements: str | None = None,
                       env: dict[str, str] | None = None, secret_keys: Iterable[str] | None = None,
                       args: Iterable[str] | None = None, gpu_model: str | None = None, gpu_count: int | None = None,
                       gpu_vram_gb: int | None = None, cpu_preset: str | None = None, max_duration: int = 3600,
                       webhook_url: str | None = None, input_assets: Any = None,
                       max_price_per_hour: Any = None,
                       output_include: str | Iterable[str] | None = None, project: Mapping[str, Any] | None = None,
-                      registry_login_id: int | None = None, output_bucket: int | str | None = None) -> TaskEstimate:
+                      registry_login_id: int | str | None = None, output_bucket: int | str | None = None) -> TaskEstimate:
         workspace = await self._aworkspace_or_default(workspace)
         body = _write.task_body(name, script, image=image, template_id=template_id, requirements=requirements, env=env,
                                 secret_keys=secret_keys, args=args, gpu_model=gpu_model, gpu_count=gpu_count,
@@ -6352,13 +6533,13 @@ class AsyncMeshive(_BaseClient):
                                                   params={"workspace": _query_value(workspace, "workspace")}, json=body))
 
     async def submit_task(self, name: str, script: str | None = None, *, workspace: str | None = None, image: str | None = None,
-                    template_id: int | None = None, requirements: str | None = None,
+                    template_id: int | str | None = None, requirements: str | None = None,
                     env: dict[str, str] | None = None, secret_keys: Iterable[str] | None = None,
                     args: Iterable[str] | None = None, gpu_model: str | None = None, gpu_count: int | None = None,
                     gpu_vram_gb: int | None = None, cpu_preset: str | None = None, max_duration: int = 3600,
                     webhook_url: str | None = None, input_assets: Any = None, max_price_per_hour: Any = None,
                     output_include: str | Iterable[str] | None = None, project: Mapping[str, Any] | None = None,
-                    registry_login_id: int | None = None, output_bucket: int | str | None = None,
+                    registry_login_id: int | str | None = None, output_bucket: int | str | None = None,
                     idempotency_key: str | None = None) -> TaskSubmitted:
         """Submit a one-shot task (202). To get logs, use print(..., flush=True) in the script (mind buffering).
 
@@ -6387,16 +6568,17 @@ class AsyncMeshive(_BaseClient):
             "POST", "/tasks", params={"workspace": _query_value(workspace, "workspace")}, json=body,
             idempotency_key=idempotency_key)))
 
-    async def stop_task(self, task_id: str, *, idempotency_key: str | None = None) -> ResourceAction:
-        data = await self._send("POST", f"/tasks/{_path_segment(task_id, 'task_id')}/stop", idempotency_key=idempotency_key)
+    async def stop_task(self, task_id: str, *, workspace: str | None = None, idempotency_key: str | None = None) -> ResourceAction:
+        data = await self._send("POST", f"/tasks/{_path_segment(task_id, 'task_id')}/stop", idempotency_key=idempotency_key, params=_in_workspace(workspace))
         return ResourceAction.from_dict(data, resource="task")
 
-    async def delete_tasks(self, workspace: str, task_ids: str | Iterable[str], *,
+    async def delete_tasks(self, workspace: str | None, task_ids: str | Iterable[str], *,
                      idempotency_key: str | None = None) -> TasksDeleted:
         """Delete finished tasks (POST /tasks/delete?workspace=, up to 100 ids, duplicates dropped). A deleted task
         disappears from lists, details and logs and its script, requirements, env and args are erased; its output
         assets and billing history stay. This can't be undone. Tasks that can't go yet come back in `skipped` with a
         reason (TaskDeleteSkip); an id of another workspace is not_found. Needs the admin or billing role."""
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.task_delete_body(task_ids)
         try:
             data = await self._send("POST", "/tasks/delete", params={"workspace": _query_value(workspace, "workspace")},
@@ -6405,7 +6587,7 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "deleting tasks") from None
         return TasksDeleted.from_dict(data)
 
-    async def discard_task_outputs(self, task_id: str, *, idempotency_key: str | None = None) -> TaskOutputsDiscarded:
+    async def discard_task_outputs(self, task_id: str, *, workspace: str | None = None, idempotency_key: str | None = None) -> TaskOutputsDiscarded:
         """Stop saving a finished task's /outputs while they are still uploading (POST
         /tasks/{task_id}/outputs/discard). Files already uploaded stay and become an asset; the rest are lost, and the
         /outputs disk stops being billed. It takes effect within about 30 seconds. When nothing is uploading any
@@ -6413,7 +6595,7 @@ class AsyncMeshive(_BaseClient):
         role."""
         try:
             data = await self._send("POST", f"/tasks/{_path_segment(task_id, 'task_id')}/outputs/discard",
-                              idempotency_key=idempotency_key)
+                              idempotency_key=idempotency_key, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "discarding task outputs") from None
         return TaskOutputsDiscarded.from_dict(data)
@@ -6474,7 +6656,7 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "webhooks") from None
         return [WebhookEndpoint.from_dict(d) for d in _items(data, "items", "endpoints") if isinstance(d, dict)]
 
-    async def list_webhook_deliveries(self, workspace: str | None = None, *, webhook_id: int | None = None,
+    async def list_webhook_deliveries(self, workspace: str | None = None, *, webhook_id: int | str | None = None,
                                       request_id: str | None = None, limit: int = 50) -> list[WebhookDelivery]:
         """Events sent, or tried, to the workspace's webhook endpoints, newest first (GET
         /webhooks/deliveries?workspace=&endpointId=&requestId=&limit=), optionally of one endpoint or one inference
@@ -6495,7 +6677,7 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "webhooks") from None
         return [WebhookEventType.from_dict(d) for d in _items(data, "events", "items") if isinstance(d, dict)]
 
-    async def create_webhook(self, workspace: str, url: str, event_types: str | Iterable[str], *,
+    async def create_webhook(self, workspace: str | None, url: str, event_types: str | Iterable[str], *,
                              label: str | None = None, idempotency_key: str | None = None) -> WebhookEndpoint:
         """Add a webhook endpoint (POST /webhooks?workspace=, 201): Meshive POSTs each event of `event_types` (names
         from list_webhook_event_types) to `url` (the request or task id, its status, where the output is and live
@@ -6503,6 +6685,7 @@ class AsyncMeshive(_BaseClient):
         endpoints are signed with the workspace's signing secret, which is copied from the console. Needs the admin or
         billing role; an unusable URL is a 400 ('Invalid webhook URL'). A replayed result (`replayed=True`) shows the
         URL cut to scheme and host (`https://host/…`), since the URL path can be a secret."""
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.webhook_create_body(url, event_types, label=label)
         try:
             data = await self._send("POST", "/webhooks", params={"workspace": _query_value(workspace, "workspace")},
@@ -6511,7 +6694,7 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "webhooks") from None
         return WebhookEndpoint.from_dict(data if isinstance(data, dict) else {})
 
-    async def update_webhook(self, webhook_id: int | str, *, url: str | None = None, label: str | None = None,
+    async def update_webhook(self, webhook_id: int | str, *, workspace: str | None = None, url: str | None = None, label: str | None = None,
                              event_types: str | Iterable[str] | None = None, enabled: bool | None = None,
                              idempotency_key: str | None = None) -> WebhookEndpoint:
         """Change a webhook endpoint (PATCH /webhooks/{webhook_id}): only what is passed changes. enabled=True turns an
@@ -6520,30 +6703,30 @@ class AsyncMeshive(_BaseClient):
         (`replayed=True`) shows the URL cut to scheme and host (`https://host/…`)."""
         body = _write.webhook_update_body(url=url, label=label, event_types=event_types, enabled=enabled)
         try:
-            data = await self._send("PATCH", f"/webhooks/{_int_segment(webhook_id, 'webhook_id')}", json=body,
-                              idempotency_key=idempotency_key)
+            data = await self._send("PATCH", f"/webhooks/{_ref_segment(webhook_id, 'webhook_id')}", json=body,
+                              idempotency_key=idempotency_key, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "webhooks") from None
         return WebhookEndpoint.from_dict(data if isinstance(data, dict) else {})
 
-    async def delete_webhook(self, webhook_id: int | str, *, idempotency_key: str | None = None) -> ResourceAction:
+    async def delete_webhook(self, webhook_id: int | str, *, workspace: str | None = None, idempotency_key: str | None = None) -> ResourceAction:
         """Delete a webhook endpoint (DELETE /webhooks/{webhook_id}): events stop going to it at once. It can't be
         undone; its delivery history stays. Needs the admin or billing role."""
-        webhook = _int_segment(webhook_id, "webhook_id")
+        webhook = _ref_segment(webhook_id, "webhook_id")
         try:
-            data = await self._send("DELETE", f"/webhooks/{webhook}", idempotency_key=idempotency_key)
+            data = await self._send("DELETE", f"/webhooks/{webhook}", idempotency_key=idempotency_key, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "webhooks") from None
         return _resource_action(data, "webhook", webhook, "delete")
 
-    async def test_webhook(self, webhook_id: int | str, *, idempotency_key: str | None = None) -> WebhookTestResult:
+    async def test_webhook(self, webhook_id: int | str, *, workspace: str | None = None, idempotency_key: str | None = None) -> WebhookTestResult:
         """Send the fixed test event to a saved webhook endpoint (POST /webhooks/{webhook_id}/test). A failed test
         doesn't turn the endpoint off. A turned-off endpoint is a 400 ('Endpoint disabled'), and test sends are
         rate-limited (RateLimitError). Resending with the same idempotency_key replays the answer instead of sending
         again. Needs the admin or billing role."""
         try:
-            data = await self._send("POST", f"/webhooks/{_int_segment(webhook_id, 'webhook_id')}/test",
-                              idempotency_key=idempotency_key)
+            data = await self._send("POST", f"/webhooks/{_ref_segment(webhook_id, 'webhook_id')}/test",
+                              idempotency_key=idempotency_key, params=_in_workspace(workspace))
         except MeshiveAPIError as err:
             raise _not_supported(err, "webhooks") from None
         return WebhookTestResult.from_dict(data if isinstance(data, dict) else {})
@@ -6578,26 +6761,28 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "inference keys") from None
         return InferenceKeyCreated.from_dict(data if isinstance(data, dict) else {})
 
-    async def roll_inference_key(self, key_id: int | str, workspace: str) -> InferenceKeyCreated:
+    async def roll_inference_key(self, key_id: int | str, workspace: str | None = None) -> InferenceKeyCreated:
         """Replace an inference key's value (POST /inference-keys/{key_id}/roll?workspace=, write scope): the current
         value stops working at once (there is no overlap), and the key gets a new `key_id` and a new value in
         `inference_key` (returned this once). Like a new key, it keeps working after the API key used to roll it is
         revoked.
         Not idempotent: every call issues another value, so it is resent only when the server surely never started on
         it. After a timeout, check list_inference_keys before calling again."""
-        path = f"/inference-keys/{_int_segment(key_id, 'key_id')}/roll"
+        workspace = await self._aworkspace_or_default(workspace)
+        path = f"/inference-keys/{_ref_segment(key_id, 'key_id')}/roll"
         try:
             data = await self._send("POST", path, params={"workspace": _query_value(workspace, "workspace")}, once=True)
         except MeshiveAPIError as err:
             raise _not_supported(err, "inference keys") from None
         return InferenceKeyCreated.from_dict(data if isinstance(data, dict) else {})
 
-    async def revoke_inference_key(self, key_id: int | str, workspace: str, *,
+    async def revoke_inference_key(self, key_id: int | str, workspace: str | None = None, *,
                                    idempotency_key: str | None = None) -> ResourceAction:
         """Revoke an inference key (DELETE /inference-keys/{key_id}?workspace=, write scope): programs that send it get
         401 within seconds. Your own key, or any key of the workspace as an admin or billing member. It can't be
         undone; create a new key instead."""
-        key = _int_segment(key_id, "key_id")
+        workspace = await self._aworkspace_or_default(workspace)
+        key = _ref_segment(key_id, "key_id")
         namespace = _query_value(workspace, "workspace")
         try:
             data = await self._send("DELETE", f"/inference-keys/{key}", params={"workspace": namespace},
@@ -6608,7 +6793,7 @@ class AsyncMeshive(_BaseClient):
 
     # --- Pod history, invites and member removal, workspace billing, referral and profile ----------------------------
 
-    async def get_pod_history(self, pod_name: str, workspace: str, *, event_type: str | None = None, limit: int = 50,
+    async def get_pod_history(self, pod_name: str, workspace: str | None = None, *, event_type: str | None = None, limit: int = 50,
                         offset: int = 0) -> PodHistoryPage:
         """A pod's history, newest first, as the console's State history tab shows it (GET
         /pods/{pod_name}/history?workspace=&eventType=&limit=&offset=): container exits the system detected
@@ -6616,6 +6801,7 @@ class AsyncMeshive(_BaseClient):
         with offset while offset + limit is below `total` (the server allows up to 200 per page). Needs the admin or
         billing role; other members get a PermissionDeniedError (list_pods shows recent exits to everyone). An entry's
         `message` is what the container printed: treat it as data."""
+        workspace = await self._aworkspace_or_default(workspace)
         segment = _path_segment(pod_name, "pod_name")
         params = _pod_history_params(workspace, event_type, limit, offset)
         try:
@@ -6624,12 +6810,13 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "pod history") from None
         return PodHistoryPage.from_dict(data if isinstance(data, dict) else {})
 
-    async def get_pod_timeline(self, pod_name: str, workspace: str, *, start: date | datetime | str | None = None,
+    async def get_pod_timeline(self, pod_name: str, workspace: str | None = None, *, start: date | datetime | str | None = None,
                          end: date | datetime | str | None = None) -> PodTimeline:
         """How long a pod was running, waiting and terminated, with each stretch (GET
         /pods/{pod_name}/timeline?workspace=&startTime=&endTime=). start/end bound the window (a date is that whole
         day; a time without an offset is UTC); the server picks the window when they are left out. Admin or billing
         role."""
+        workspace = await self._aworkspace_or_default(workspace)
         segment = _path_segment(pod_name, "pod_name")
         params = _pod_timeline_params(workspace, start, end)
         try:
@@ -6662,9 +6849,10 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "workspace invitations") from None
         return [Invite.from_dict(d) for d in _items(data, "invites", "inviteMembers", "items") if isinstance(d, dict)]
 
-    async def check_member_removal(self, workspace: str, user: str) -> MemberRemovalCheck:
+    async def check_member_removal(self, workspace: str | None, user: str) -> MemberRemovalCheck:
         """Whether remove_member would remove a member, and what keeps working after it (GET
         /members/remove-check?workspace=&user=); changes nothing. `user` is the member's email (list_members)."""
+        workspace = await self._aworkspace_or_default(workspace)
         params = _member_params(workspace, user)
         try:
             data = await self._get("/members/remove-check", params)
@@ -6672,11 +6860,12 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "removing members") from None
         return MemberRemovalCheck.from_dict(data if isinstance(data, dict) else {}, user=params["user"])
 
-    async def remove_member(self, workspace: str, user: str, *, idempotency_key: str | None = None) -> ResourceAction:
+    async def remove_member(self, workspace: str | None, user: str, *, idempotency_key: str | None = None) -> ResourceAction:
         """Remove a member from a workspace (DELETE /members?workspace=&user=), `user` being their email. They lose
         access at once, and browser sessions on the workspace's locked ports are signed out. Their inference keys and
         the port access keys they created keep working; check_member_removal counts them. You can't remove yourself,
         the only admin or the billing owner (a 400 says which). Needs the admin or billing role."""
+        workspace = await self._aworkspace_or_default(workspace)
         params = _member_params(workspace, user)
         try:
             data = await self._send("DELETE", "/members", params=params, idempotency_key=idempotency_key)
@@ -6684,11 +6873,12 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "removing members") from None
         return _member_removed(data, params["user"], params["workspace"])
 
-    async def cancel_invite(self, invite_id: int | str, workspace: str, *,
+    async def cancel_invite(self, invite_id: int | str, workspace: str | None = None, *,
                       idempotency_key: str | None = None) -> ResourceAction:
         """Cancel a pending invitation (DELETE /invites/{invite_id}?workspace=): its link stops working. An invite of
         another workspace is a NotFoundError ('Invite Not Found'). Needs the admin or billing role."""
-        invite = _int_segment(invite_id, "invite_id")
+        workspace = await self._aworkspace_or_default(workspace)
+        invite = _ref_segment(invite_id, "invite_id")
         namespace = _query_value(workspace, "workspace")
         try:
             data = await self._send("DELETE", f"/invites/{invite}", params={"workspace": namespace},
@@ -6697,21 +6887,23 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "canceling invitations") from None
         return _invite_cancelled(data, invite, namespace)
 
-    async def get_workspace_billing(self, workspace: str) -> WorkspaceBilling:
+    async def get_workspace_billing(self, workspace: str | None = None) -> WorkspaceBilling:
         """The console's workspace Billing page (GET /workspaces/{workspace}/billing): the hourly price now, the 7-day
         daily average, the charges per day for the workspace's whole life, and this month's shared-model spend and
         credits. Any member."""
+        workspace = await self._aworkspace_or_default(workspace)
         try:
             data = await self._get(f"/workspaces/{_path_segment(workspace, 'workspace')}/billing")
         except MeshiveAPIError as err:
             raise _not_supported(err, "workspace billing") from None
         return WorkspaceBilling.from_dict(data if isinstance(data, dict) else {})
 
-    async def get_shared_earnings(self, workspace: str, *, start_date: date | datetime | str | None = None,
+    async def get_shared_earnings(self, workspace: str | None = None, *, start_date: date | datetime | str | None = None,
                             end_date: date | datetime | str | None = None) -> SharedEarnings:
         """What the workspace earned by sharing its servings' idle capacity (GET
         /workspaces/{workspace}/shared-earnings?startDate=&endDate=): settlements newest first and totals per model.
         A date bound is that whole day; without bounds, the last 90 days. Any member."""
+        workspace = await self._aworkspace_or_default(workspace)
         path = f"/workspaces/{_path_segment(workspace, 'workspace')}/shared-earnings"
         params = _shared_earnings_params(start_date, end_date)
         try:
@@ -7006,10 +7198,11 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "host messages") from None
         return MessagesRead.from_dict(data)
 
-    async def message_host(self, workspace: str, *, title: str, content: str = "", pod: str | None = None,
+    async def message_host(self, workspace: str | None = None, *, title: str, content: str = "", pod: str | None = None,
                            machine_id: str | None = None, idempotency_key: str | None = None) -> MessageToHostSent:
         """Write from a workspace to the host of a machine it uses (POST /workspaces/{workspace}/host-messages).
         Same contract as the sync client."""
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.message_to_host_body(title=title, content=content, pod=pod, machine_id=machine_id)
         try:
             data = await self._send("POST", f"/workspaces/{_path_segment(workspace, 'workspace')}/host-messages",
@@ -7018,10 +7211,11 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "messages to hosts") from None
         return MessageToHostSent.from_dict(data)
 
-    async def mark_workspace_messages_read(self, workspace: str, message_ids: int | Iterable[int], *,
+    async def mark_workspace_messages_read(self, workspace: str | None, message_ids: int | Iterable[int], *,
                                            idempotency_key: str | None = None) -> WorkspaceMessagesRead:
         """Mark messages hosts sent to a workspace read (POST /workspaces/{workspace}/host-messages/read). Same
         contract as the sync client."""
+        workspace = await self._aworkspace_or_default(workspace)
         body = _write.message_ids_body(message_ids)
         try:
             segment = _path_segment(workspace, "workspace")
@@ -7073,29 +7267,30 @@ class AsyncMeshive(_BaseClient):
 
     # --- Logs (read scope) -----------------------------------------------------------
 
-    async def get_pod_logs(self, pod_name: str, workspace: str, *, tail: int = 200, container: str | None = None,
+    async def get_pod_logs(self, pod_name: str, workspace: str | None = None, *, tail: int = 200, container: str | None = None,
                      wait: float | None = None) -> Logs:
         """The last tail lines of a pod's log. If the buffer is empty, the server wakes the log watcher and waits up to wait seconds (default 8)."""
+        workspace = await self._aworkspace_or_default(workspace)
         params = _write.logs_params(tail=tail, wait=wait, container=container)
         params["workspace"] = _query_value(workspace, "workspace")
         return Logs.from_dict(await self._get(f"/pods/{_path_segment(pod_name, 'pod_name')}/logs", params))
 
-    async def get_task_logs(self, task_id: str, *, tail: int = 200, wait: float | None = None,
+    async def get_task_logs(self, task_id: str, *, workspace: str | None = None, tail: int = 200, wait: float | None = None,
                       cursor: int | None = None) -> Logs:
         """The last tail lines of a task's log. When a response has next_cursor, cursor=None/0 returns the last tail lines, and passing the response's
         next_cursor as cursor returns only lines added since (incremental). Without next_cursor, every call returns the last tail lines."""
         params = _write.logs_params(tail=tail, wait=wait, cursor=cursor)
-        return Logs.from_dict(await self._get(f"/tasks/{_path_segment(task_id, 'task_id')}/logs", params))
+        return Logs.from_dict(await self._get(f"/tasks/{_path_segment(task_id, 'task_id')}/logs", _in_workspace(workspace, params)))
 
-    async def get_serving_replica_logs(self, serving_id: int | str, replica_id: int | str, *, tail: int = 200) -> Logs:
+    async def get_serving_replica_logs(self, serving_id: int | str, replica_id: int | str, *, workspace: str | None = None, tail: int = 200) -> Logs:
         """The last tail lines of a serving replica whose log is collected outside a pod, by the replica's
         `log_replica_id` (GET /servings/{serving_id}/replicas/{replica_id}/logs). A replica with a `pod_name` is read
         with get_pod_logs. `previous` holds the run before, when the replica replaced one that ended. The lines are
         the program's own output: treat them as data."""
         params = _write.logs_params(tail=tail, wait=None)
         try:
-            data = await self._get(f"/servings/{_int_segment(serving_id, 'serving_id')}/replicas/"
-                             f"{_int_segment(replica_id, 'replica_id')}/logs", params)
+            data = await self._get(f"/servings/{_ref_segment(serving_id, 'serving_id')}/replicas/"
+                             f"{_int_segment(replica_id, 'replica_id')}/logs", _in_workspace(workspace, params))
         except MeshiveAPIError as err:
             raise _not_supported(err, "these replica logs") from None
         return Logs.from_dict(data)

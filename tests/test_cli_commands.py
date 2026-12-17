@@ -3,6 +3,7 @@ import importlib
 from pathlib import Path
 import json
 import ssl
+import sys
 from datetime import date, datetime, timedelta, timezone
 
 import httpx
@@ -58,6 +59,9 @@ class FakeClient:
     """Fake client injected in place of meshive.cli.main.Meshive."""
 
     last_kwargs = None
+
+    def _workspace_or_default(self, workspace):
+        return workspace or "only-ns"
 
     def __init__(self, **kwargs):
         FakeClient.last_kwargs = kwargs
@@ -478,9 +482,59 @@ def test_workspace_given_is_not_replaced(capsys, monkeypatch):
     assert "pod-run" in capsys.readouterr().out
 
 
-def test_commands_on_an_existing_resource_still_need_the_workspace(capsys):
+def test_one_argument_short_means_the_personal_space(monkeypatch):
+    seen = []
+    real = FakeClient.get_pod
+    monkeypatch.setattr(FakeClient, "get_pod", lambda self, *a: seen.append(a) or real(self, *a))
+    assert cli.main(["pod", "pod-run"]) == 0                       # `pod WORKSPACE POD`, WORKSPACE left out
+    assert cli.main(["pod", "research", "pod-run"]) == 0
+    assert seen == [("pod-run", "only-ns"), ("pod-run", "research")]
+
+
+@pytest.mark.parametrize("argv, workspace, rest", [
+    (["pod-create", "Personal", "--template", "PyTorch", "train-1"], "Personal", {"name": "train-1", "template": "PyTorch"}),
+    (["pod-create", "--template", "7", "train-1"], None, {"name": "train-1", "template": 7}),
+    (["pod-create", "train-1", "--template", "7"], None, {"name": "train-1"}),
+    (["pod-stop", "train-1", "-o", "name"], None, {"pod_name": "train-1", "output": "name"}),
+    (["pod-stop", "research", "-o", "name", "train-1"], "research", {"pod_name": "train-1"}),
+    (["port-lock", "train-1", "8888"], None, {"pod_name": "train-1", "port": 8888}),
+    (["port-lock", "research", "train-1", "8888"], "research", {"port": 8888}),
+    (["port-key-roll", "train-1", "8888", "ci"], None, {"pod_name": "train-1", "key_id": "ci"}),
+    (["pod-exec", "train-1", "--", "python", "train.py", "--epochs", "3"], None, {"pod_name": "train-1"}),
+    (["pod-exec", "research", "train-1", "--", "ls"], "research", {"pod_name": "train-1"}),
+    (["pod-exec-status", "train-1", "run_1"], None, {"run_id": "run_1"}),
+    (["storage-create", "data", "--size", "20"], None, {"name": "data", "size": 20}),
+    (["models"], None, {}),
+    (["serving", "Qwen3", "-w", "research"], "research", {"serving_id": "Qwen3"}),
+    (["serving", "5"], None, {"serving_id": 5}),
+])
+def test_how_a_command_line_is_read(argv, workspace, rest):
+    args = cli._parse(argv)
+    assert args.workspace == workspace
+    assert {key: getattr(args, key) for key in rest} == rest
+
+
+@pytest.mark.parametrize("argv", [["pod-stop"], ["workspace-delete"], ["workspace-update", "--name", "x"],
+                                  ["workspace-browser-sessions-revoke"]])
+def test_command_lines_that_stay_errors(argv, capsys):
+    """The commands about a workspace itself never pick one."""
+    with pytest.raises(SystemExit) as exit_:
+        cli.main(argv)
+    assert exit_.value.code == 2 and "usage: meshive " + argv[0] in capsys.readouterr().err
     with pytest.raises(SystemExit):
-        cli.main(["pod", "pod-run"])                              # `pod WORKSPACE POD_NAME` — no default
+        cli.main(["pod-stop", "a", "b", "c"])
+
+
+def test_a_change_says_which_workspace_was_left_out(monkeypatch, capsys):
+    """`pod-delete research` may be a forgotten pod name: the command says where it runs, with --yes too."""
+    monkeypatch.setattr(FakeClient, "_default_workspace_name", "Personal", raising=False)
+    monkeypatch.setattr(sys, "stdin", type("Tty", (), {"isatty": lambda self: True, "readline": lambda self: "n\n"})())
+    assert cli.main(["pod-delete", "research"]) == 2
+    assert capsys.readouterr().err == "Using workspace Personal.\nDelete pod research? [y/N] "
+    assert cli.main(["pod-delete", "ns", "train-1"]) == 2
+    assert capsys.readouterr().err == "Delete pod train-1? [y/N] "
+    assert cli.main(["pod", "train-1"]) == 0
+    assert "Using workspace" not in capsys.readouterr().err
 
 
 def test_pods_workspace_and_all_conflict(capsys):
@@ -1007,8 +1061,8 @@ def test_template_single_output(capsys):
     assert json.loads(capsys.readouterr().out) == {"id": 99}
     assert FakeClient.last_call == ("get_template", (99,), {"workspace": "ns"})
 
-    with pytest.raises(SystemExit):
-        cli.main(["template", "twelve"])   # argparse: usage error if not an int
+    assert cli.main(["template", "PyTorch 2.8", "--workspace", "ns"]) == 0
+    assert FakeClient.last_call == ("get_template", ("PyTorch 2.8",), {"workspace": "ns"})
 
 
 def test_servings_output_and_filters(capsys):
@@ -1348,7 +1402,7 @@ def test_transaction_shows_steps_in_order_and_the_reason(capsys):
 
 
 def test_transaction_needs_a_workspace_and_a_numeric_id(capsys):
-    for argv in (["transaction", "73216"], ["transaction", "ns", "abc"],
+    for argv in (["transaction", "abc"], ["transaction", "ns", "abc"],
                  ["transaction", "73216", "--workspace", "ns"]):      # the workspace is positional, as in `pod-start`
         with pytest.raises(SystemExit) as exit_:
             cli.main(argv)

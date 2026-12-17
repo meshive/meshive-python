@@ -4,7 +4,9 @@ import asyncio
 import importlib
 import io
 import json
+import ntpath
 import os
+import posixpath
 import stat
 import subprocess
 import sys
@@ -131,9 +133,9 @@ def test_add_refuses_what_isnt_one_line(text):
     assert api.requests == []
 
 
-def test_delete_needs_an_integer_id():
+def test_delete_needs_an_id_or_a_name():
     api = Api()
-    for bad in ("abc", "../7", True, -1):
+    for bad in (" ", "..", True, -1):
         with pytest.raises(ValueError):
             sync_client(api).delete_ssh_key(bad)
     assert api.requests == []
@@ -464,7 +466,6 @@ def test_ssh_key_remove(monkeypatch, capsys, non_tty_stdin):
     assert api.paths() == [("DELETE", KEYS_PATH + "/7")]
     assert "removed" in capsys.readouterr().out
     assert cli.main(["ssh-key", "remove", "--yes"]) == 2
-    assert cli.main(["ssh-key", "remove", "x;y", "--yes"]) == 2
     assert len(api.requests) == 1
 
 
@@ -686,16 +687,58 @@ def test_ssh_config_adds_the_include_when_the_only_one_is_inside_a_host_block(ho
 # =================================================================================================
 
 def test_find_ssh():
-    assert ssh_cli.find_ssh(which=lambda name: "/usr/bin/ssh") == "/usr/bin/ssh"
-    assert ssh_cli.find_ssh(platform="linux", which=lambda name: None, exists=lambda p: True) is None
+    linux = {"PATH": "/usr/local/bin:/usr/bin"}
+    assert ssh_cli.find_ssh(platform="linux", environ=linux, exists=lambda p: p == "/usr/bin/ssh") == "/usr/bin/ssh"
+    assert ssh_cli.find_ssh(platform="linux", environ=linux, exists=lambda p: False) is None
+    assert ssh_cli.find_ssh(platform="linux", environ={"PATH": ""}, exists=lambda p: True) is None
     builtin = r"D:\Win\System32\OpenSSH\ssh.exe"
-    assert ssh_cli.find_ssh(platform="win32", environ={"SystemRoot": "D:\\Win"}, which=lambda name: None,
+    assert ssh_cli.find_ssh(platform="win32", environ={"SystemRoot": "D:\\Win"},
                             exists=lambda p: p == builtin) == builtin
-    assert ssh_cli.find_ssh(platform="win32", environ={}, which=lambda name: None,
+    assert ssh_cli.find_ssh(platform="win32", environ={},
                             exists=lambda p: p == r"C:\Windows\System32\OpenSSH\ssh.exe") \
         == r"C:\Windows\System32\OpenSSH\ssh.exe"
-    assert ssh_cli.find_ssh(platform="win32", environ={"SystemRoot": "D:\\Win"}, which=lambda name: None,
-                            exists=lambda p: False) is None
+    assert ssh_cli.find_ssh(platform="win32", environ={"SystemRoot": "D:\\Win"}, exists=lambda p: False) is None
+    git = r"C:\Program Files\Git\usr\bin\ssh.exe"
+    windows = {"PATH": r'C:\tools;"C:\Program Files\Git\usr\bin";C:\Windows', "SystemRoot": r"C:\Windows"}
+    assert ssh_cli.find_ssh(platform="win32", environ=windows, exists=lambda p: p in (git, builtin)) == git
+
+
+def test_find_ssh_without_path_uses_the_default_search_path_on_posix():
+    looked = []
+    assert ssh_cli.find_ssh(platform="linux", environ={}, exists=lambda p: looked.append(p) or False) is None
+    assert looked == [posixpath.join(folder, "ssh") for folder in os.defpath.split(":") if posixpath.isabs(folder)]
+    looked.clear()      # Windows has no such default: only the ssh that ships with Windows is tried
+    assert ssh_cli.find_ssh(platform="win32", environ={}, exists=lambda p: looked.append(p) or False) is None
+    assert looked == [r"C:\Windows\System32\OpenSSH\ssh.exe"]
+
+
+def test_find_ssh_never_runs_a_file_from_the_current_directory():
+    """A downloaded folder can hold a file called ssh. Only absolute PATH directories are searched, and on Windows
+    only ssh.exe, never ssh.cmd or ssh.bat (Windows itself would try the current directory first)."""
+    looked = []
+
+    def exists(path):
+        looked.append(path)
+        return not ntpath.isabs(path) and not posixpath.isabs(path) or path.lower().endswith((".cmd", ".bat"))
+
+    windows = {"PATH": r".;tools;;C:\scripts", "SystemRoot": r"C:\Windows"}
+    assert ssh_cli.find_ssh(platform="win32", environ=windows, exists=exists) is None
+    assert looked == [r"C:\scripts\ssh.exe", r"C:\Windows\System32\OpenSSH\ssh.exe"]
+    looked.clear()
+    assert ssh_cli.find_ssh(platform="linux", environ={"PATH": ":.:bin:/usr/bin"}, exists=exists) is None
+    assert looked == ["/usr/bin/ssh"]
+
+
+def test_find_ssh_here(tmp_path, monkeypatch):
+    """The same on this machine: an ssh in the current directory is not picked up."""
+    for name in ("ssh", "ssh.exe", "ssh.cmd", "ssh.bat"):
+        planted = tmp_path / name
+        planted.write_text("planted")
+        planted.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    found = ssh_cli.find_ssh(environ={"PATH": os.pathsep.join([".", "", str(tmp_path / "nothing")]),
+                                      "SystemRoot": str(tmp_path / "nowhere")})
+    assert found is None
 
 
 def test_proxy_ssh_paths():
@@ -705,7 +748,8 @@ def test_proxy_ssh_paths():
         == r'"C:\Program Files\Git\usr\bin\ssh.exe"'
     assert ssh_cli.proxy_ssh(platform="win32", found=r"C:\WINDOWS\System32\OpenSSH\ssh.exe") \
         == r'"C:\WINDOWS\System32\OpenSSH\ssh.exe"'
-    for odd in (r"C:\a%b\ssh.exe", 'C:\\a"b\\ssh.exe', "C:\\a\nb\\ssh.exe", r"C:\tools\ssh.bat"):
+    for odd in (r"C:\a%b\ssh.exe", 'C:\\a"b\\ssh.exe', "C:\\a\nb\\ssh.exe", r"C:\tools\ssh.bat", r".\ssh.EXE",
+                "ssh.exe"):
         assert ssh_cli.proxy_ssh(platform="win32", found=odd) == "ssh"
     section = _section("meshive-57e06965", proxy=r'"C:\Program Files\Git\usr\bin\ssh.exe"')
     assert r'    ProxyCommand "C:\Program Files\Git\usr\bin\ssh.exe" -T meshive-57e06965 meshive-sshd' in section

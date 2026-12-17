@@ -12,10 +12,11 @@ are kept as they are.
 """
 from __future__ import annotations
 
+import ntpath
 import os
+import posixpath
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -67,16 +68,32 @@ def check(connection: SshConnection) -> Target:
 
 # --- Finding and running ssh ---------------------------------------------------------------------------------------
 
+def _runnable(path: str) -> bool:
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
 def find_ssh(*, platform: str | None = None, environ: Mapping[str, str] | None = None,
-             which: Callable[[str], str | None] = shutil.which,
-             exists: Callable[[str], bool] = os.path.isfile) -> str | None:
-    """The OpenSSH client: `ssh` on PATH, and on Windows the one that ships with Windows when PATH has none."""
+             exists: Callable[[str], bool] = _runnable) -> str | None:
+    """The OpenSSH client: `ssh` in a PATH directory, and on Windows the one that ships with Windows when PATH has
+    none. Only absolute PATH directories are searched. The current directory is never one of them, though Windows
+    would look there first, and neither is a relative PATH entry: a file called ssh in the folder you are working
+    in (one you downloaded, say) is not run. On Windows only `ssh.exe` counts, not a script such as `ssh.cmd`."""
     platform = sys.platform if platform is None else platform
     environ = os.environ if environ is None else environ
-    found = which("ssh")
-    if found:
-        return found
-    if platform == "win32":
+    windows = platform == "win32"
+    paths = ntpath if windows else posixpath
+    name = "ssh.exe" if windows else "ssh"
+    search = environ.get("PATH")
+    if search is None and not windows:
+        search = os.defpath             # as for shutil.which; Windows' default ('.;C:\\bin') starts with the cwd
+    for folder in (search or "").split(";" if windows else ":"):
+        if windows:
+            folder = folder.strip().strip('"')
+        if folder and paths.isabs(folder):
+            candidate = paths.join(folder, name)
+            if exists(candidate):
+                return candidate
+    if windows:
         root = environ.get("SystemRoot") or environ.get("SYSTEMROOT") or r"C:\Windows"
         candidate = root.rstrip("\\/") + r"\System32\OpenSSH\ssh.exe"
         if exists(candidate):
@@ -127,7 +144,7 @@ def proxy_ssh(*, platform: str | None = None, found: str | None = None) -> str:
     platform = sys.platform if platform is None else platform
     if platform != "win32" or not found:
         return "ssh"
-    if any(ch in found for ch in '"%\r\n\t') or not found.lower().endswith(".exe"):
+    if any(ch in found for ch in '"%\r\n\t') or not found.lower().endswith(".exe") or not ntpath.isabs(found):
         return "ssh"
     return f'"{found}"'
 

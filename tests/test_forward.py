@@ -308,6 +308,8 @@ class Endpoint:
             writer.write(_answer(204, length=False))
         elif path == "/app-401":
             writer.write(_answer(401, [("WWW-Authenticate", "Basic")], b"sign in"))
+        elif path == "/fake-lock":          # an app's answer with the lock's status and header
+            writer.write(_answer(401, [("X-Meshive-Lock-Denied", "1")], b"locked"))
         elif path == "/says-too-much":      # an answer, and then one more that nobody asked for
             writer.write(_answer(200, body=b"asked for") + _answer(200, body=b"not asked for"))
         elif path == "/slow":               # an app that takes its time (the test never waits it out)
@@ -1755,17 +1757,30 @@ async def test_without_a_key_the_clients_own_headers_go_through():
 
 
 @scenario
-async def test_on_an_unlocked_port_the_key_is_kept_back_until_the_port_is_locked():
+async def test_on_an_unlocked_port_the_key_is_never_sent():
     """An unlocked port has no lock in front of the app to take the key out, so the key is not sent: the app has
-    no business seeing it. Once the endpoint says it is locked, the key goes out."""
+    no business seeing it. When the port is locked later, the forwarder asks to be started again."""
     async with forwarding(locked=False, send_key=False) as (forwarder, endpoint, said):
         assert (await ask(forwarder, "GET", "/echo")).status == 200
         assert endpoint.keys == [[]] and "mshv_" not in json.dumps(endpoint.requests[-1]["headers"])
         endpoint.locked = True                              # someone locks the port
-        assert (await ask(forwarder, "GET", "/echo")).status == 401     # passed on as it is
-        assert (await ask(forwarder, "GET", "/echo")).status == 200     # from the next request on, with the key
-        assert endpoint.keys == [[], [], [KEY]]
-        assert sum("is locked now" in line for line in said) == 1 and KEY not in "\n".join(said)
+        for _ in range(3):
+            assert (await ask(forwarder, "GET", "/echo")).status == 401     # passed on as it is, still no key
+        assert endpoint.keys == [[], [], [], []]
+        notices = [line for line in said if "not locked when forwarding started" in line]
+        assert len(notices) == 1 and "start `meshive port-forward` again" in notices[0]
+        assert KEY not in "\n".join(said)
+
+
+@scenario
+async def test_only_the_lock_state_read_at_start_decides_whether_the_key_is_sent():
+    """No answer from the port turns sending on, whatever its status or headers."""
+    async with forwarding(locked=False, send_key=False) as (forwarder, endpoint, said):
+        assert (await ask(forwarder, "GET", "/fake-lock")).status == 401
+        for _ in range(3):
+            assert (await ask(forwarder, "GET", "/echo")).status == 200
+        assert all(keys == [] for keys in endpoint.keys)
+        assert KEY not in json.dumps([r["headers"] for r in endpoint.requests]) and KEY not in "\n".join(said)
 
 
 @scenario
@@ -1929,7 +1944,21 @@ def test_command_forwards_an_unlocked_port_without_a_key(command, capsys, monkey
     assert command("ws", "p-0", "8080") == 0
     forwarder, _ = command.started[-1]
     assert forwarder._key == KEY and forwarder._send_key is False
-    assert "sent only if the port is locked later" in capsys.readouterr().err
+    assert "the one given is not sent: if you lock the port, start this again" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("state, sent", [("locked", True), ("locking", False), (None, True)])
+def test_command_sends_the_key_only_while_the_lock_is_in_effect(command, capsys, monkeypatch, state, sent):
+    endpoints = [dict(e) for e in POD["template"]["endpoints"]]
+    if state:
+        endpoints[0]["lockState"] = state
+    command.pod = {**POD, "template": {"endpoints": endpoints}}
+    monkeypatch.setenv("MESHIVE_ACCESS_KEY", KEY)
+    assert command("ws", "p-0", "8188") == 0
+    forwarder, _ = command.started[-1]
+    assert forwarder._key == KEY and forwarder._send_key is sent
+    err = capsys.readouterr().err
+    assert ("still being applied, so the access key is not sent yet" in err) is (not sent)
 
 
 def test_command_on_a_server_that_reports_no_locks(command, capsys):

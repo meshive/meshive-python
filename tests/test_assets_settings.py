@@ -149,7 +149,7 @@ def test_register_bucket_objects_checks_the_shape_only():
     with pytest.raises(ValueError, match="name"):
         client.register_bucket_objects(9, ["a.jpg"], workspace="ws", name="  ")
     with pytest.raises(ValueError, match="credential_id"):
-        client.register_bucket_objects("../x", ["a.jpg"], workspace="ws", name="cats")
+        client.register_bucket_objects("..", ["a.jpg"], workspace="ws", name="cats")
     # How many objects one call may register is the server's limit, not the SDK's.
     api = Api({("POST", f"{SDK}/storage-credentials/9/register"): (201, REGISTERED)})
     sync_client(api).register_bucket_objects(9, [f"k/{i}" for i in range(1200)], workspace="ws", name="many")
@@ -269,7 +269,7 @@ def test_set_asset_storage_setting():
     managed = client.set_asset_storage_setting("ws", None)
     # Meshive storage is an explicit null, so the server can't read it as "no change".
     assert api.body("PUT", path) == {"bucketId": None} and managed.managed
-    for bad in (True, "9", 1.5, -1):
+    for bad in (True, " ", 1.5, -1):
         with pytest.raises(ValueError):
             client.set_asset_storage_setting("ws", bad)
 

@@ -419,9 +419,11 @@ class _Connection:
 class Forwarder:
     """Listens on 127.0.0.1 and passes requests on to `https://<host>`; see the module docstring.
 
-    `key` is the port's access key (None without one). With `send_key=False` it is held back until the endpoint
-    says it is locked: an unlocked port's requests reach the app as they are, headers included, and the key is
-    none of the app's business. `connect_to` and `ssl_context` exist for tests, which stand in for the endpoint on
+    `key` is the port's access key (None without one). With `send_key=False` (the port's lock was not in effect
+    when forwarding started) it is never sent: an unlocked port's requests reach the app as they are, headers
+    included, and the key is none of the app's business. Only the lock state read from the API at start decides
+    this; no answer from the port turns sending on. When the port is locked later, the forwarder asks to be
+    started again. `connect_to` and `ssl_context` exist for tests, which stand in for the endpoint on
     a local port; certificate and host name are checked in every case.
     """
 
@@ -537,9 +539,9 @@ class Forwarder:
                                  f"Create a key with `{self._key_command}`, put it in {ENV_ACCESS_KEY} (or pass "
                                  "--key-file) and start `meshive port-forward` again.")
         elif not self._send_key:
-            self._send_key = True
-            self._once("locked now", f"{self._port_label} is locked now: the access key is sent from the next "
-                                     "request on.")
+            self._once("locked now", f"{self._port_label} answered that it is locked, but it was not locked when "
+                                     "forwarding started, so the access key is not sent. If you locked it, stop "
+                                     "this and start `meshive port-forward` again: the key is then sent.")
         else:
             self._once("rejected", "The access key was rejected (401): it may be expired, revoked or made for "
                                    "another port (a key made a few seconds ago may not work yet: try again "
@@ -1159,7 +1161,10 @@ def cmd_forward(client: Meshive, args: argparse.Namespace, output: str, color: b
                         "passed with --key-file. (`-o name` prints only the value.)"), file=sys.stderr)
         return 2
 
-    forwarder = Forwarder(host, port=port, listen_port=listen, key=key, send_key=bool(endpoint.locked),
+    # The key goes out only while the lock is in front of the app: chosen and in effect (servers that don't report
+    # the state say only whether it is chosen).
+    lock_in_effect = bool(endpoint.locked) and endpoint.lock_state in (None, "locked")
+    forwarder = Forwarder(host, port=port, listen_port=listen, key=key, send_key=lock_in_effect,
                           allow_origins=args.allow_origin or (), verbose=args.verbose, key_command=key_command,
                           port_label=f"Port {args.port} of pod {args.pod_name}")
 
@@ -1174,7 +1179,10 @@ def cmd_forward(client: Meshive, args: argparse.Namespace, output: str, color: b
         notes = []
         if not endpoint.locked:
             notes.append(f"Port {args.port} is not locked, so no access key is needed"
-                         + (" (the one given is sent only if the port is locked later)." if key else "."))
+                         + (" (the one given is not sent: if you lock the port, start this again)." if key else "."))
+        elif not lock_in_effect:
+            notes.append(f"The lock on port {args.port} is still being applied, so the access key is not sent yet. "
+                         "Start this again in a moment to use it.")
         if pod.status and pod.status.lower() != "running":
             notes.append(f"Pod {args.pod_name} is {pod.status}: requests fail until it runs.")
         notes.append("Programs on this computer reach the port through this address without a key. "
@@ -1273,8 +1281,8 @@ def add_parser(sub: "argparse._SubParsersAction[argparse.ArgumentParser]", commo
                     "from --key-file, never from the command line; create one with `meshive port-key-create`. A "
                     "port that isn't locked needs no key. Requests made by web pages on other sites are refused; "
                     "programs on this computer that can connect to 127.0.0.1 are not.")
-    p.add_argument("workspace", help="Workspace ID (namespace name).")
-    p.add_argument("pod_name", help="Pod ID (pod name).")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
+    p.add_argument("pod_name", help="Pod name or ID.")
     p.add_argument("port", type=int, help="Port number, as `meshive pod` lists it.")
     p.add_argument("--listen", type=int, default=None, metavar="PORT",
                    help="Local port to listen on (default: the same number as the pod's port; 0 picks a free one).")

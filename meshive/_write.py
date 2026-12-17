@@ -60,6 +60,20 @@ def _optional_int(value: Any, name: str, *, minimum: int = 1) -> int | None:
     return value
 
 
+def _ref(value: Any, name: str) -> int | str:
+    """A resource that has a numeric ID and a name: the ID (5 or "5"), or the name, which the server looks up."""
+    if isinstance(value, str) and value.strip():
+        text = value.strip()
+        return int(text) if text.isascii() and text.isdigit() else text
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an ID (a positive integer) or a name")
+    return value
+
+
+def _optional_ref(value: Any, name: str) -> int | str | None:
+    return None if value is None else _ref(value, name)
+
+
 def _price(value: Any, name: str) -> str | None:
     if value is None:
         return None
@@ -341,7 +355,7 @@ def workspace_update_body(name: str) -> dict[str, Any]:
 
 # --- Pods ---------------------------------------------------------------------
 
-def pod_body(name: str, template_id: int, *, gpu_model: str | None, gpu_count: int, gpu_vram_gb: int | None,
+def pod_body(name: str, template_id: int | str, *, gpu_model: str | None, gpu_count: int, gpu_vram_gb: int | None,
              rental_type: str, vcpu: int | None, ram_gb: int | None,
              volumes: Any, env: Mapping[str, Any] | None, secret_keys: Iterable[str] | None, ports: Any,
              command: str | None, internet_premium: bool, uptime_premium: bool, cpu_premium: bool,
@@ -349,11 +363,10 @@ def pod_body(name: str, template_id: int, *, gpu_model: str | None, gpu_count: i
              harvest_destination: Any = None, local_volumes: Any = None, cpu_line: str | None = None,
              template_ports: Any = None, model_set: str | None = None,
              watched_template_folders: Mapping[str, Any] | None = None,
-             hf_token_id: int | None = None, lock_public_ports: bool = True) -> dict[str, Any]:
+             hf_token_id: int | str | None = None, lock_public_ports: bool = True) -> dict[str, Any]:
     """POST /pods (and its estimate) body. Every exposed port in `ports` carries `locked`: its own value, or
     lock_public_ports. The ports the template opens get theirs from lock_template_ports, once the template is read."""
-    if isinstance(template_id, bool) or not isinstance(template_id, int) or template_id < 0:
-        raise ValueError("template_id must be a non-negative integer")
+    template_id = _ref(template_id, "template_id")
     if not isinstance(lock_public_ports, bool):
         raise ValueError("lock_public_ports must be an explicit boolean")
     # How many GPUs one pod may take is the server's rule; only the type is checked here.
@@ -400,7 +413,7 @@ def pod_body(name: str, template_id: int, *, gpu_model: str | None, gpu_count: i
         "modelSet": model_set.strip() if isinstance(model_set, str) and model_set.strip() else None,
         # Quick Deploy templates whose model set is gated on Hugging Face: the user's own workspace token
         # (list_hf_tokens → id), as the console's Quick Deploy panel sends it. Omitted = none.
-        "hfTokenId": _optional_int(hf_token_id, "hf_token_id"),
+        "hfTokenId": _optional_ref(hf_token_id, "hf_token_id"),
     })
 
 
@@ -426,7 +439,7 @@ _POD_UPDATE_CHANGES = ("name", "templateId", "rentalType", "gpuModel", "gpuVramG
                        "removeInputAssets")
 
 
-def pod_update_body(*, name: str | None = None, template_id: int | None = None, rental_type: str | None = None,
+def pod_update_body(*, name: str | None = None, template_id: int | str | None = None, rental_type: str | None = None,
                     gpu_model: str | None = None, gpu_vram_gb: int | None = None, gpu_count: int | None = None,
                     vcpu: int | None = None, ram_gb: int | None = None, cpu_line: str | None = None,
                     env: Mapping[str, Any] | None = None, secret_keys: Iterable[str] | None = None,
@@ -449,8 +462,7 @@ def pod_update_body(*, name: str | None = None, template_id: int | None = None, 
     if not isinstance(lock_public_ports, bool):
         raise ValueError("lock_public_ports must be an explicit boolean")
     lock = lock_public_ports
-    if template_id is not None and (isinstance(template_id, bool) or not isinstance(template_id, int) or template_id < 0):
-        raise ValueError("template_id must be a non-negative integer")
+    template_id = _optional_ref(template_id, "template_id")
     if command is not None and not isinstance(command, str):
         raise ValueError("command must be a string ('' goes back to the template's command)")
     env_out, secrets = _env(env, secret_keys)
@@ -552,8 +564,8 @@ def _harvest_destination(value: Any) -> dict[str, Any] | None:
         mode = value.get("mode", "managed")
         if mode not in ("managed", "user_s3"):
             raise ValueError("harvest_destination.mode must be 'managed' or 'user_s3'")
-        return _drop_none({"mode": mode, "credentialId": _optional_int(value.get("credential_id"),
-                                                                       "harvest_destination.credential_id", minimum=0)})
+        return _drop_none({"mode": mode, "credentialId": _optional_ref(value.get("credential_id"),
+                                                                       "harvest_destination.credential_id")})
     raise ValueError("harvest_destination must be 'managed' or a mapping")
 
 
@@ -742,7 +754,7 @@ def storage_update_body(*, name: str | None = None, size_gb: int | None = None, 
 
 # --- Serving ------------------------------------------------------------------
 
-def model_body(huggingface_repo: str, *, hf_token_id: int | None = None, name: str | None = None,
+def model_body(huggingface_repo: str, *, hf_token_id: int | str | None = None, name: str | None = None,
                framework: str | None = None, context_length: int | None = None,
                input_modalities: str | Iterable[str] | None = None) -> dict[str, Any]:
     """Body for detecting/registering a serving model. HF tokens are accepted only as the id of one saved in the workspace (the value is never sent).
@@ -760,7 +772,7 @@ def model_body(huggingface_repo: str, *, hf_token_id: int | None = None, name: s
         raise ValueError('input_modalities must not be empty; leave it out to let the server tell')
     return _drop_none({
         "huggingfaceRepo": _require_str(huggingface_repo, "huggingface_repo").strip(),
-        "hfTokenId": _optional_int(hf_token_id, "hf_token_id", minimum=0), "modelName": name or None,
+        "hfTokenId": _optional_ref(hf_token_id, "hf_token_id"), "modelName": name or None,
         "framework": framework, "contextLength": _optional_int(context_length, "context_length"),
         "inputModalities": modalities,
     })
@@ -768,7 +780,7 @@ def model_body(huggingface_repo: str, *, hf_token_id: int | None = None, name: s
 
 def asset_import_body(target: str, *, name: str | None = None, asset_type: str | None = None,
                       revision: str | None = None, paths: Iterable[str] | None = None,
-                      hf_token_id: int | None = None, civitai_key_id: int | None = None) -> dict[str, Any]:
+                      hf_token_id: int | str | None = None, civitai_key_id: int | str | None = None) -> dict[str, Any]:
     """Pick the source from `target` alone — `owner/name` or a huggingface.co URL = huggingface, a civitai.com URL =
     civitai, any other http(s) URL = a single direct-link file (url). Tokens and keys only as the id of one saved in the workspace."""
     target = _require_str(target, "target").strip()
@@ -790,8 +802,8 @@ def asset_import_body(target: str, *, name: str | None = None, asset_type: str |
     else:
         raise ValueError("target must be a Hugging Face repo (owner/name) or an http(s) URL")
     return _drop_none({
-        **body, "hfRevision": revision or None, "hfTokenId": _optional_int(hf_token_id, "hf_token_id", minimum=0),
-        "civitaiKeyId": _optional_int(civitai_key_id, "civitai_key_id", minimum=0),
+        **body, "hfRevision": revision or None, "hfTokenId": _optional_ref(hf_token_id, "hf_token_id"),
+        "civitaiKeyId": _optional_ref(civitai_key_id, "civitai_key_id"),
         "pathFilters": [p for p in ([paths] if isinstance(paths, str) else paths or []) if p] or None,
         "name": name or None, "assetType": asset_type.strip().lower() if asset_type else None,
     })
@@ -843,18 +855,16 @@ def file_download_body(file_ids: str | Iterable[str]) -> dict[str, Any]:
     return {"fileIds": ids}
 
 
-def asset_export_body(*, bucket_id: int, prefix: str | None = None) -> dict[str, Any]:
+def asset_export_body(*, bucket_id: int | str, prefix: str | None = None) -> dict[str, Any]:
     """Body for copying an asset to a connected bucket. prefix = the folder in the bucket (server default if omitted)."""
-    if isinstance(bucket_id, bool) or not isinstance(bucket_id, int) or bucket_id < 0:
-        raise ValueError("bucket_id must be a non-negative integer (a credential_id from list_storage_credentials)")
+    bucket_id = _ref(bucket_id, "bucket_id")
     return _drop_none({"bucketId": bucket_id, "prefix": _require_str(prefix, "prefix") if prefix is not None else None})
 
 
-def asset_hf_upload_body(*, hf_repo: str, hf_token_id: int, private: bool = True,
+def asset_hf_upload_body(*, hf_repo: str, hf_token_id: int | str, private: bool = True,
                          path_in_repo: str | None = None) -> dict[str, Any]:
     """Body for uploading an asset to a Hugging Face repo ("owner/name") with a saved token that can write to it."""
-    if isinstance(hf_token_id, bool) or not isinstance(hf_token_id, int) or hf_token_id < 0:
-        raise ValueError("hf_token_id must be a non-negative integer (a token id from list_hf_tokens)")
+    hf_token_id = _ref(hf_token_id, "hf_token_id")
     if not isinstance(private, bool):
         raise ValueError("private must be True or False")
     return _drop_none({"hfRepo": _require_str(hf_repo, "hf_repo"), "hfTokenId": hf_token_id, "private": private,
@@ -862,14 +872,14 @@ def asset_hf_upload_body(*, hf_repo: str, hf_token_id: int, private: bool = True
 
 
 def open_asset_import_body(*, entries: str | Iterable[str] | None = None, model_set: str | None = None,
-                           hf_token_id: int | None = None) -> dict[str, Any]:
+                           hf_token_id: int | str | None = None) -> dict[str, Any]:
     """Body for importing catalog entries or every file of one model set as linked assets. Exactly one of the two."""
     slugs = _strings(entries, "entries")
     if (slugs is None) == (model_set is None):
         raise ValueError("pass either entries (catalog entry slugs) or model_set (a set slug), not both")
     return _drop_none({"entrySlugs": slugs,
                        "modelSet": _require_str(model_set, "model_set") if model_set is not None else None,
-                       "hfTokenId": _optional_int(hf_token_id, "hf_token_id", minimum=0)})
+                       "hfTokenId": _optional_ref(hf_token_id, "hf_token_id")})
 
 
 def file_batch_part_urls_body(file_id: str, part_numbers: Iterable[int] = ()) -> dict[str, Any]:
@@ -947,11 +957,10 @@ def attach_plan_body(selections: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     return {"selections": out}
 
 
-def serving_deploy_body(model_registration_id: int, *, price_cap_per_hour: Any, min_replicas: int,
+def serving_deploy_body(model_registration_id: int | str, *, price_cap_per_hour: Any, min_replicas: int,
                         max_replicas: int, autoscale: bool, max_context_tokens: int | None,
-                        share_idle_capacity: bool, output_bucket_id: int | None = None) -> dict[str, Any]:
-    if isinstance(model_registration_id, bool) or not isinstance(model_registration_id, int) or model_registration_id < 0:
-        raise ValueError("model_registration_id must be a non-negative integer")
+                        share_idle_capacity: bool, output_bucket_id: int | str | None = None) -> dict[str, Any]:
+    model_registration_id = _ref(model_registration_id, "model_registration_id")
     if isinstance(min_replicas, bool) or not isinstance(min_replicas, int) or min_replicas < 0:
         raise ValueError("min_replicas must be an integer >= 0")
     if isinstance(max_replicas, bool) or not isinstance(max_replicas, int) or max_replicas < max(1, min_replicas):
@@ -964,12 +973,12 @@ def serving_deploy_body(model_registration_id: int, *, price_cap_per_hour: Any, 
         "autoscale": bool(autoscale), "priceCapPerHourUsd": cap,
         "maxContextTokens": _optional_int(max_context_tokens, "max_context_tokens"),
         "shareIdleCapacity": bool(share_idle_capacity),
-        "outputBucketId": _optional_int(output_bucket_id, "output_bucket_id"),
+        "outputBucketId": _optional_ref(output_bucket_id, "output_bucket_id"),
     })
 
 
 def serving_scale_body(*, min_replicas: int | None, max_replicas: int | None, autoscale: bool | None,
-                       price_cap_per_hour: Any, output_bucket_id: int | None = None, managed_output: bool = False,
+                       price_cap_per_hour: Any, output_bucket_id: int | str | None = None, managed_output: bool = False,
                        share_idle_capacity: bool | None = None) -> dict[str, Any]:
     if managed_output and output_bucket_id is not None:
         raise ValueError("pass output_bucket_id or managed_output=True, not both")
@@ -978,7 +987,7 @@ def serving_scale_body(*, min_replicas: int | None, max_replicas: int | None, au
         "maxReplicas": _optional_int(max_replicas, "max_replicas"),
         "autoscale": None if autoscale is None else bool(autoscale),
         "priceCapPerHourUsd": _price(price_cap_per_hour, "price_cap_per_hour"),
-        "outputBucketId": _optional_int(output_bucket_id, "output_bucket_id"),
+        "outputBucketId": _optional_ref(output_bucket_id, "output_bucket_id"),
         # Only sent when true: it moves the serving's outputs back to Meshive storage.
         "managedOutput": True if managed_output else None,
         "shareIdleCapacity": _flag(share_idle_capacity, "share_idle_capacity"),
@@ -1063,24 +1072,22 @@ def _task_project(project: Any) -> dict[str, Any] | None:
     })
 
 
-def _task_output_bucket(value: Any) -> tuple[bool, int | None]:
+def _task_output_bucket(value: Any) -> tuple[bool, int | str | None]:
     """(send it, value): None → not sent (the workspace's default), "managed" → an explicit null (Meshive storage),
-    a bucket id → that id."""
+    a bucket's id or label → that bucket."""
     if value is None:
         return False, None
     if value == "managed":
         return True, None
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError('output_bucket must be a bucket id (list_storage_credentials) or "managed"')
-    return True, value
+    return True, _ref(value, "output_bucket")
 
 
-def task_body(name: str, script: str | None, *, image: str | None, template_id: int | None, requirements: str | None,
+def task_body(name: str, script: str | None, *, image: str | None, template_id: int | str | None, requirements: str | None,
               env: Mapping[str, Any] | None, secret_keys: Iterable[str] | None, args: Iterable[str] | None,
               gpu_model: str | None, gpu_count: int | None, gpu_vram_gb: int | None, cpu_preset: str | None,
               max_duration: int, webhook_url: str | None, input_assets: Any, max_price_per_hour: Any,
               output_include: str | Iterable[str] | None = None, project: Any = None,
-              registry_login_id: int | None = None, output_bucket: Any = None) -> dict[str, Any]:
+              registry_login_id: int | str | None = None, output_bucket: Any = None) -> dict[str, Any]:
     script_text = script if isinstance(script, str) else ""
     if script is not None and not isinstance(script, str):
         raise ValueError("script must be a string (Python source)")
@@ -1102,8 +1109,8 @@ def task_body(name: str, script: str | None, *, image: str | None, template_id: 
     body = _drop_none({
         "name": _require_str(name, "name"), "script": script_text if project_body is None else None, "requirements": requirements or None,
         "project": project_body,
-        "templateId": _optional_int(template_id, "template_id", minimum=0), "image": image or None,
-        "registryLoginId": _optional_int(registry_login_id, "registry_login_id"),
+        "templateId": _optional_ref(template_id, "template_id"), "image": image or None,
+        "registryLoginId": _optional_ref(registry_login_id, "registry_login_id"),
         "env": env_out, "secretKeys": secrets, "args": [str(a) for a in (args or [])],
         "gpuModel": gpu_model or None, "gpuCount": _optional_int(gpu_count, "gpu_count"),
         "gpuVramGb": _optional_int(gpu_vram_gb, "gpu_vram_gb"), "cpuPreset": cpu_preset or None,
@@ -1261,10 +1268,7 @@ def asset_storage_setting_body(credential_id: Any) -> dict[str, Any]:
     storage (sent as an explicit null)."""
     if credential_id is None:
         return {"bucketId": None}
-    if isinstance(credential_id, bool) or not isinstance(credential_id, int) or credential_id < 0:
-        raise ValueError("credential_id must be a non-negative integer (a credential_id from "
-                         "list_storage_credentials), or None for Meshive storage")
-    return {"bucketId": credential_id}
+    return {"bucketId": _ref(credential_id, "credential_id")}
 
 
 # --- Account ------------------------------------------------------------------------
@@ -1462,7 +1466,7 @@ def fan_curve_body(mode: Any, points: Any = None) -> dict[str, Any]:
 # --- Image inspection and custom templates -------------------------------------
 
 
-def image_inspect_body(image: str, *, registry_login_id: int | None = None,
+def image_inspect_body(image: str, *, registry_login_id: int | str | None = None,
                        platform: str = "linux/amd64") -> dict[str, Any]:
     """POST /images/inspect body. platform is "os/arch" ("linux/amd64"); which ones exist is the server's list."""
     if not isinstance(platform, str) or platform.count("/") != 1:
@@ -1471,7 +1475,7 @@ def image_inspect_body(image: str, *, registry_login_id: int | None = None,
     if not os_name or not arch:
         raise ValueError('platform must be "os/arch", e.g. "linux/amd64"')
     body: dict[str, Any] = {"image": _require_str(image, "image"), "platformOs": os_name, "platformArch": arch}
-    login = _optional_int(registry_login_id, "registry_login_id")
+    login = _optional_ref(registry_login_id, "registry_login_id")
     if login is not None:
         body["registryLoginId"] = login
     return body
@@ -1619,7 +1623,7 @@ def template_body(*, name: Any = None, image: Any = None, description: Any = Non
     if semantic_paths is not None:
         body["semanticPaths"] = _template_semantic_paths(semantic_paths)
     if registry_login_id is not UNSET:
-        body["registryLoginId"] = _optional_int(registry_login_id, "registry_login_id")
+        body["registryLoginId"] = _optional_ref(registry_login_id, "registry_login_id")
     return body
 
 

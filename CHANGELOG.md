@@ -12,7 +12,7 @@ Upgrade with:
 pip install -U meshive
 ```
 
-## Unreleased
+## v1.15.0
 
 Call things by the names you see in the console: `meshive pod-stop Personal train-1`, or just
 `meshive pod-stop train-1`. IDs keep working everywhere.

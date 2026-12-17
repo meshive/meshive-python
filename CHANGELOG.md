@@ -12,21 +12,10 @@ Upgrade with:
 pip install -U meshive
 ```
 
-## v1.15.0
-
-Call things by the names you see in the console: `meshive pod-stop Personal train-1`, or just
-`meshive pod-stop train-1`. IDs keep working everywhere.
+## v1.16.0
 
 ### Added
 
-- **Names instead of IDs.** Arguments that took an ID now also take the name shown in the console: workspaces, pods,
-  storage, machines, assets, tasks, servings, models, templates (by name or image), connected buckets, Hugging Face
-  tokens, Civitai keys, registry logins, secrets, webhooks, inference keys, access keys, SSH keys and invites (by
-  email). Case and surrounding spaces don't count. The server looks the name up, so this needs no extra request.
-- **`workspace=` on calls that take one resource**, such as `get_task("nightly", workspace="research")` or
-  `delete_serving("Qwen3", workspace="research")` (CLI: `-w research`): where to look the name up. An ID needs none.
-- **`MeshiveNotice`**, a warning for a call that worked but uses something to change, such as the name a workspace had
-  before it got a number. The CLI prints it as one line on stderr.
 - **Pod auto-stop.** A pod can stop itself, the same way `stop_pod` stops it (its volumes stay, compute billing ends):
   a time stop for one run, after some minutes (`stop_after_minutes`, counted from when the pod starts running if it
   isn't running yet) or at a time (`stop_at`), and an idle stop that is kept across runs, after some minutes with no
@@ -60,6 +49,22 @@ Call things by the names you see in the console: `meshive pod-stop Personal trai
 - **`SpendingLimitError`**, raised instead of `InsufficientCreditError` (which it subclasses, so existing handlers
   still catch it) when a pod, task or serving is refused because a limit was reached. `err.scope` is `"workspace"` or
   `"account"`. Adding credit doesn't help: raise the limit or wait for the reset.
+
+## v1.15.0
+
+Call things by the names you see in the console: `meshive pod-stop Personal train-1`, or just
+`meshive pod-stop train-1`. IDs keep working everywhere.
+
+### Added
+
+- **Names instead of IDs.** Arguments that took an ID now also take the name shown in the console: workspaces, pods,
+  storage, machines, assets, tasks, servings, models, templates (by name or image), connected buckets, Hugging Face
+  tokens, Civitai keys, registry logins, secrets, webhooks, inference keys, access keys, SSH keys and invites (by
+  email). Case and surrounding spaces don't count. The server looks the name up, so this needs no extra request.
+- **`workspace=` on calls that take one resource**, such as `get_task("nightly", workspace="research")` or
+  `delete_serving("Qwen3", workspace="research")` (CLI: `-w research`): where to look the name up. An ID needs none.
+- **`MeshiveNotice`**, a warning for a call that worked but uses something to change, such as the name a workspace had
+  before it got a number. The CLI prints it as one line on stderr.
 
 ### Changed
 

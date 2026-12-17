@@ -287,6 +287,71 @@ def relative_time(dt: datetime | None, *, now: datetime | None = None) -> str:
     return "just now"
 
 
+def minutes(value: int) -> str:
+    """A number of minutes as the auto-stop options take it: 30 → '30m', 90 → '1h30m', 1440 → '1d'."""
+    days, rest = divmod(int(value), 1440)
+    hours, mins = divmod(rest, 60)
+    parts = [f"{days}d"] if days else []
+    if hours:
+        parts.append(f"{hours}h")
+    if mins or not parts:
+        parts.append(f"{mins}m")
+    return "".join(parts)
+
+
+def local_time(value: datetime) -> str:
+    """datetime → this computer's local time with its offset, to the minute: '2026-12-18T01:00+09:00'."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone().isoformat(timespec="minutes")
+
+
+def auto_stop_cell(auto_stop) -> str:
+    """A pod's auto-stop in a list: 'in 2 hours', '2h after start', '30m idle (in 12 minutes)', joined by ', ';
+    '-' when it is off."""
+    if auto_stop is None:
+        return "-"
+    if auto_stop.stopping:
+        return "stopping"
+    parts = []
+    if auto_stop.timer_at is not None:
+        parts.append(relative_time(auto_stop.timer_at))
+    elif auto_stop.timer_after_minutes:
+        parts.append(f"{minutes(auto_stop.timer_after_minutes)} after start")
+    if auto_stop.idle_minutes:
+        idle = f"{minutes(auto_stop.idle_minutes)} idle"
+        if auto_stop.idle_stop_at is not None:
+            idle += f" ({relative_time(auto_stop.idle_stop_at)})"
+        parts.append(idle)
+    return ", ".join(parts) or "-"
+
+
+def auto_stop_lines(auto_stop) -> list[str]:
+    """A pod's auto-stop for `meshive pod` and the auto-stop commands, one line per stop under an 'auto-stop:' label
+    ([] when it is off)."""
+    if auto_stop is None:
+        return []
+    lines: list[str] = []
+    if auto_stop.stopping:
+        lines.append("auto-stop is stopping the pod now")
+    if auto_stop.timer_at is not None:
+        lines.append(f"time stop {relative_time(auto_stop.timer_at)} ({local_time(auto_stop.timer_at)})")
+    elif auto_stop.timer_after_minutes:
+        lines.append(f"time stop {minutes(auto_stop.timer_after_minutes)} after the pod starts running")
+    if auto_stop.idle_minutes:
+        line = f"idle stop after {minutes(auto_stop.idle_minutes)} with no GPU, CPU, disk or network use"
+        if auto_stop.idle_state == "idle":
+            line += f"; idle now, stops {relative_time(auto_stop.idle_stop_at)}" if auto_stop.idle_stop_at else \
+                "; idle now"
+        elif auto_stop.idle_state == "active":
+            busy = [name for name, used in (auto_stop.idle_signals or {}).items() if used]
+            line += f"; in use now ({', '.join(busy)})" if busy else "; in use now"
+        elif auto_stop.idle_state == "unknown":
+            line += "; its use can't be read now"
+        lines.append(line)
+    return [f"{'auto-stop:' if i == 0 else '':<11}{line}" for i, line in enumerate(lines)]
+
+
 def render_table(
     headers: list[str],
     rows: list[list[str]],

@@ -91,6 +91,18 @@ class NotFoundError(MeshiveAPIError):
     """404 — resource (pod, user, ...) not found."""
 
 
+class AutoStopUnavailableError(NotFoundError):
+    """Auto-stop can't be turned on here: the platform has it turned off right now (`reason` "disabled", the
+    server's 404), or the server predates it (`reason` "unsupported"). Nothing was created or changed. For create_pod
+    and estimate_pod the SDK finds an older server before anything is sent, because such a server would create the pod
+    without auto-stop. While auto-stop is turned off, turning it off for a pod and reading it still work."""
+
+    def __init__(self, message: str, *, reason: str, title: str | None = "Auto-stop Unavailable",
+                 raw: object = None) -> None:
+        self.reason = reason
+        super().__init__(404, message, title=title, raw=raw)
+
+
 class InsufficientCreditError(MeshiveAPIError):
     """402 — the workspace's billing account doesn't have enough credit (when creating/starting pods, storage, tasks)."""
 

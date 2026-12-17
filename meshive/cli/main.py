@@ -131,6 +131,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  meshive pod-update <ws> <pod> --gpu MODEL [--estimate]\n"
             "  meshive pod-stop|pod-start|pod-restart|pod-delete <ws> <pod>\n"
             "    e.g. meshive pod-stop Personal my-pod, or just meshive pod-stop my-pod\n"
+            "  meshive pod-auto-stop <ws> <pod> --stop-after 2h | --stop-at 01:00 | --idle-stop 30m | --off\n"
+            "  meshive pod-keep-running <ws> <pod>  (postpone a coming auto-stop)\n"
             "  meshive storage-create <ws> <name> --size GiB  meshive storage-delete <ws> <pv>\n"
             "  meshive storage-update <ws> <pv> --size GiB\n"
             "  meshive storage-connect <ws> <pv>  (SSH and SFTP access to a storage)\n"
@@ -139,6 +141,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  meshive maintenance-schedule <machine> --reason R --start ISO --end ISO [--emergency]\n"
             "  meshive machine-list-for-rent|machine-unlist|machine-delete <machine>\n"
             "  meshive host-message-send <machine> --to WORKSPACE|all --title T\n"
+            "  meshive limits [set --monthly USD [--email-only]|remove] [-w WORKSPACE]  (monthly spending limit; no -w = account)\n"
             "  meshive feedback \"one line\" [--kind bug|idea|complaint] [--details TEXT]  (to the Meshive team)\n"
             "\n"
             "Run `meshive <command> --help` for filters and options.\n"
@@ -652,6 +655,11 @@ def _print_pods(pods: list[Pod], color: bool, show_workspace: bool = False) -> N
         aligns.append("l")
     headers += ["STATUS", "RENTAL", "PRICE/HR", "CREATED"]
     aligns += ["l", "l", "r", "l"]
+    # When each pod stops itself; the column is there only when a pod in the list has auto-stop on.
+    auto_stop = any(pod.auto_stop is not None for pod in pods)
+    if auto_stop:
+        headers.append("AUTO-STOP")
+        aligns.append("l")
 
     rows = []
     colors = []
@@ -664,6 +672,9 @@ def _print_pods(pods: list[Pod], color: bool, show_workspace: bool = False) -> N
         row += [fmt.status_cell(pod.status), pod.rental_type,
                 _pod_price(pod), fmt.relative_time(pod.created_at)]
         color_row += [fmt.status_color(pod.status), None, None, "dim"]
+        if auto_stop:
+            row.append(fmt.auto_stop_cell(pod.auto_stop))
+            color_row.append(None)
         rows.append(row)
         colors.append(color_row)
 
@@ -715,6 +726,10 @@ def _print_pod_failure(pod: Pod, color: bool) -> None:
         print(fmt.paint(fmt.clean(f"  {_shorten(output, 300)}"), "dim", color))
 
 
+# Stop reasons of a pod that its auto-stop stopped.
+_AUTO_STOP_REASONS = ("auto_stop_timer", "auto_stop_idle")
+
+
 def _print_pod(pod: Pod, color: bool, show_secrets: bool = False) -> None:
     created = "-"
     if pod.created_at:
@@ -738,7 +753,12 @@ def _print_pod(pod: Pod, color: bool, show_secrets: bool = False) -> None:
         print(f"premium:   {', '.join(premiums)}")
     if pod.waiting_mode:
         print(f"waiting:   for {fmt.clean(pod.waiting_mode.replace('_', ' '))}")
-    if pod.stop_reason_code and pod.stop_reason_code != "user":
+    for line in fmt.auto_stop_lines(pod.auto_stop):
+        print(fmt.clean(line))
+    if pod.stop_reason_code in _AUTO_STOP_REASONS:
+        # Auto-stop is the user's own setting, not the system stepping in.
+        print(fmt.clean(f"stopped by its auto-stop ({pod.stop_reason_detail or pod.stop_reason_code})"))
+    elif pod.stop_reason_code and pod.stop_reason_code != "user":
         reason = pod.stop_reason_code + (f": {pod.stop_reason_detail}" if pod.stop_reason_detail else "")
         print(fmt.paint(fmt.clean(f"stopped by the system ({reason})"), "yellow", color))
     if pod.same_node_unavailable_reason:
@@ -2262,7 +2282,7 @@ def _cmd_logout(args: argparse.Namespace) -> int:
 _OWN_WORKSPACE_COMMANDS = frozenset({"workspace-update", "workspace-delete", "workspace-browser-sessions-revoke"})
 # Commands that change something, spend credit or run something.
 _CHANGES = re.compile(r"-(create|update|delete|stop|start|restart|submit|deploy|register|upload|import|watch|exec|connect"
-                      r"|lock|unlock|preflight|roll|revoke)$")
+                      r"|lock|unlock|preflight|roll|revoke|keep-running)$")
 # Options named --workspace say where else to look, or narrow a list; leaving them out has its own meaning.
 
 

@@ -42,6 +42,7 @@ from ._version import __version__
 from . import _write
 from .exceptions import (
     AuthenticationError,
+    AutoStopUnavailableError,
     ConfigurationError,
     ConflictError,
     EndpointLockUnavailableError,
@@ -54,11 +55,13 @@ from .exceptions import (
     PodCreationFailedError,
     PortNotLockedError,
     RateLimitError,
+    SpendingLimitError,
     StorageConnectionError,
     WaitTimeoutError,
 )
 from .models import (
     ACTIVITY_OUTCOMES,
+    AutoStopResult,
     AccessKey,
     AccessKeyCreated,
     AssetSubsetCopy,
@@ -121,6 +124,8 @@ from .models import (
     HfTokenReferences,
     SecretUsage,
     WorkspaceSecret,
+    AccountSpendingLimit,
+    WorkspaceSpendingLimit,
     HostMessage,
     InstallCommand,
     FanCurve,
@@ -252,6 +257,15 @@ def _asset_literal_not_supported(err: MeshiveAPIError, what: str) -> MeshiveAPIE
         return NotFoundError(404, f"This Meshive API server does not support {what} yet (it predates this SDK "
                                   "release). Use the console for now.", raw=err.raw)
     return _not_supported(err, what)
+
+def _spending_limit_params(workspace: str | None) -> dict[str, Any] | None:
+    """`workspace` left out is the account limit, so unlike other calls no Personal space is filled in."""
+    return None if workspace is None else {"workspace": _query_value(workspace, "workspace")}
+
+
+def _spending_limit(data: Any, workspace: str | None) -> AccountSpendingLimit | WorkspaceSpendingLimit:
+    return (AccountSpendingLimit if workspace is None else WorkspaceSpendingLimit).from_dict(data)
+
 
 def _items(data: Any, *keys: str) -> list:
     """The rows of a list response: the list itself, or the first list under one of `keys`."""
@@ -747,6 +761,9 @@ def _retry_after(headers: httpx.Headers) -> float | None:
     return value if math.isfinite(value) and value >= 0 else None
 
 
+_SPENDING_LIMIT_CODE = "spending_limit_reached"
+
+
 def _raise_for_status(status_code: int, payload: Any, headers: httpx.Headers) -> None:
     """4xx/5xx → the matching MeshiveAPIError subclass."""
     if status_code < 400:
@@ -760,6 +777,10 @@ def _raise_for_status(status_code: int, payload: Any, headers: httpx.Headers) ->
     if status_code == 404:
         raise NotFoundError(status_code, message, **common)
     if status_code == 402:
+        detail = payload.get("detail") if isinstance(payload, dict) else None
+        if isinstance(detail, dict) and detail.get("code") == _SPENDING_LIMIT_CODE:
+            scope = detail.get("scope")
+            raise SpendingLimitError(status_code, message, scope=scope if isinstance(scope, str) else None, **common)
         raise InsufficientCreditError(status_code, message, **common)
     if status_code == 409:
         raise ConflictError(status_code, message, **common)
@@ -817,6 +838,50 @@ def _lock_unsupported(action: str) -> EndpointLockUnavailableError:
     return EndpointLockUnavailableError(
         "This Meshive API server does not support locking ports yet (it predates this SDK release) and would "
         f"open them to anyone with the URL, so nothing was sent. {_LOCK_WAY_OUT[action]}", reason="unsupported")
+
+
+_AUTO_STOP_DISABLED_CODE = "auto_stop_disabled"
+# What wasn't done when auto-stop can't be turned on: said in terms of the call that was refused.
+_AUTO_STOP_NOT_DONE = {"create": "nothing was created", "estimate": "nothing was estimated",
+                       "set": "nothing was changed"}
+_AUTO_STOP_WAY_OUT = {"create": "Leave the auto-stop arguments out to create the pod without it.",
+                      "estimate": "Leave the auto-stop arguments out to estimate the pod without it.",
+                      "set": "Turning auto-stop off still works."}
+_AUTO_STOP_UNSUPPORTED_WAY_OUT = {**_AUTO_STOP_WAY_OUT, "set": "Stop the pod with stop_pod when it is no longer needed."}
+
+
+def _auto_stop_supported(capabilities: Any) -> bool:
+    """Whether the server knows auto-stop at all: its capabilities carry pods.autoStop (true or false). A server
+    without the key predates auto-stop and would drop `autoStop` from a new pod's request without a word, so the pod
+    would run until someone stops it."""
+    pods = capabilities.get("pods") if isinstance(capabilities, dict) else None
+    return isinstance(pods, dict) and "autoStop" in pods
+
+
+def _auto_stop_unsupported(action: str) -> AutoStopUnavailableError:
+    return AutoStopUnavailableError(
+        f"This Meshive API server does not support auto-stop yet (it predates this SDK release), so "
+        f"{_AUTO_STOP_NOT_DONE[action]}. {_AUTO_STOP_UNSUPPORTED_WAY_OUT[action]}",
+        reason="unsupported")
+
+
+def _auto_stop_refused(err: MeshiveAPIError, action: str, *, route: bool = False) -> MeshiveAPIError:
+    """The server's 404 for a request that turns auto-stop on while the platform has it turned off, as an
+    AutoStopUnavailableError. With `route` (the auto-stop routes themselves) an older server's bare 404 or 405 is
+    one too. Any other error comes back as it is."""
+    if err.status_code == 404 and _error_code(err) == _AUTO_STOP_DISABLED_CODE:
+        refused = AutoStopUnavailableError(
+            f"Auto-stop is turned off on this Meshive server right now, so {_AUTO_STOP_NOT_DONE[action]}. "
+            f"{_AUTO_STOP_WAY_OUT[action]} Try again later.", reason="disabled", title=err.title, raw=err.raw)
+    elif route and (err.status_code == 405 or (err.status_code == 404 and err.title is None)):
+        refused = _auto_stop_unsupported(action)
+        refused.raw = err.raw
+    else:
+        return err
+    for name in ("idempotency_key", "operation_method", "operation_path"):
+        if hasattr(err, name):
+            setattr(refused, name, getattr(err, name))
+    return refused
 
 
 _LOCK_APPLYING = ("locking", "unlocking")
@@ -1922,6 +1987,20 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "template editing") from None
         return ResourceAction.from_dict(data, resource="template")
 
+    def _check_auto_stop(self, body: dict[str, Any], action: str) -> None:
+        """A new pod's auto-stop goes only to a server that knows it: one that doesn't would create the pod
+        without it. A capabilities read that fails (other than a missing route) raises."""
+        if "autoStop" not in body:
+            return
+        try:
+            capabilities = self._get("/capabilities", prefix="/v1")
+        except MeshiveAPIError as err:
+            if err.status_code not in (404, 405):
+                raise
+            capabilities = None
+        if not _auto_stop_supported(capabilities):
+            raise _auto_stop_unsupported(action)
+
     def _check_template_locks(self, body: dict[str, Any], action: str) -> None:
         """A template body that locks a public port goes only to a server that knows port locks: one that doesn't
         would drop the value. A capabilities read that fails (other than a missing route) raises."""
@@ -2155,11 +2234,14 @@ class Meshive(_BaseClient):
                      harvest_destination: Any = None, local_volumes: Any = None,
                      cpu_line: str | None = None, template_ports: Any = None,
                      model_set: str | None = None, watched_template_folders: Any = None,
-                     hf_token_id: int | str | None = None, lock_public_ports: bool = True) -> PodEstimate:
+                     hf_token_id: int | str | None = None, lock_public_ports: bool = True,
+                     stop_after_minutes: int | None = None, stop_at: datetime | str | None = None,
+                     idle_stop_minutes: int | None = None) -> PodEstimate:
         """Pod estimate — creates nothing (read scope is enough). Same arguments as create_pod; the price includes any
         new local_volumes (breakdown "local_storage"), and `model_set` describes the model set when one is given.
         `port_locks` lists the lock each public port would get, and a lock the server can't give is refused here
-        as it would be by create_pod (EndpointLockUnavailableError)."""
+        as it would be by create_pod (EndpointLockUnavailableError). Auto-stop arguments for a server that predates
+        auto-stop are refused here too (AutoStopUnavailableError)."""
         workspace = self._workspace_or_default(workspace)
         params = {"workspace": _query_value(workspace, "workspace")}
         body = _write.pod_body(name, template_id, gpu_model=gpu_model, gpu_count=gpu_count, gpu_vram_gb=gpu_vram_gb,
@@ -2171,12 +2253,14 @@ class Meshive(_BaseClient):
                                harvest_destination=harvest_destination, local_volumes=local_volumes,
                                cpu_line=cpu_line, template_ports=template_ports, model_set=model_set,
                                watched_template_folders=watched_template_folders, hf_token_id=hf_token_id,
-                               lock_public_ports=lock_public_ports)
+                               lock_public_ports=lock_public_ports, stop_after_minutes=stop_after_minutes,
+                               stop_at=stop_at, idle_stop_minutes=idle_stop_minutes)
+        self._check_auto_stop(body, "estimate")
         locks = self._pod_port_locks(body, template_id, params["workspace"], lock_public_ports, "create")
         try:
             data = self._send("POST", "/pods/estimate", params=params, json=body)
         except MeshiveAPIError as err:
-            raise _lock_refused(err, "create") from None
+            raise _auto_stop_refused(_lock_refused(err, "create"), "estimate") from None
         estimate = PodEstimate.from_dict(data)
         estimate.port_locks = locks
         return estimate
@@ -2191,7 +2275,9 @@ class Meshive(_BaseClient):
                    harvest_destination: Any = None, idempotency_key: str | None = None, local_volumes: Any = None,
                    cpu_line: str | None = None, template_ports: Any = None,
                    model_set: str | None = None, watched_template_folders: Any = None,
-                   hf_token_id: int | str | None = None, lock_public_ports: bool = True) -> PodCreated:
+                   hf_token_id: int | str | None = None, lock_public_ports: bool = True,
+                   stop_after_minutes: int | None = None, stop_at: datetime | str | None = None,
+                   idle_stop_minutes: int | None = None) -> PodCreated:
         """Create a pod (202 accepted). It is billed hourly — check the price with estimate_pod first;
         max_price_per_hour caps the final hourly compute price. Placement above it can fail asynchronously.
         Storage (including the automatic PV) and asset storage charges are separate and not covered by the cap.
@@ -2241,7 +2327,16 @@ class Meshive(_BaseClient):
         template first so that each of its public ports is sent with a lock value, and `port_locks` on the result
         lists what was sent ({port: locked}); pass it to wait_for_new_pod to have the new pod checked.
         When the server can't lock ports (the platform has locking turned off, or the server predates it),
-        EndpointLockUnavailableError is raised and nothing is created: the pod is never created open instead."""
+        EndpointLockUnavailableError is raised and nothing is created: the pod is never created open instead.
+
+        stop_after_minutes, stop_at and idle_stop_minutes turn auto-stop on from the start, as the console's create
+        screen does (see set_auto_stop): the pod stops itself, as stop_pod stops it, stop_after_minutes after it starts
+        running, at stop_at (a timezone-aware datetime, or an ISO 8601 string with an offset; a time without a time
+        zone is refused with ValueError), or after idle_stop_minutes in which its GPU, CPU, disk and network were all
+        unused. Give at most one of stop_after_minutes and stop_at. A server that predates auto-stop would create the
+        pod without it, so the SDK checks first and raises AutoStopUnavailableError (reason "unsupported") without
+        creating anything; while the platform has auto-stop turned off the server refuses the same way (reason
+        "disabled")."""
         workspace = self._workspace_or_default(workspace)
         params = {"workspace": _query_value(workspace, "workspace")}
         body = _write.pod_body(name, template_id, gpu_model=gpu_model, gpu_count=gpu_count, gpu_vram_gb=gpu_vram_gb,
@@ -2253,13 +2348,15 @@ class Meshive(_BaseClient):
                                harvest_destination=harvest_destination, local_volumes=local_volumes,
                                cpu_line=cpu_line, template_ports=template_ports, model_set=model_set,
                                watched_template_folders=watched_template_folders, hf_token_id=hf_token_id,
-                               lock_public_ports=lock_public_ports)
+                               lock_public_ports=lock_public_ports, stop_after_minutes=stop_after_minutes,
+                               stop_at=stop_at, idle_stop_minutes=idle_stop_minutes)
+        self._check_auto_stop(body, "create")
         locks = self._pod_port_locks(body, template_id, params["workspace"], lock_public_ports, "create")
         try:
             data = self._send("POST", "/pods", params=params, json=body, idempotency_key=idempotency_key,
                               long_running="modelSet" in body or "hfTokenId" in body)
         except MeshiveAPIError as err:
-            raise _lock_refused(err, "create") from None
+            raise _auto_stop_refused(_lock_refused(err, "create"), "create") from None
         created = PodCreated.from_dict(data)
         created.port_locks = locks
         return created
@@ -2270,6 +2367,68 @@ class Meshive(_BaseClient):
         data = self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/stop",
                              params={"workspace": _query_value(workspace, "workspace")}, idempotency_key=idempotency_key)
         return ResourceAction.from_dict(data, resource="pod")
+
+    def set_auto_stop(self, pod_name: str, workspace: str | None = None, *, stop_after_minutes: Any = _write.UNSET,
+                      stop_at: Any = _write.UNSET, idle_stop_minutes: Any = _write.UNSET,
+                      idempotency_key: str | None = None) -> AutoStopResult:
+        """Turn a pod's auto-stop on, change it or turn it off, without restarting the pod (write scope). The pod then
+        stops itself as stop_pod stops it: its volumes stay and compute billing ends. With both stops on, the one that
+        comes first stops it. A 2-minute warning comes first, on the console and in the pod's open terminals;
+        keep_pod_running postpones the stop.
+
+        Only what you pass changes, and None turns that stop off:
+
+        - The time stop is for this run only (it is cleared when the pod stops or starts again): stop_after_minutes
+          from now, or from when the pod starts running if it isn't running yet, or stop_at, a timezone-aware datetime
+          or an ISO 8601 string with an offset. A time without a time zone is refused with ValueError instead of
+          being guessed. Give one of the two; either one set to None turns the time stop off.
+        - The idle stop is kept across runs: the pod stops after idle_stop_minutes in which its GPU, CPU, disk and
+          network were all unused (typing in a terminal doesn't count as use). None turns it off. Changing it starts
+          the idle count again.
+
+        For example stop_after_minutes=120 stops the pod in 2 hours, idle_stop_minutes=30 after 30 idle minutes, and
+        stop_after_minutes=None, idle_stop_minutes=None turns both off.
+
+        Which values are allowed is the server's rule (today a time stop 5 minutes to 7 days ahead and an idle stop of
+        10 to 720 minutes; MeshiveAPIError 400, raw["detail"]["code"] "auto_stop_timer_range" or
+        "auto_stop_idle_range"). A time stop can't be set on a stopped pod (ConflictError, code
+        "auto_stop_timer_pod_stopped"): start it first. Right after start_pod the pod still counts as stopped until
+        the start is picked up (usually seconds), so wait until get_pod no longer says "stopped" (for example with
+        wait_for_pod), or try again on that code. An idle stop can be set on a stopped pod. While auto-stop is
+        stopping the pod nothing can be changed (ConflictError, code "auto_stop_firing"). AutoStopUnavailableError means the platform has
+        auto-stop turned off right now (turning it off still works) or the server predates it.
+        The result's `auto_stop` is the pod's auto-stop now (None when both stops are off)."""
+        body = _write.auto_stop_body(stop_after_minutes=stop_after_minutes, stop_at=stop_at,
+                                     idle_stop_minutes=idle_stop_minutes)
+        if not body:
+            raise ValueError("nothing to change: pass stop_after_minutes, stop_at or idle_stop_minutes "
+                             "(None turns that stop off)")
+        workspace = self._workspace_or_default(workspace)
+        try:
+            data = self._send("PUT", f"/pods/{_path_segment(pod_name, 'pod_name')}/auto-stop",
+                              params={"workspace": _query_value(workspace, "workspace")}, json=body,
+                              idempotency_key=idempotency_key)
+        except MeshiveAPIError as err:
+            raise _auto_stop_refused(err, "set", route=True) from None
+        return AutoStopResult.from_dict(data if isinstance(data, dict) else {})
+
+    def keep_pod_running(self, pod_name: str, workspace: str | None = None, *, minutes: int = 60,
+                         kind: str | None = None, idempotency_key: str | None = None) -> AutoStopResult:
+        """Postpone a running pod's auto-stop, as the console's Keep running button does (write scope): the time stop
+        comes `minutes` later (counted from now when its time has passed; the server allows up to 720), and the idle
+        stop starts counting idle time again from now. kind "timer" or "idle" postpones only that one, None (the
+        default) both. The pod has to be running (ConflictError, code "auto_stop_pod_state"), and a pod that
+        auto-stop is already stopping can't be kept (ConflictError, code "auto_stop_firing"). The result's
+        `auto_stop` is None when neither stop is on."""
+        body = _write.keep_running_body(minutes, kind)
+        workspace = self._workspace_or_default(workspace)
+        try:
+            data = self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/auto-stop/keep-running",
+                              params={"workspace": _query_value(workspace, "workspace")}, json=body,
+                              idempotency_key=idempotency_key)
+        except MeshiveAPIError as err:
+            raise _auto_stop_refused(err, "set", route=True) from None
+        return AutoStopResult.from_dict(data if isinstance(data, dict) else {})
 
     def start_pod(self, pod_name: str, workspace: str | None = None, *, placement: str | None = None,
                   allow_data_loss: bool = False, idempotency_key: str | None = None) -> ResourceAction:
@@ -3694,6 +3853,51 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "changing the default output bucket") from None
         return AssetStorageSetting.from_dict(data)
 
+    # --- Monthly spending limit ---------------------------------------------------------------------
+    # `workspace` left out means your ACCOUNT limit (what everything you pay for adds up to), not the Personal space as
+    # elsewhere: pass a space's name or ID for that space's limit. A limit counts everything charged in the UTC
+    # calendar month. At 100% with stop_at_limit on, running pods stop (files kept), servings pause, running tasks stop,
+    # and new pods, tasks and servings are refused (SpendingLimitError) until the month resets or the limit is raised;
+    # storage keeps billing and nothing is deleted. Emails go out at 50%, 80% and 100%; with stop_at_limit off only
+    # the emails. A server with the feature turned off answers 404 `spending_limit_disabled` (NotFoundError).
+
+    def get_spending_limit(self, workspace: str | None = None) -> AccountSpendingLimit | WorkspaceSpendingLimit:
+        """The monthly spending limit and this month's spend (GET /spending-limit?workspace=). Without `workspace`: the
+        account limit (AccountSpendingLimit, with the spend per space). With it: that space's limit
+        (WorkspaceSpendingLimit); any member can read it."""
+        try:
+            data = self._get("/spending-limit", params=_spending_limit_params(workspace))
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "spending limits") from None
+        return _spending_limit(data, workspace)
+
+    def set_spending_limit(self, monthly_limit: float | str, *, stop_at_limit: bool = True,
+                           workspace: str | None = None, idempotency_key: str | None = None
+                           ) -> AccountSpendingLimit | WorkspaceSpendingLimit:
+        """Set or change the monthly limit, in USD (PUT /spending-limit?workspace=): the account limit, or with
+        `workspace` that space's. stop_at_limit=True (the default) enforces the limit; False only sends the emails.
+        The server allows 1 to 1,000,000 USD, in cents. A space's limit can be changed only by its billing user
+        (PermissionDeniedError otherwise). Returns the limit as it is now."""
+        body = _write.spending_limit_body(monthly_limit, stop_at_limit)
+        try:
+            data = self._send("PUT", "/spending-limit", params=_spending_limit_params(workspace), json=body,
+                              idempotency_key=idempotency_key)
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "spending limits") from None
+        return _spending_limit(data, workspace)
+
+    def remove_spending_limit(self, workspace: str | None = None, *, idempotency_key: str | None = None
+                              ) -> AccountSpendingLimit | WorkspaceSpendingLimit:
+        """Remove the monthly limit (DELETE /spending-limit?workspace=), the account's or with `workspace` that space's.
+        Whatever it had stopped stays stopped; nothing starts again by itself. Returns the state afterwards
+        (`limit` is None)."""
+        try:
+            data = self._send("DELETE", "/spending-limit", params=_spending_limit_params(workspace),
+                              idempotency_key=idempotency_key)
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "spending limits") from None
+        return _spending_limit(data, workspace)
+
     # --- Serving model registration ---------------------------------------------------------------
 
     def list_models(self, workspace: str | None = None) -> list[ServingModel]:
@@ -5066,6 +5270,20 @@ class AsyncMeshive(_BaseClient):
             raise _not_supported(err, "template editing") from None
         return ResourceAction.from_dict(data, resource="template")
 
+    async def _check_auto_stop(self, body: dict[str, Any], action: str) -> None:
+        """A new pod's auto-stop goes only to a server that knows it: one that doesn't would create the pod
+        without it. A capabilities read that fails (other than a missing route) raises."""
+        if "autoStop" not in body:
+            return
+        try:
+            capabilities = await self._get("/capabilities", prefix="/v1")
+        except MeshiveAPIError as err:
+            if err.status_code not in (404, 405):
+                raise
+            capabilities = None
+        if not _auto_stop_supported(capabilities):
+            raise _auto_stop_unsupported(action)
+
     async def _check_template_locks(self, body: dict[str, Any], action: str) -> None:
         """A template body that locks a public port goes only to a server that knows port locks (see
         Meshive._check_template_locks)."""
@@ -5277,11 +5495,14 @@ class AsyncMeshive(_BaseClient):
                      harvest_destination: Any = None, local_volumes: Any = None,
                      cpu_line: str | None = None, template_ports: Any = None,
                      model_set: str | None = None, watched_template_folders: Any = None,
-                     hf_token_id: int | str | None = None, lock_public_ports: bool = True) -> PodEstimate:
+                     hf_token_id: int | str | None = None, lock_public_ports: bool = True,
+                     stop_after_minutes: int | None = None, stop_at: datetime | str | None = None,
+                     idle_stop_minutes: int | None = None) -> PodEstimate:
         """Pod estimate — creates nothing (read scope is enough). Same arguments as create_pod; the price includes any
         new local_volumes (breakdown "local_storage"), and `model_set` describes the model set when one is given.
         `port_locks` lists the lock each public port would get, and a lock the server can't give is refused here
-        as it would be by create_pod (EndpointLockUnavailableError)."""
+        as it would be by create_pod (EndpointLockUnavailableError). Auto-stop arguments for a server that predates
+        auto-stop are refused here too (AutoStopUnavailableError)."""
         workspace = await self._aworkspace_or_default(workspace)
         params = {"workspace": _query_value(workspace, "workspace")}
         body = _write.pod_body(name, template_id, gpu_model=gpu_model, gpu_count=gpu_count, gpu_vram_gb=gpu_vram_gb,
@@ -5293,12 +5514,14 @@ class AsyncMeshive(_BaseClient):
                                harvest_destination=harvest_destination, local_volumes=local_volumes,
                                cpu_line=cpu_line, template_ports=template_ports, model_set=model_set,
                                watched_template_folders=watched_template_folders, hf_token_id=hf_token_id,
-                               lock_public_ports=lock_public_ports)
+                               lock_public_ports=lock_public_ports, stop_after_minutes=stop_after_minutes,
+                               stop_at=stop_at, idle_stop_minutes=idle_stop_minutes)
+        await self._check_auto_stop(body, "estimate")
         locks = await self._pod_port_locks(body, template_id, params["workspace"], lock_public_ports, "create")
         try:
             data = await self._send("POST", "/pods/estimate", params=params, json=body)
         except MeshiveAPIError as err:
-            raise _lock_refused(err, "create") from None
+            raise _auto_stop_refused(_lock_refused(err, "create"), "estimate") from None
         estimate = PodEstimate.from_dict(data)
         estimate.port_locks = locks
         return estimate
@@ -5313,7 +5536,9 @@ class AsyncMeshive(_BaseClient):
                    harvest_destination: Any = None, idempotency_key: str | None = None, local_volumes: Any = None,
                    cpu_line: str | None = None, template_ports: Any = None,
                    model_set: str | None = None, watched_template_folders: Any = None,
-                   hf_token_id: int | str | None = None, lock_public_ports: bool = True) -> PodCreated:
+                   hf_token_id: int | str | None = None, lock_public_ports: bool = True,
+                   stop_after_minutes: int | None = None, stop_at: datetime | str | None = None,
+                   idle_stop_minutes: int | None = None) -> PodCreated:
         """Create a pod (202 accepted). It is billed hourly — check the price with estimate_pod first;
         max_price_per_hour caps the final hourly compute price. Placement above it can fail asynchronously.
         Storage (including the automatic PV) and asset storage charges are separate and not covered by the cap.
@@ -5358,7 +5583,8 @@ class AsyncMeshive(_BaseClient):
         Ports exposed over HTTPS are created locked (lock_public_ports=True, the default), with the same rules as
         the sync create_pod: per-port "locked", the template author's choice for the template's ports,
         lock_public_ports=False for open ports, `port_locks` on the result, and EndpointLockUnavailableError
-        (nothing created) when the server can't lock ports."""
+        (nothing created) when the server can't lock ports. The auto-stop arguments work as in the sync
+        create_pod."""
         workspace = await self._aworkspace_or_default(workspace)
         params = {"workspace": _query_value(workspace, "workspace")}
         body = _write.pod_body(name, template_id, gpu_model=gpu_model, gpu_count=gpu_count, gpu_vram_gb=gpu_vram_gb,
@@ -5370,13 +5596,15 @@ class AsyncMeshive(_BaseClient):
                                harvest_destination=harvest_destination, local_volumes=local_volumes,
                                cpu_line=cpu_line, template_ports=template_ports, model_set=model_set,
                                watched_template_folders=watched_template_folders, hf_token_id=hf_token_id,
-                               lock_public_ports=lock_public_ports)
+                               lock_public_ports=lock_public_ports, stop_after_minutes=stop_after_minutes,
+                               stop_at=stop_at, idle_stop_minutes=idle_stop_minutes)
+        await self._check_auto_stop(body, "create")
         locks = await self._pod_port_locks(body, template_id, params["workspace"], lock_public_ports, "create")
         try:
             data = await self._send("POST", "/pods", params=params, json=body, idempotency_key=idempotency_key,
                                     long_running="modelSet" in body or "hfTokenId" in body)
         except MeshiveAPIError as err:
-            raise _lock_refused(err, "create") from None
+            raise _auto_stop_refused(_lock_refused(err, "create"), "create") from None
         created = PodCreated.from_dict(data)
         created.port_locks = locks
         return created
@@ -5387,6 +5615,40 @@ class AsyncMeshive(_BaseClient):
         data = await self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/stop",
                              params={"workspace": _query_value(workspace, "workspace")}, idempotency_key=idempotency_key)
         return ResourceAction.from_dict(data, resource="pod")
+
+    async def set_auto_stop(self, pod_name: str, workspace: str | None = None, *,
+                            stop_after_minutes: Any = _write.UNSET, stop_at: Any = _write.UNSET,
+                            idle_stop_minutes: Any = _write.UNSET,
+                            idempotency_key: str | None = None) -> AutoStopResult:
+        """Turn a pod's auto-stop on, change it or turn it off, without restarting the pod. Same contract as the
+        sync client: only what you pass changes, and None turns that stop off."""
+        body = _write.auto_stop_body(stop_after_minutes=stop_after_minutes, stop_at=stop_at,
+                                     idle_stop_minutes=idle_stop_minutes)
+        if not body:
+            raise ValueError("nothing to change: pass stop_after_minutes, stop_at or idle_stop_minutes "
+                             "(None turns that stop off)")
+        workspace = await self._aworkspace_or_default(workspace)
+        try:
+            data = await self._send("PUT", f"/pods/{_path_segment(pod_name, 'pod_name')}/auto-stop",
+                                    params={"workspace": _query_value(workspace, "workspace")}, json=body,
+                                    idempotency_key=idempotency_key)
+        except MeshiveAPIError as err:
+            raise _auto_stop_refused(err, "set", route=True) from None
+        return AutoStopResult.from_dict(data if isinstance(data, dict) else {})
+
+    async def keep_pod_running(self, pod_name: str, workspace: str | None = None, *, minutes: int = 60,
+                               kind: str | None = None, idempotency_key: str | None = None) -> AutoStopResult:
+        """Postpone a running pod's auto-stop, as the console's Keep running button does. Same contract as the sync
+        client."""
+        body = _write.keep_running_body(minutes, kind)
+        workspace = await self._aworkspace_or_default(workspace)
+        try:
+            data = await self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/auto-stop/keep-running",
+                                    params={"workspace": _query_value(workspace, "workspace")}, json=body,
+                                    idempotency_key=idempotency_key)
+        except MeshiveAPIError as err:
+            raise _auto_stop_refused(err, "set", route=True) from None
+        return AutoStopResult.from_dict(data if isinstance(data, dict) else {})
 
     async def start_pod(self, pod_name: str, workspace: str | None = None, *, placement: str | None = None,
                   allow_data_loss: bool = False, idempotency_key: str | None = None) -> ResourceAction:
@@ -6425,6 +6687,38 @@ class AsyncMeshive(_BaseClient):
         except MeshiveAPIError as err:
             raise _not_supported(err, "changing the default output bucket") from None
         return AssetStorageSetting.from_dict(data)
+
+    # --- Monthly spending limit (see Meshive.get_spending_limit) ------------------------------------
+
+    async def get_spending_limit(self, workspace: str | None = None) -> AccountSpendingLimit | WorkspaceSpendingLimit:
+        """The monthly spending limit and this month's spend (see Meshive.get_spending_limit)."""
+        try:
+            data = await self._get("/spending-limit", params=_spending_limit_params(workspace))
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "spending limits") from None
+        return _spending_limit(data, workspace)
+
+    async def set_spending_limit(self, monthly_limit: float | str, *, stop_at_limit: bool = True,
+                                 workspace: str | None = None, idempotency_key: str | None = None
+                                 ) -> AccountSpendingLimit | WorkspaceSpendingLimit:
+        """Set or change the monthly limit (see Meshive.set_spending_limit)."""
+        body = _write.spending_limit_body(monthly_limit, stop_at_limit)
+        try:
+            data = await self._send("PUT", "/spending-limit", params=_spending_limit_params(workspace), json=body,
+                                    idempotency_key=idempotency_key)
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "spending limits") from None
+        return _spending_limit(data, workspace)
+
+    async def remove_spending_limit(self, workspace: str | None = None, *, idempotency_key: str | None = None
+                                    ) -> AccountSpendingLimit | WorkspaceSpendingLimit:
+        """Remove the monthly limit (see Meshive.remove_spending_limit)."""
+        try:
+            data = await self._send("DELETE", "/spending-limit", params=_spending_limit_params(workspace),
+                                    idempotency_key=idempotency_key)
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "spending limits") from None
+        return _spending_limit(data, workspace)
 
     # --- Serving model registration ---------------------------------------------------------------
 

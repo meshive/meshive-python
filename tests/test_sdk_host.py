@@ -610,5 +610,5 @@ def test_new_models_are_exported():
         assert name in meshive.__all__ and getattr(meshive, name).__name__ == name
 
 
-def test_version_is_1_15():
-    assert meshive.__version__.startswith("1.15.")
+def test_version_is_1_16():
+    assert meshive.__version__.startswith("1.16.")

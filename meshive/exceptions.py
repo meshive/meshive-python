@@ -91,8 +91,34 @@ class NotFoundError(MeshiveAPIError):
     """404 — resource (pod, user, ...) not found."""
 
 
+class AutoStopUnavailableError(NotFoundError):
+    """Auto-stop can't be turned on here: the platform has it turned off right now (`reason` "disabled", the
+    server's 404), or the server predates it (`reason` "unsupported"). Nothing was created or changed. For create_pod
+    and estimate_pod the SDK finds an older server before anything is sent, because such a server would create the pod
+    without auto-stop. While auto-stop is turned off, turning it off for a pod and reading it still work."""
+
+    def __init__(self, message: str, *, reason: str, title: str | None = "Auto-stop Unavailable",
+                 raw: object = None) -> None:
+        self.reason = reason
+        super().__init__(404, message, title=title, raw=raw)
+
+
 class InsufficientCreditError(MeshiveAPIError):
     """402 — the workspace's billing account doesn't have enough credit (when creating/starting pods, storage, tasks)."""
+
+
+class SpendingLimitError(InsufficientCreditError):
+    """402 with code `spending_limit_reached` — a monthly spending limit with "stop at limit" on has been reached, so
+    a new pod, task or serving is refused (starting, restarting and resuming too). It is an InsufficientCreditError,
+    so `except InsufficientCreditError` still catches it; check for this class first to tell the two apart.
+    `scope` is "workspace" (the space's own limit) or "account" (the billing user's account limit). Raise the limit
+    (set_spending_limit, `meshive limits set`, or the console) or wait for the month to reset (UTC, first of the
+    month); adding credit does not help."""
+
+    def __init__(self, status_code: int, message: str, *, title: str | None = None, raw: object = None,
+                 scope: str | None = None) -> None:
+        self.scope = scope
+        super().__init__(status_code, message, title=title, raw=raw)
 
 
 class ConflictError(MeshiveAPIError):

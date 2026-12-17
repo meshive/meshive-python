@@ -456,6 +456,7 @@ def test_every_write_result_carries_replayed(model):
 def test_every_write_that_takes_an_idempotency_key_returns_replayed(client_class):
     import dataclasses
     import inspect
+    import typing
 
     # connect_storage keeps polling until the storage is ready, so what it returns is a later read, not the write's answer.
     checked = []
@@ -464,7 +465,9 @@ def test_every_write_that_takes_an_idempotency_key_returns_replayed(client_class
             continue
         signature = inspect.signature(fn, eval_str=True)
         if "idempotency_key" in signature.parameters:
-            assert "replayed" in {f.name for f in dataclasses.fields(signature.return_annotation)}, name
+            # A call that answers with one of several models (the spending limit's account or space view) names them all.
+            for result in typing.get_args(signature.return_annotation) or (signature.return_annotation,):
+                assert "replayed" in {f.name for f in dataclasses.fields(result)}, name
             checked.append(name)
     assert {"stop_pod", "create_pod", "submit_task", "delete_machine", "mark_host_messages_read"} <= set(checked)
 

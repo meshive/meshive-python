@@ -462,7 +462,7 @@ def test_cli_pods_shows_an_auto_stop_column_only_when_a_pod_has_one(api, capsys)
     assert cli.main(["pods", "ws"]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert next(line for line in lines if line.startswith("NAME")).split()[-1] == "AUTO-STOP"
-    assert next(line for line in lines if line.startswith("eval")).endswith("in 2 hours, 30m idle")
+    assert next(line for line in lines if line.startswith("eval")).endswith("in 2h1m, 30m idle")
 
 
 def test_cli_pod_shows_auto_stop(api, capsys):
@@ -484,11 +484,26 @@ def test_auto_stop_cell_and_lines():
     assert fmt.auto_stop_lines(pending) == ["auto-stop: time stop 1h30m after the pod starts running"]
     active = AutoStop(timer_at=later, idle_minutes=720, idle_state="active",
                       idle_signals={"gpu": True, "cpu": None, "disk": False, "network": True})
-    assert fmt.auto_stop_cell(active) == "in 1 hour, 12h idle"
+    assert fmt.auto_stop_cell(active) == "in 1h1m, 12h idle"
     assert fmt.auto_stop_lines(active)[1].endswith("; in use now (gpu, network)")
     assert fmt.auto_stop_lines(AutoStop(idle_minutes=10, idle_state="unknown"))[0].endswith("can't be read now")
     assert fmt.auto_stop_cell(AutoStop(idle_minutes=10, stopping=True)) == "stopping"
     assert fmt.minutes(1500) == "1d1h" and fmt.minutes(10080) == "7d"
+
+
+def test_auto_stop_time_left_is_rounded_to_the_minute():
+    """A stop just set or postponed to 2 hours is a hair under 2 hours away when it is shown: it reads 'in 2h', not
+    'in 1 hour' (found on a dev server: pod-keep-running moved the stop to 2 hours and printed 'in 1 hour')."""
+    now = datetime(2026, 12, 17, 3, 10, tzinfo=timezone.utc)
+    assert fmt.until(now + timedelta(hours=2, seconds=-1), now=now) == "in 2h"
+    assert fmt.until(now + timedelta(minutes=90, seconds=20), now=now) == "in 1h30m"
+    assert fmt.until(now + timedelta(minutes=4, seconds=50), now=now) == "in 5m"
+    assert fmt.until(now + timedelta(seconds=20), now=now) == "now"
+    assert fmt.until(now - timedelta(minutes=3), now=now) == "now"
+    assert fmt.until(now + timedelta(days=2, minutes=1), now=now) == "in 2d1m"
+    soon = datetime.now(timezone.utc) + timedelta(hours=2, seconds=-1)
+    assert fmt.auto_stop_cell(AutoStop(timer_at=soon, idle_minutes=15)) == "in 2h, 15m idle"
+    assert fmt.auto_stop_lines(AutoStop(timer_at=soon))[0].startswith("auto-stop: time stop in 2h (")
 
 
 def test_cli_pod_says_auto_stop_stopped_it(api, capsys):

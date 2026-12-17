@@ -299,6 +299,17 @@ def minutes(value: int) -> str:
     return "".join(parts)
 
 
+def until(dt: datetime, *, now: datetime | None = None) -> str:
+    """How long until an auto-stop, to the nearest minute, in the units the auto-stop options take: 'in 2h',
+    'in 1h30m', 'in 5m'; 'now' when it is under half a minute away or past. Not relative_time: that rounds down, so a
+    stop just set to 2 hours (a moment under 2 hours away when shown) would read 'in 1 hour'."""
+    now = now or datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    left = round((dt - now).total_seconds() / 60)
+    return f"in {minutes(left)}" if left >= 1 else "now"
+
+
 def local_time(value: datetime) -> str:
     """datetime → this computer's local time with its offset, to the minute: '2026-12-18T01:00+09:00'."""
     if value.tzinfo is None:
@@ -307,7 +318,7 @@ def local_time(value: datetime) -> str:
 
 
 def auto_stop_cell(auto_stop) -> str:
-    """A pod's auto-stop in a list: 'in 2 hours', '2h after start', '30m idle (in 12 minutes)', joined by ', ';
+    """A pod's auto-stop in a list: 'in 2h', '2h after start', '30m idle (in 12m)', joined by ', ';
     '-' when it is off."""
     if auto_stop is None:
         return "-"
@@ -315,13 +326,13 @@ def auto_stop_cell(auto_stop) -> str:
         return "stopping"
     parts = []
     if auto_stop.timer_at is not None:
-        parts.append(relative_time(auto_stop.timer_at))
+        parts.append(until(auto_stop.timer_at))
     elif auto_stop.timer_after_minutes:
         parts.append(f"{minutes(auto_stop.timer_after_minutes)} after start")
     if auto_stop.idle_minutes:
         idle = f"{minutes(auto_stop.idle_minutes)} idle"
         if auto_stop.idle_stop_at is not None:
-            idle += f" ({relative_time(auto_stop.idle_stop_at)})"
+            idle += f" ({until(auto_stop.idle_stop_at)})"
         parts.append(idle)
     return ", ".join(parts) or "-"
 
@@ -335,13 +346,13 @@ def auto_stop_lines(auto_stop) -> list[str]:
     if auto_stop.stopping:
         lines.append("auto-stop is stopping the pod now")
     if auto_stop.timer_at is not None:
-        lines.append(f"time stop {relative_time(auto_stop.timer_at)} ({local_time(auto_stop.timer_at)})")
+        lines.append(f"time stop {until(auto_stop.timer_at)} ({local_time(auto_stop.timer_at)})")
     elif auto_stop.timer_after_minutes:
         lines.append(f"time stop {minutes(auto_stop.timer_after_minutes)} after the pod starts running")
     if auto_stop.idle_minutes:
         line = f"idle stop after {minutes(auto_stop.idle_minutes)} with no GPU, CPU, disk or network use"
         if auto_stop.idle_state == "idle":
-            line += f"; idle now, stops {relative_time(auto_stop.idle_stop_at)}" if auto_stop.idle_stop_at else \
+            line += f"; idle now, stops {until(auto_stop.idle_stop_at)}" if auto_stop.idle_stop_at else \
                 "; idle now"
         elif auto_stop.idle_state == "active":
             busy = [name for name, used in (auto_stop.idle_signals or {}).items() if used]

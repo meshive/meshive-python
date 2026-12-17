@@ -12,7 +12,7 @@ Upgrade with:
 pip install -U meshive
 ```
 
-## Unreleased
+## v1.16.0
 
 ### Added
 

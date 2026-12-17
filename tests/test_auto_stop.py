@@ -437,7 +437,9 @@ def test_cli_pod_create_with_auto_stop(api, capsys):
 def test_cli_pod_create_estimate_says_the_auto_stop(api, capsys):
     assert cli.main(["pod-create", "ws", "train", "--template", "457", "--stop-at", "2026-12-18T01:00+09:00",
                      "--estimate"]) == 0
-    assert "auto-stop: at 2026-12-18T" in capsys.readouterr().out
+    # The time is printed in this computer's zone: compare the instant, not the clock face.
+    line = next(x for x in capsys.readouterr().out.splitlines() if x.startswith("auto-stop: at "))
+    assert datetime.fromisoformat(line.removeprefix("auto-stop: at ")) == datetime(2026, 12, 17, 16, 0, tzinfo=timezone.utc)
     assert not api.sent("POST", "/v1/sdk/pods")
     with pytest.raises(SystemExit):
         cli.main(["pod-create", "ws", "train", "--template", "457", "--stop-after", "1h", "--stop-at", "01:00"])

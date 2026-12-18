@@ -2215,7 +2215,7 @@ _HANDLERS: dict[str, Handler] = {
 }
 
 
-_CERTIFICATE_DOCS = "https://docs.meshive.ai/sdk-cli/cli/#certificate-errors"
+_CERTIFICATE_DOCS = "https://docs.meshive.ai/sdk-cli/cli/troubleshooting/#certificate-errors"
 
 
 def _certificate_hint(err: BaseException) -> str:

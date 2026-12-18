@@ -802,7 +802,7 @@ def test_untrusted_certificate_says_what_to_do(capsys, monkeypatch):
     err = capsys.readouterr().err
     assert "could not reach" in err and "CERTIFICATE_VERIFY_FAILED" in err
     assert "antivirus or a company proxy" in err and "set SSL_CERT_FILE to that file" in err
-    assert "https://docs.meshive.ai/sdk-cli/cli/#certificate-errors" in err
+    assert "https://docs.meshive.ai/sdk-cli/cli/troubleshooting/#certificate-errors" in err
     assert "verify=False" not in err and "disable" not in err.lower()      # never suggests turning the check off
     assert "nothing was sent" not in err                                    # an upload may be part of the way through
 

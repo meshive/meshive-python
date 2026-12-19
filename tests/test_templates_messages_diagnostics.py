@@ -309,6 +309,9 @@ def test_template_body_checks():
         ({"ports": [{"port": 0, "name": "a"}]}, "port"),
         ({"envs": [{"key": "A", "secret": "yes"}]}, "boolean"),
         ({"envs": {"A": "1"}}, "list"),
+        ({"envs": [{"key": "A", "used_by_ports": "8888"}]}, "used_by_ports must be a list"),
+        ({"envs": [{"key": "A", "used_by_ports": ["8888"]}]}, "used_by_ports"),
+        ({"envs": [{"key": "A", "used_by_ports": [0]}]}, "used_by_ports"),
         ({"semantic_paths": [{"role": "model"}]}, "path"),
         ({"lock_public_ports": None}, "lock_public_ports"),
     ]
@@ -330,6 +333,20 @@ def test_template_body_takes_the_read_models():
     assert body["ports"] == [{"port": 8888, "name": "jupyter", "external": True, "locked": True}]
     assert body["volumeMounts"] == [{"name": "work", "mountPath": "/workspace"}]
     assert isinstance(template.envs[0], TemplateEnv) and isinstance(template.ports[0], TemplatePort)
+
+
+def test_template_envs_used_by_ports():
+    """Read models send back only what they know, so a template that doesn't say keeps its stored value; in a mapping
+    an explicit None clears it."""
+    envs = Template.from_dict({**STORED, "envs": [
+        {"key": "PASSWORD", "isSecret": True, "showOnConnect": True, "usedByPorts": [8888]},
+        {"key": "TOKEN", "isSecret": True, "usedByPorts": None}, {"key": "NONE", "usedByPorts": []}]}).envs
+    assert [e.used_by_ports for e in envs] == [[8888], None, []]
+    sent = _write.template_body(envs=envs)["envs"]
+    assert [e.get("usedByPorts", "left out") for e in sent] == [[8888], "left out", []]
+    sent = _write.template_body(envs=[{"key": "A", "used_by_ports": (8080, 8888)}, {"key": "B", "used_by_ports": None},
+                                      {"key": "C"}])["envs"]
+    assert [e.get("usedByPorts", "left out") for e in sent] == [[8080, 8888], None, "left out"]
 
 
 def test_update_template_sends_only_changes():

@@ -12,6 +12,18 @@ Upgrade with:
 pip install -U meshive
 ```
 
+## Unreleased
+
+### Added
+
+- **Which app asks for which sign-in value.** A pod with several apps (ComfyUI with Jupyter and VS Code, for example)
+  often needs its password for only some of them.
+  - `ConnectCredential.used_by_ports` lists the ports whose app asks for that value. None means unknown, `[]` that no
+    app does.
+  - `meshive pod` adds a USED BY column to the credentials when the template says so.
+  - `TemplateEnv.used_by_ports`, and `"used_by_ports": [8888]` in an `envs` item of `create_template` and
+    `update_template`, set it for your own templates. Leaving it out of an update keeps what is stored; None clears it.
+
 ## v1.16.0
 
 ### Added

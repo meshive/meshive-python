@@ -800,16 +800,27 @@ def _print_pod(pod: Pod, color: bool, show_secrets: bool = False) -> None:
         print()
         hidden = False
         rows = []
+        # USED BY names the apps that ask for a value, in the order of the endpoints above. It is left out when no
+        # value says so, and "-" marks one that doesn't.
+        used_by = any(c.used_by_ports for c in pod.connect_credentials)
         for c in pod.connect_credentials:
             masked = c.is_secret and not show_secrets
             hidden = hidden or masked
-            rows.append([c.key, "••••••••" if masked else c.value])
-        fmt.render_table(["CREDENTIAL", "VALUE"], rows, enabled=color)
+            rows.append([c.key, "••••••••" if masked else c.value] + ([_used_by(pod, c)] if used_by else []))
+        fmt.render_table(["CREDENTIAL", "VALUE"] + (["USED BY"] if used_by else []), rows, enabled=color)
         if hidden:
             print(fmt.paint("Secret values are hidden. Add --show-secrets to print them.", "dim", color))
         elif show_secrets and any(c.is_secret and c.value == "***" for c in pod.connect_credentials):
             print(fmt.paint("The server hides secret values from read-only API keys. Use a key with write scope.",
                             "dim", color))
+
+
+def _used_by(pod, credential) -> str:
+    """The apps that ask for a credential: endpoint names in the order listed, then ports without an endpoint."""
+    ports = list(dict.fromkeys(credential.used_by_ports or []))
+    listed = [e for e in pod.endpoints if e.port in ports]
+    known = {e.port for e in listed}
+    return ", ".join([e.name or str(e.port) for e in listed] + [str(p) for p in ports if p not in known]) or "-"
 
 
 def _print_gpu_usages(gpus, color: bool) -> None:

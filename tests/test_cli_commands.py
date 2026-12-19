@@ -595,6 +595,21 @@ def test_pod_connect_info_hides_secrets_by_default(capsys):
     assert "s3cret-pw" in out and "hidden" not in out
 
 
+def test_pod_credentials_name_the_apps_that_ask_for_them(capsys, monkeypatch):
+    pod = FakeClient().get_pod("pod-1", "team-ns")
+    monkeypatch.setattr(FakeClient, "get_pod", lambda self, pod_name, workspace: pod)
+    assert cli.main(["pod", "team-ns", "pod-1"]) == 0
+    assert "USED BY" not in capsys.readouterr().out          # the template doesn't say
+    pod.endpoints += [PodEndpoint("jupyter", 8888, "custom", "https://j.meshive.ai", None, True, "ready"),
+                      PodEndpoint("vscode", 8080, "custom", "https://v.meshive.ai", None, True, "ready")]
+    pod.connect_credentials[0].used_by_ports = [8080, 8888, 9000]
+    assert cli.main(["pod", "team-ns", "pod-1"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert any(line.split() == ["CREDENTIAL", "VALUE", "USED", "BY"] for line in out)
+    assert next(line for line in out if line.startswith("ACCESS_PASSWORD")).endswith("jupyter, vscode, 9000")
+    assert next(line for line in out if line.startswith("USERNAME")).split() == ["USERNAME", "admin", "-"]
+
+
 def test_pod_show_secrets_explains_read_only_key_mask(capsys, monkeypatch):
     # The server sends "***" for secret values to read-only keys.
     pod = FakeClient().get_pod("pod-1", "team-ns")

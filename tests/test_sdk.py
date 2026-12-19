@@ -251,6 +251,15 @@ def test_pod_connect_info_and_state_fields():
     assert pod.stop_reason_code == "credit_exhausted" and pod.stop_reason_at.year == 2026
 
 
+def test_connect_credential_used_by_ports():
+    """[] (no app asks for it) and None (unknown, or a server that doesn't send it) stay apart."""
+    env = {"value": "x", "isSecret": True, "showOnConnect": True}
+    pod = Pod.from_dict({**POD, "template": {"envs": [
+        {**env, "key": "A", "usedByPorts": [8888, 8080]}, {**env, "key": "B", "usedByPorts": []},
+        {**env, "key": "C", "usedByPorts": None}, {**env, "key": "D"}]}})
+    assert [c.used_by_ports for c in pod.connect_credentials] == [[8888, 8080], [], None, None]
+
+
 def test_workspace_member_role():
     assert Workspace.from_dict({"namespaceName": "ns", "memberRole": "viewer"}).member_role == "viewer"
     assert Workspace.from_dict({"namespaceName": "ns"}).member_role is None

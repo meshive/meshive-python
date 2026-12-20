@@ -37,6 +37,7 @@ from meshive.models import (
     Pod,
     PodEndpoint,
     PodMetrics,
+    RentableMachine,
     ResourceCondition,
     Serving,
     Storage,
@@ -153,15 +154,17 @@ class FakeClient:
                               512000.0, 0.3, 4096000.0, 0.7, 12_500_000.0, 625_000.0,
                               raw={"machineId": machine_id})
 
-    def list_gpus(self, *, rental_type="demand", min_vram=None):
-        FakeClient.last_call = ("list_gpus", (), {"rental_type": rental_type, "min_vram": min_vram})
+    def list_gpus(self, *, rental_type="demand", min_vram=None, **machine_filters):
+        FakeClient.last_call = ("list_gpus", (), {"rental_type": rental_type, "min_vram": min_vram, **machine_filters})
         return [GpuAvailability("NVIDIA H100", 80, rental_type, "2.50", 16, 128, 10, 8, 2,
+                                machines=[RentableMachine(8, 64, 524288, "KR", "13.5", 99.83, 933, 937),
+                                          RentableMachine(2, 32, 262144, "US", "12.8", 98.6, None, None)],
                                 raw={"gpuModel": "NVIDIA H100"}),
                 GpuAvailability("NVIDIA RTX 4090", 24, rental_type, "0.60", 8, 32, 3, 2, 2,
                                 raw={"gpuModel": "NVIDIA RTX 4090"})]
 
-    def list_cpus(self, *, rental_type="demand"):
-        FakeClient.last_call = ("list_cpus", (), {"rental_type": rental_type})
+    def list_cpus(self, *, rental_type="demand", **machine_filters):
+        FakeClient.last_call = ("list_cpus", (), {"rental_type": rental_type, **machine_filters})
         return [CpuLine.from_dict({"rentalType": rental_type, "cpuModel": "amd-epyc-4-ddr5", "cpuVendor": "AMD",
                                    "cpuProductLine": "EPYC", "cpuGeneration": 4, "ddrType": 5, "cpuPricePerCore": "0.012",
                                    "ramPricePerGb": "0.0021", "combinations": [{"maxCpu": 64, "maxRam": 262144}]}),
@@ -980,6 +983,24 @@ def test_gpus_output_and_passthrough(capsys):
 
     assert cli.main(["gpus", "-o", "name"]) == 0
     assert capsys.readouterr().out.splitlines() == ["NVIDIA H100", "NVIDIA RTX 4090"]
+
+
+def test_gpus_machine_columns_and_filters(capsys):
+    assert cli.main(["gpus", "--region", "KR,US", "--min-cuda", "12.8", "--min-uptime", "99",
+                     "--min-download", "500", "--min-upload", "100"]) == 0
+    assert FakeClient.last_call == ("list_gpus", (), {
+        "rental_type": "demand", "min_vram": None, "region": "KR,US", "min_cuda": "12.8", "min_uptime": 99.0,
+        "min_download_mbps": 500, "min_upload_mbps": 100})
+    h100 = next(line for line in capsys.readouterr().out.splitlines() if "H100" in line)
+    # a tier's machines in one cell each: versions and numbers as a range, regions joined, unknown values left out
+    assert "12.8–13.5" in h100 and "KR,US" in h100 and "98.6%–99.83%" in h100 and " 933 " in h100
+    assert cli.main(["gpus"]) == 0
+    rtx = next(line for line in capsys.readouterr().out.splitlines() if "4090" in line)
+    assert rtx.rstrip().endswith("-")                          # a tier without machine details shows '-'
+    assert cli.main(["cpus", "--region", "kr", "--min-upload", "1000"]) == 0
+    assert FakeClient.last_call == ("list_cpus", (), {"rental_type": "demand", "region": "kr",
+                                                      "min_upload_mbps": 1000})
+    assert "REGION" in capsys.readouterr().out
 
 
 def test_cpus_output_and_passthrough(capsys):

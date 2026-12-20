@@ -1027,6 +1027,25 @@ def test_list_gpus_params_and_summary():
     assert g.available_gpus == 10 and g.max_gpus_per_pod == 8 and g.machine_count == 2
 
 
+def test_list_gpus_machine_filters_and_machines():
+    seen = {}
+    tier = {**GPU_TIER, "combinations": [{"maxCpu": 64, "maxRam": 512, "maxGpu": 8, "maxStorage": 1000,
+                                          "region": "KR", "cuda": "13.5", "uptimePercent": 99.83,
+                                          "downloadMbps": 933, "uploadMbps": 937},
+                                         {"maxCpu": 32, "maxRam": 256, "maxGpu": 2, "maxStorage": 500}]}
+    gpus = sync_client(_capture([tier], seen)).list_gpus(region=["KR", "US"], min_cuda="12.8", min_uptime=99.5,
+                                                         min_download_mbps=500, min_upload_mbps=0)
+    assert seen["params"] == {"rentalType": "demand", "region": "KR,US", "minCuda": "12.8", "minUptime": "99.5",
+                              "minDownloadMbps": "500", "minUploadMbps": "0"}   # 0 is a filter, not "not given"
+    kr, older = gpus[0].machines
+    assert (kr.max_gpus, kr.region, kr.cuda, kr.uptime_percent, kr.download_mbps, kr.upload_mbps) == \
+        (8, "KR", "13.5", 99.83, 933, 937)
+    assert (older.region, older.cuda, older.uptime_percent, older.download_mbps) == (None, None, None, None)
+    sync_client(_capture([], seen)).list_cpus(region="KR", min_uptime=99)
+    assert seen["path"] == "/v1/sdk/cpus" and seen["params"] == {"rentalType": "demand", "region": "KR",
+                                                                   "minUptime": "99"}
+
+
 def test_list_gpus_defaults_and_validation():
     seen = {}
     sync_client(_capture([], seen)).list_gpus()

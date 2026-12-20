@@ -431,11 +431,8 @@ def _date_range_params(start_date: date | datetime | str | None,
     return params
 
 
-def _gpus_params(rental_type: str, min_vram: int | None) -> dict[str, Any]:
-    rental = (rental_type or "").strip().lower()
-    if rental not in _RENTAL_TYPES:
-        raise ValueError(f"rental_type must be one of {', '.join(_RENTAL_TYPES)}")
-    params: dict[str, Any] = {"rentalType": rental}
+def _gpus_params(rental_type: str, min_vram: int | None, **machine: Any) -> dict[str, Any]:
+    params = _cpus_params(rental_type, **machine)
     if min_vram is not None:
         if isinstance(min_vram, bool) or not isinstance(min_vram, int) or min_vram < 0:
             raise ValueError("min_vram must be a non-negative integer (GB)")
@@ -443,11 +440,21 @@ def _gpus_params(rental_type: str, min_vram: int | None) -> dict[str, Any]:
     return params
 
 
-def _cpus_params(rental_type: str) -> dict[str, Any]:
+def _cpus_params(rental_type: str, *, region: str | list[str] | None = None, min_cuda: str | None = None,
+                 min_uptime: float | None = None, min_download_mbps: int | None = None,
+                 min_upload_mbps: int | None = None) -> dict[str, Any]:
+    """rentalType plus the machine filters of GET /gpus and /cpus. The server checks the values."""
     rental = (rental_type or "").strip().lower()
     if rental not in _RENTAL_TYPES:
         raise ValueError(f"rental_type must be one of {', '.join(_RENTAL_TYPES)}")
-    return {"rentalType": rental}
+    params: dict[str, Any] = {"rentalType": rental}
+    if region:
+        params["region"] = region if isinstance(region, str) else ",".join(region)
+    for key, value in (("minCuda", min_cuda), ("minUptime", min_uptime), ("minDownloadMbps", min_download_mbps),
+                       ("minUploadMbps", min_upload_mbps)):
+        if value is not None:
+            params[key] = value
+    return params
 
 
 def _templates_params(workspace: str | None, app_type: str | None) -> dict[str, Any]:
@@ -1814,17 +1821,28 @@ class Meshive(_BaseClient):
         segment = _path_segment(machine_id, "machine_id")
         return MachineMetrics.from_dict(self._get(f"/machines/{segment}/metrics"))
 
-    def list_gpus(self, *, rental_type: str = "demand",
-                  min_vram: int | None = None) -> list[GpuAvailability]:
-        """GPU tiers available to rent now, with prices (GET /gpus?rentalType=&vram=)."""
-        return [GpuAvailability.from_dict(d)
-                for d in self._get("/gpus", params=_gpus_params(rental_type, min_vram))]
+    def list_gpus(self, *, rental_type: str = "demand", min_vram: int | None = None,
+                  region: str | list[str] | None = None, min_cuda: str | None = None, min_uptime: float | None = None,
+                  min_download_mbps: int | None = None, min_upload_mbps: int | None = None) -> list[GpuAvailability]:
+        """GPU tiers available to rent now, with prices (GET /gpus?rentalType=&vram=).
 
-    def list_cpus(self, *, rental_type: str = "demand") -> list[CpuLine]:
+        Machine filters (they narrow the list; a new pod still goes to any machine of the tier that fits):
+        `region` country codes ("KR" or ["KR", "US"]), `min_cuda` ("12.8": the host's GPU driver supports at least this
+        CUDA), `min_uptime` (percent), `min_download_mbps` / `min_upload_mbps` (measured). A machine whose value isn't
+        known is left out when its filter is given. Each item's `machines` shows these values per machine."""
+        params = _gpus_params(rental_type, min_vram, region=region, min_cuda=min_cuda, min_uptime=min_uptime,
+                              min_download_mbps=min_download_mbps, min_upload_mbps=min_upload_mbps)
+        return [GpuAvailability.from_dict(d) for d in self._get("/gpus", params=params)]
+
+    def list_cpus(self, *, rental_type: str = "demand", region: str | list[str] | None = None,
+                  min_uptime: float | None = None, min_download_mbps: int | None = None,
+                  min_upload_mbps: int | None = None) -> list[CpuLine]:
         """CPU lines available to rent now, with prices (GET /cpus?rentalType=). Pass a line's `cpu_line` to
-        create_pod / estimate_pod to put a CPU pod on it."""
+        create_pod / estimate_pod to put a CPU pod on it. Machine filters as in list_gpus (no CUDA)."""
+        params = _cpus_params(rental_type, region=region, min_uptime=min_uptime,
+                              min_download_mbps=min_download_mbps, min_upload_mbps=min_upload_mbps)
         try:
-            data = self._get("/cpus", params=_cpus_params(rental_type))
+            data = self._get("/cpus", params=params)
         except MeshiveAPIError as err:
             raise _not_supported(err, "CPU lines") from None
         return [CpuLine.from_dict(d) for d in data]
@@ -5131,16 +5149,25 @@ class AsyncMeshive(_BaseClient):
         segment = _path_segment(machine_id, "machine_id")
         return MachineMetrics.from_dict(await self._get(f"/machines/{segment}/metrics"))
 
-    async def list_gpus(self, *, rental_type: str = "demand",
-                        min_vram: int | None = None) -> list[GpuAvailability]:
-        """GPU tiers available to rent now, with prices (GET /gpus?rentalType=&vram=)."""
-        data = await self._get("/gpus", params=_gpus_params(rental_type, min_vram))
+    async def list_gpus(self, *, rental_type: str = "demand", min_vram: int | None = None,
+                        region: str | list[str] | None = None, min_cuda: str | None = None,
+                        min_uptime: float | None = None, min_download_mbps: int | None = None,
+                        min_upload_mbps: int | None = None) -> list[GpuAvailability]:
+        """GPU tiers available to rent now, with prices (GET /gpus?rentalType=&vram=). Filters as in Meshive.list_gpus."""
+        params = _gpus_params(rental_type, min_vram, region=region, min_cuda=min_cuda, min_uptime=min_uptime,
+                              min_download_mbps=min_download_mbps, min_upload_mbps=min_upload_mbps)
+        data = await self._get("/gpus", params=params)
         return [GpuAvailability.from_dict(d) for d in data]
 
-    async def list_cpus(self, *, rental_type: str = "demand") -> list[CpuLine]:
-        """CPU lines available to rent now, with prices (GET /cpus?rentalType=). Pass a line's `cpu_line` to create_pod."""
+    async def list_cpus(self, *, rental_type: str = "demand", region: str | list[str] | None = None,
+                        min_uptime: float | None = None, min_download_mbps: int | None = None,
+                        min_upload_mbps: int | None = None) -> list[CpuLine]:
+        """CPU lines available to rent now, with prices (GET /cpus?rentalType=). Pass a line's `cpu_line` to create_pod.
+        Machine filters as in Meshive.list_gpus (no CUDA)."""
+        params = _cpus_params(rental_type, region=region, min_uptime=min_uptime,
+                              min_download_mbps=min_download_mbps, min_upload_mbps=min_upload_mbps)
         try:
-            data = await self._get("/cpus", params=_cpus_params(rental_type))
+            data = await self._get("/cpus", params=params)
         except MeshiveAPIError as err:
             raise _not_supported(err, "CPU lines") from None
         return [CpuLine.from_dict(d) for d in data]

@@ -23,6 +23,15 @@ pip install -U meshive
   - `meshive pod` adds a USED BY column to the credentials when the template says so.
   - `TemplateEnv.used_by_ports`, and `"used_by_ports": [8888]` in an `envs` item of `create_template` and
     `update_template`, set it for your own templates. Leaving it out of an update keeps what is stored; None clears it.
+- **Machine details and filters on the GPU and CPU lists.**
+  - `GpuAvailability.machines` and `CpuLine.machines` list each machine behind a row (`RentableMachine`): what one pod
+    can get on it, the host's region, the highest CUDA version its GPU driver supports, uptime and measured download
+    and upload speed.
+  - `list_gpus` takes `region`, `min_cuda`, `min_uptime`, `min_download_mbps` and `min_upload_mbps`; `list_cpus` takes
+    the same without `min_cuda`. A row whose machines all fail a filter is left out.
+  - `meshive gpus` and `meshive cpus` take `--region`, `--min-cuda` (gpus), `--min-uptime`, `--min-download` and
+    `--min-upload`, and add CUDA, REGION, UPTIME, DOWN and UP columns.
+  - The filters narrow the list only. A new pod still goes to any machine of the GPU type or CPU line that fits.
 
 ## v1.16.0
 

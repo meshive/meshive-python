@@ -47,6 +47,7 @@ from ..models import (
     PodExit,
     PodMetrics,
     ReadActivity,
+    RentableMachine,
     Serving,
     Storage,
     StressTestResult,
@@ -340,18 +341,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     # --- gpus / templates -----------------------------------------------------
     p_gpus = sub.add_parser("gpus", parents=[common],
-                            help="List GPUs available to rent right now, with prices.")
+                            help="List GPUs available to rent right now, with prices.",
+                            description=MACHINE_FILTERS_NOTE)
     p_gpus.add_argument("--rental", choices=["demand", "spot"], default="demand",
                         help="Rental type to price for (default: demand).")
     p_gpus.add_argument("--vram", type=int, default=None, metavar="GB",
                         help="Only GPUs with at least this much VRAM.")
     p_gpus.add_argument("--model", default=None, metavar="SUBSTR",
                         help="Filter by GPU model substring (client-side), e.g. h100.")
+    _add_machine_filters(p_gpus, cuda=True)
 
     p_cpus = sub.add_parser("cpus", parents=[common],
-                            help="List CPU lines for CPU pods, with prices (LINE goes to `pod-create --cpu-line`).")
+                            help="List CPU lines for CPU pods, with prices (LINE goes to `pod-create --cpu-line`).",
+                            description=MACHINE_FILTERS_NOTE)
     p_cpus.add_argument("--rental", choices=["demand", "spot"], default="demand",
                         help="Rental type to price for (default: demand).")
+    _add_machine_filters(p_cpus, cuda=False)
 
     p_templates = sub.add_parser("templates", parents=[common],
                                  help="List templates (official, plus a workspace's custom ones).")
@@ -1158,16 +1163,39 @@ def _print_earnings(e: Earnings, days: int, color: bool) -> None:
                          aligns=["l", "r", "r", "r", "r"], enabled=color)
 
 
+def _span(values, show=str, key=None) -> str:
+    """The values of a tier's machines as one cell: '13.5', '98.6–99.8' or '-' when none is known."""
+    known = sorted({v for v in values if v is not None}, key=key)
+    if not known:
+        return "-"
+    return show(known[0]) if len(known) == 1 else f"{show(known[0])}–{show(known[-1])}"
+
+
+def _version_key(version: str) -> tuple:
+    return tuple(int(p) if p.isdigit() else 0 for p in version.split("."))
+
+
+def _machine_cells(machines: list[RentableMachine]) -> list[str]:
+    """REGION, UPTIME, DOWN and UP of the machines behind a row."""
+    return [",".join(sorted({m.region for m in machines if m.region})) or "-",
+            _span((m.uptime_percent for m in machines), lambda v: f"{v:g}%"),
+            _span(m.download_mbps for m in machines), _span(m.upload_mbps for m in machines)]
+
+
+_MACHINE_HEADERS = ["REGION", "UPTIME", "DOWN Mbps", "UP Mbps"]
+
+
 def _print_gpus(gpus: list[GpuAvailability], color: bool) -> None:
     if not gpus:
         print("No GPUs available.")
         return
     rows = [[g.gpu_model, f"{g.vram} GB", g.rental_type or "-", fmt.money_hourly(g.price_per_hour),
-             str(g.available_gpus), str(g.max_gpus_per_pod), str(g.machine_count)] for g in gpus]
+             str(g.available_gpus), str(g.max_gpus_per_pod), str(g.machine_count),
+             _span((m.cuda for m in g.machines), key=_version_key), *_machine_cells(g.machines)] for g in gpus]
     fmt.render_table(
-        ["GPU", "VRAM", "RENTAL", "PRICE/HR", "AVAILABLE", "MAX/POD", "MACHINES"],
+        ["GPU", "VRAM", "RENTAL", "PRICE/HR", "AVAILABLE", "MAX/POD", "MACHINES", "CUDA", *_MACHINE_HEADERS],
         rows,
-        aligns=["l", "r", "l", "r", "r", "r", "r"],
+        aligns=["l", "r", "l", "r", "r", "r", "r", "l", "l", "r", "r", "r"],
         enabled=color,
     )
 
@@ -1184,11 +1212,12 @@ def _print_cpus(lines: list[CpuLine], color: bool) -> None:
         return
     rows = [[c.cpu_line, _cpu_cell(c), f"DDR{c.ddr_type}" if c.ddr_type else "-", c.rental_type or "-",
              fmt.money_hourly(c.price_per_core), fmt.money_hourly(c.ram_price_per_gb), str(c.max_vcpus_per_pod),
-             fmt.gib(c.max_ram_per_pod), str(c.machine_count)] for c in lines]
+             fmt.gib(c.max_ram_per_pod), str(c.machine_count), *_machine_cells(c.machines)] for c in lines]
     fmt.render_table(
-        ["LINE", "CPU", "RAM", "RENTAL", "PER vCPU/HR", "PER GiB/HR", "MAX vCPU", "MAX RAM", "MACHINES"],
+        ["LINE", "CPU", "RAM", "RENTAL", "PER vCPU/HR", "PER GiB/HR", "MAX vCPU", "MAX RAM", "MACHINES",
+         *_MACHINE_HEADERS],
         rows,
-        aligns=["l", "l", "l", "l", "r", "r", "r", "r", "r"],
+        aligns=["l", "l", "l", "l", "r", "r", "r", "r", "r", "l", "r", "r", "r"],
         enabled=color,
     )
     print(fmt.paint("Pass LINE to `meshive pod-create --cpu-line` to pick the line of a CPU pod.", "dim", color))
@@ -2006,8 +2035,33 @@ def _cmd_earnings(client: Meshive, args: argparse.Namespace, output: str, color:
     return 0
 
 
+MACHINE_FILTERS_NOTE = ("The machine filters narrow the list only: a new pod goes to any machine of the GPU type "
+                        "or CPU line that fits. A machine whose value isn't known is left out when its filter is "
+                        "given. `-o json` lists every machine.")
+
+
+def _add_machine_filters(parser: argparse.ArgumentParser, *, cuda: bool) -> None:
+    parser.add_argument("--region", default=None, metavar="CODES",
+                        help="Only machines in these countries, two-letter codes, comma-separated, e.g. KR,US.")
+    if cuda:
+        parser.add_argument("--min-cuda", default=None, metavar="VERSION",
+                            help="Only machines whose GPU driver supports at least this CUDA version, e.g. 12.8.")
+    parser.add_argument("--min-uptime", type=float, default=None, metavar="PERCENT",
+                        help="Only machines with at least this uptime, e.g. 99.")
+    parser.add_argument("--min-download", type=int, default=None, metavar="MBPS",
+                        help="Only machines with at least this measured download speed.")
+    parser.add_argument("--min-upload", type=int, default=None, metavar="MBPS",
+                        help="Only machines with at least this measured upload speed.")
+
+
+def _machine_filters(args: argparse.Namespace) -> dict:
+    given = {"region": args.region, "min_cuda": getattr(args, "min_cuda", None), "min_uptime": args.min_uptime,
+             "min_download_mbps": args.min_download, "min_upload_mbps": args.min_upload}
+    return {k: v for k, v in given.items() if v is not None}
+
+
 def _cmd_gpus(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
-    gpus = client.list_gpus(rental_type=args.rental, min_vram=args.vram)
+    gpus = client.list_gpus(rental_type=args.rental, min_vram=args.vram, **_machine_filters(args))
     if args.model:
         gpus = [g for g in gpus if _contains(g.gpu_model, args.model)]
     _emit(output, [g.raw for g in gpus], [g.gpu_model for g in gpus], lambda: _print_gpus(gpus, color))
@@ -2015,7 +2069,7 @@ def _cmd_gpus(client: Meshive, args: argparse.Namespace, output: str, color: boo
 
 
 def _cmd_cpus(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
-    lines = client.list_cpus(rental_type=args.rental)
+    lines = client.list_cpus(rental_type=args.rental, **_machine_filters(args))
     _emit(output, [c.raw for c in lines], [c.cpu_line for c in lines], lambda: _print_cpus(lines, color))
     return 0
 

@@ -1778,7 +1778,7 @@ class RentableMachine:
     """One machine behind a GPU tier or CPU line (a `combinations` item): what one pod can get on it, and the host's
     region, CUDA, uptime and measured internet speed — the values `list_gpus` / `list_cpus` filter on.
 
-    The filters narrow the list only: a new pod is placed on any machine of the tier or line that fits, not on these.
+    The filters narrow the list only; create_pod(min_cuda=...) places a GPU pod only on machines with that CUDA or later.
     """
 
     max_gpus: int                  # 0 on a CPU line

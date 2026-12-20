@@ -1826,7 +1826,7 @@ class Meshive(_BaseClient):
                   min_download_mbps: int | None = None, min_upload_mbps: int | None = None) -> list[GpuAvailability]:
         """GPU tiers available to rent now, with prices (GET /gpus?rentalType=&vram=).
 
-        Machine filters (they narrow the list; a new pod still goes to any machine of the tier that fits):
+        Machine filters (they narrow the list; to place a pod by CUDA, pass min_cuda to create_pod):
         `region` country codes ("KR" or ["KR", "US"]), `min_cuda` ("12.8": the host's GPU driver supports at least this
         CUDA), `min_uptime` (percent), `min_download_mbps` / `min_upload_mbps` (measured). A machine whose value isn't
         known is left out when its filter is given. Each item's `machines` shows these values per machine."""
@@ -2255,7 +2255,7 @@ class Meshive(_BaseClient):
                      model_set: str | None = None, watched_template_folders: Any = None,
                      hf_token_id: int | str | None = None, lock_public_ports: bool = True,
                      stop_after_minutes: int | None = None, stop_at: datetime | str | None = None,
-                     idle_stop_minutes: int | None = None) -> PodEstimate:
+                     idle_stop_minutes: int | None = None, min_cuda: str | None = None) -> PodEstimate:
         """Pod estimate — creates nothing (read scope is enough). Same arguments as create_pod; the price includes any
         new local_volumes (breakdown "local_storage"), and `model_set` describes the model set when one is given.
         `port_locks` lists the lock each public port would get, and a lock the server can't give is refused here
@@ -2273,7 +2273,7 @@ class Meshive(_BaseClient):
                                cpu_line=cpu_line, template_ports=template_ports, model_set=model_set,
                                watched_template_folders=watched_template_folders, hf_token_id=hf_token_id,
                                lock_public_ports=lock_public_ports, stop_after_minutes=stop_after_minutes,
-                               stop_at=stop_at, idle_stop_minutes=idle_stop_minutes)
+                               stop_at=stop_at, idle_stop_minutes=idle_stop_minutes, min_cuda=min_cuda)
         self._check_auto_stop(body, "estimate")
         locks = self._pod_port_locks(body, template_id, params["workspace"], lock_public_ports, "create")
         try:
@@ -2296,7 +2296,7 @@ class Meshive(_BaseClient):
                    model_set: str | None = None, watched_template_folders: Any = None,
                    hf_token_id: int | str | None = None, lock_public_ports: bool = True,
                    stop_after_minutes: int | None = None, stop_at: datetime | str | None = None,
-                   idle_stop_minutes: int | None = None) -> PodCreated:
+                   idle_stop_minutes: int | None = None, min_cuda: str | None = None) -> PodCreated:
         """Create a pod (202 accepted). It is billed hourly — check the price with estimate_pod first;
         max_price_per_hour caps the final hourly compute price. Placement above it can fail asynchronously.
         Storage (including the automatic PV) and asset storage charges are separate and not covered by the cap.
@@ -2305,7 +2305,9 @@ class Meshive(_BaseClient):
         optionally "usage_warning", "usage_warning_threshold", "encrypted", "size_mode", "max_size_gb",
         "delete_with_pod"}; with size_mode "flexible" leave size_gb out: the volume starts at 10 GiB, grows as it
         fills up to max_size_gb when given, and is billed at its current size). cpu_line puts a CPU pod on a line from
-        list_cpus (default: the cheapest line that fits). region is deprecated and ignored.
+        list_cpus (default: the cheapest line that fits). min_cuda ("12.8") puts a GPU pod only on machines whose GPU
+        driver supports that CUDA version or later — list_gpus(min_cuda=...) shows which ones; an edit keeps it.
+        region is deprecated and ignored.
         ports opens new ports; template_ports changes the ports the template already opens, as the console's deploy
         screen does: [{"port": 8080, "name": "ide", "new_port": 8443, "external": False}] — port is the template's
         port, and each other key, when given, renames it, renumbers it or exposes/hides it (template ports can't be
@@ -2368,7 +2370,7 @@ class Meshive(_BaseClient):
                                cpu_line=cpu_line, template_ports=template_ports, model_set=model_set,
                                watched_template_folders=watched_template_folders, hf_token_id=hf_token_id,
                                lock_public_ports=lock_public_ports, stop_after_minutes=stop_after_minutes,
-                               stop_at=stop_at, idle_stop_minutes=idle_stop_minutes)
+                               stop_at=stop_at, idle_stop_minutes=idle_stop_minutes, min_cuda=min_cuda)
         self._check_auto_stop(body, "create")
         locks = self._pod_port_locks(body, template_id, params["workspace"], lock_public_ports, "create")
         try:
@@ -5525,7 +5527,7 @@ class AsyncMeshive(_BaseClient):
                      model_set: str | None = None, watched_template_folders: Any = None,
                      hf_token_id: int | str | None = None, lock_public_ports: bool = True,
                      stop_after_minutes: int | None = None, stop_at: datetime | str | None = None,
-                     idle_stop_minutes: int | None = None) -> PodEstimate:
+                     idle_stop_minutes: int | None = None, min_cuda: str | None = None) -> PodEstimate:
         """Pod estimate — creates nothing (read scope is enough). Same arguments as create_pod; the price includes any
         new local_volumes (breakdown "local_storage"), and `model_set` describes the model set when one is given.
         `port_locks` lists the lock each public port would get, and a lock the server can't give is refused here
@@ -5543,7 +5545,7 @@ class AsyncMeshive(_BaseClient):
                                cpu_line=cpu_line, template_ports=template_ports, model_set=model_set,
                                watched_template_folders=watched_template_folders, hf_token_id=hf_token_id,
                                lock_public_ports=lock_public_ports, stop_after_minutes=stop_after_minutes,
-                               stop_at=stop_at, idle_stop_minutes=idle_stop_minutes)
+                               stop_at=stop_at, idle_stop_minutes=idle_stop_minutes, min_cuda=min_cuda)
         await self._check_auto_stop(body, "estimate")
         locks = await self._pod_port_locks(body, template_id, params["workspace"], lock_public_ports, "create")
         try:
@@ -5566,7 +5568,7 @@ class AsyncMeshive(_BaseClient):
                    model_set: str | None = None, watched_template_folders: Any = None,
                    hf_token_id: int | str | None = None, lock_public_ports: bool = True,
                    stop_after_minutes: int | None = None, stop_at: datetime | str | None = None,
-                   idle_stop_minutes: int | None = None) -> PodCreated:
+                   idle_stop_minutes: int | None = None, min_cuda: str | None = None) -> PodCreated:
         """Create a pod (202 accepted). It is billed hourly — check the price with estimate_pod first;
         max_price_per_hour caps the final hourly compute price. Placement above it can fail asynchronously.
         Storage (including the automatic PV) and asset storage charges are separate and not covered by the cap.
@@ -5625,7 +5627,7 @@ class AsyncMeshive(_BaseClient):
                                cpu_line=cpu_line, template_ports=template_ports, model_set=model_set,
                                watched_template_folders=watched_template_folders, hf_token_id=hf_token_id,
                                lock_public_ports=lock_public_ports, stop_after_minutes=stop_after_minutes,
-                               stop_at=stop_at, idle_stop_minutes=idle_stop_minutes)
+                               stop_at=stop_at, idle_stop_minutes=idle_stop_minutes, min_cuda=min_cuda)
         await self._check_auto_stop(body, "create")
         locks = await self._pod_port_locks(body, template_id, params["workspace"], lock_public_ports, "create")
         try:

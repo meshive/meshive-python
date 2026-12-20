@@ -629,6 +629,14 @@ def test_pod_create_local_volumes_and_cpu_line(capsys):
                                    {"name": "keys", "mount_path": "/keys", "size_gb": 10, "encrypted": True}]
 
 
+def test_pod_create_min_cuda(capsys):
+    assert cli.main(["pod-create", "ws", "p", "--template", "457", "--gpu", "RTX 5090", "--min-cuda", "13.0",
+                     "--estimate"]) == 0
+    assert _last("estimate_pod")[2]["min_cuda"] == "13.0"
+    assert cli.main(["pod-create", "ws", "p", "--template", "457", "--gpu", "RTX 5090", "--estimate"]) == 0
+    assert "min_cuda" not in _last("estimate_pod")[2]
+
+
 @pytest.mark.parametrize("value", ["scratch:/scratch", "scratch:scratch:50", ":/scratch:50", "scratch:/scratch:big",
                                    "scratch:/scratch:50:fast", "a:/b:1:encrypted:x"])
 def test_pod_create_bad_local_volume_is_usage_error(capsys, value):

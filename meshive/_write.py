@@ -365,7 +365,7 @@ def pod_body(name: str, template_id: int | str, *, gpu_model: str | None, gpu_co
              watched_template_folders: Mapping[str, Any] | None = None,
              hf_token_id: int | str | None = None, lock_public_ports: bool = True,
              stop_after_minutes: int | None = None, stop_at: Any = None,
-             idle_stop_minutes: int | None = None) -> dict[str, Any]:
+             idle_stop_minutes: int | None = None, min_cuda: str | None = None) -> dict[str, Any]:
     """POST /pods (and its estimate) body. Every exposed port in `ports` carries `locked`: its own value, or
     lock_public_ports. The ports the template opens get theirs from lock_template_ports, once the template is read.
     The auto-stop arguments are sent as `autoStop` only when one is given (None = not set)."""
@@ -383,6 +383,8 @@ def pod_body(name: str, template_id: int | str, *, gpu_model: str | None, gpu_co
         raise ValueError("cpu_line must be a string (a cpu_line from list_cpus)")
     if model_set is not None and not isinstance(model_set, str):
         raise ValueError("model_set must be a string (a slug from list_model_sets)")
+    if min_cuda is not None and not isinstance(min_cuda, str):
+        raise ValueError('min_cuda must be a string, e.g. "12.8"')
     if region:
         # The server places pods without a region (as the console does) and ignores the value, so it isn't sent.
         _deprecated("region is ignored by the server; the argument will be removed in meshive 2.0")
@@ -398,6 +400,8 @@ def pod_body(name: str, template_id: int | str, *, gpu_model: str | None, gpu_co
         "ramGb": _optional_int(ram_gb, "ram_gb"),
         # A CPU pod's line (list_cpus → cpu_line). Omitted = the server picks the cheapest line that fits.
         "cpuLine": cpu_line.strip() if isinstance(cpu_line, str) and cpu_line.strip() else None,
+        # A GPU pod goes only to machines whose GPU driver supports this CUDA version or later. Omitted = any.
+        "minCuda": min_cuda.strip() if isinstance(min_cuda, str) and min_cuda.strip() else None,
         # The system disk is fixed by a server-side formula (quote resources.disk_gb) — not sent.
         "volumes": _volumes(volumes),
         "localVolumes": _local_volumes(local_volumes) or None,

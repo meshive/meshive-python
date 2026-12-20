@@ -31,7 +31,9 @@ pip install -U meshive
     the same without `min_cuda`. A row whose machines all fail a filter is left out.
   - `meshive gpus` and `meshive cpus` take `--region`, `--min-cuda` (gpus), `--min-uptime`, `--min-download` and
     `--min-upload`, and add CUDA, REGION, UPTIME, DOWN and UP columns.
-  - The filters narrow the list only. A new pod still goes to any machine of the GPU type or CPU line that fits.
+  - The filters narrow the list only. To place a GPU pod by CUDA, pass `min_cuda` to `create_pod` /
+    `estimate_pod` (CLI: `pod-create --min-cuda`): the pod then goes only to machines whose GPU driver supports
+    that CUDA version or later, and an edit keeps it.
 
 ## v1.16.0
 

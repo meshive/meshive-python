@@ -686,6 +686,16 @@ def test_ssh_access():
 
 # --- 1.1.0: local volumes, CPU lines, deprecated region ------------------------------------------------
 
+def test_create_pod_sends_min_cuda_only_when_given():
+    rec = Recorder((202, {"name": "p", "workspace": "ws", "transactionId": 8, "estimate": ESTIMATE}))
+    sync_client(rec).create_pod("p", 457, workspace="ws", gpu_model="RTX 5090", min_cuda=" 12.8 ")
+    assert rec.body()["minCuda"] == "12.8"
+    sync_client(rec).estimate_pod("p", 457, workspace="ws", gpu_model="RTX 5090")
+    assert "minCuda" not in rec.body()
+    with pytest.raises(ValueError):
+        sync_client(rec).create_pod("p", 457, workspace="ws", gpu_model="RTX 5090", min_cuda=12.8)
+
+
 def test_create_pod_sends_local_volumes_and_cpu_line():
     rec = Recorder((202, {"name": "p", "workspace": "ws", "transactionId": 8, "estimate": ESTIMATE}))
     sync_client(rec).create_pod("p", 457, workspace="ws", cpu_line=" amd-epyc-4-ddr5 ", volumes=[("pv-net", "/data")],

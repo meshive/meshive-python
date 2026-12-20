@@ -550,8 +550,9 @@ def _pod_kwargs(args: argparse.Namespace) -> dict[str, Any]:
                                        args.unlock_port)
     # Ports are created locked unless --no-lock is given; the argument is passed only then (the SDK's default locks).
     lock = {"lock_public_ports": False} if args.no_lock else {}
+    cuda = {"min_cuda": args.min_cuda} if getattr(args, "min_cuda", None) else {}
     return dict(
-        **lock,
+        **lock, **cuda,
         gpu_model=args.gpu, gpu_count=args.gpu_count, gpu_vram_gb=args.vram,
         rental_type="spot" if args.spot else "demand", vcpu=args.vcpu, ram_gb=args.ram, cpu_line=args.cpu_line,
         volumes=_parse_volumes(args.volume), local_volumes=_parse_local_volumes(args.local_volume) or None,
@@ -2624,6 +2625,9 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
                    help="RAM in GiB (default: recommended; 4 GiB per vCPU for a CPU pod). Values the console offers.")
     p.add_argument("--cpu-line", default=None, metavar="LINE",
                    help="CPU pods only: the CPU line to run on, from `meshive cpus` (default: the cheapest that fits).")
+    p.add_argument("--min-cuda", default=None, metavar="VERSION",
+                   help="GPU pods only: run only on machines whose GPU driver supports this CUDA version or later, "
+                        "e.g. 12.8 (see the CUDA column of `meshive gpus`).")
     p.add_argument("--volume", action="append", metavar="STORAGE:/mount",
                    help="Attach an existing network storage (repeatable).")
     p.add_argument("--local-volume", action="append", metavar="NAME:/PATH:SIZE_GB[:encrypted]",

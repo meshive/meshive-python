@@ -2035,9 +2035,9 @@ def _cmd_earnings(client: Meshive, args: argparse.Namespace, output: str, color:
     return 0
 
 
-MACHINE_FILTERS_NOTE = ("The machine filters narrow the list only: a new pod goes to any machine of the GPU type "
-                        "or CPU line that fits. A machine whose value isn't known is left out when its filter is "
-                        "given. `-o json` lists every machine.")
+MACHINE_FILTERS_NOTE = ("The machine filters narrow the list only; `pod-create --min-cuda` places a GPU pod by CUDA. "
+                        "A machine whose value isn't known is left out when its filter is given. "
+                        "`-o json` lists every machine.")
 
 
 def _add_machine_filters(parser: argparse.ArgumentParser, *, cuda: bool) -> None:

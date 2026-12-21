@@ -12,6 +12,25 @@ Upgrade with:
 pip install -U meshive
 ```
 
+## v1.17.0
+
+### Added
+
+- **Which app asks for which sign-in value.** A pod with several apps (ComfyUI with Jupyter and VS Code, for example)
+  often needs its password for only some of them.
+  - `ConnectCredential.used_by_ports` lists the ports whose app asks for that value. None means unknown, `[]` that no
+    app does.
+  - `meshive pod` adds a USED BY column to the credentials when the template says so.
+  - `TemplateEnv.used_by_ports`, and `"used_by_ports": [8888]` in an `envs` item of `create_template` and
+    `update_template`, set it for your own templates. Leaving it out of an update keeps what is stored; None clears it.
+
+### Changed
+
+- **Cancelling a maintenance window now emails the affected workspaces.** `cancel_maintenance` and
+  `meshive maintenance-cancel` say so: when a host cancels a window that hasn't started, the workspaces with pods or
+  storage on the machine are emailed that it's cancelled, unless its end time had already passed. Before, they said no
+  cancellation email was sent. The call itself is unchanged.
+
 ## v1.16.0
 
 ### Added

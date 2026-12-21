@@ -2185,7 +2185,7 @@ def _print_maintenance_estimate(est: MaintenanceEstimate, color: bool) -> None:
 _ACTION_NOTES = {
     "end": "The machine comes back unlisted. List it for rent again with `meshive machine-list-for-rent {machine}` "
            "when the work is done.",
-    "cancel": "Workspaces that were notified don't get a cancellation email.",
+    "cancel": "Affected workspaces are emailed that it's cancelled, unless its end time had already passed.",
 }
 
 
@@ -3204,8 +3204,8 @@ HANDLERS: dict[str, Handler] = {
         "end_maintenance", "End maintenance window #{id} now? The pods and volumes on the machine are billed again "
                            "from now on, and the machine comes back unlisted."),
     "maintenance-cancel": _maintenance_simple(
-        "cancel_maintenance", "Cancel maintenance window #{id}? It is removed for good, and workspaces that were "
-                              "notified don't get a cancellation email."),
+        "cancel_maintenance", "Cancel maintenance window #{id}? It is removed for good, and affected workspaces "
+                              "are emailed that it's cancelled."),
     "maintenance-extend": cmd_maintenance_extend,
     "machine-list-for-rent": cmd_machine_list,
     "machine-list": _renamed("machine-list", cmd_machine_list),

@@ -1918,8 +1918,9 @@ class Meshive(_BaseClient):
         name is unique among the workspace's custom templates (ConflictError 'Name Taken'); the image can't be changed
         later. `command` replaces the image's entrypoint and cmd ("" keeps them).
 
-        envs: [{"key", "value"?, "secret"?, "auto_generate"?, "show_on_connect"?}] (or TemplateEnv items). A secret
-        with auto_generate gets a random value per pod; a secret's value is never returned.
+        envs: [{"key", "value"?, "secret"?, "auto_generate"?, "show_on_connect"?, "used_by_ports"?}] (or TemplateEnv
+        items). A secret with auto_generate gets a random value per pod; a secret's value is never returned.
+        used_by_ports lists the ports in `ports` whose app asks for this value, so Connect can say which app needs it.
         ports: [{"port", "name", "external"?, "locked"?}] (or TemplatePort items); "external": True gives the port a
         public URL. A public port without its own "locked" is saved locked when lock_public_ports is True (the
         default) and open when it is False; a server that doesn't know port locks is refused before anything is sent
@@ -4475,8 +4476,8 @@ class Meshive(_BaseClient):
         return MaintenanceAction.from_dict(data)
 
     def cancel_maintenance(self, maintenance_id: int | str, *, idempotency_key: str | None = None) -> MaintenanceAction:
-        """Cancel a window that hasn't started. It is removed for good, and workspaces that were notified don't get a
-        cancellation email."""
+        """Cancel a window that hasn't started. It is removed for good, and affected workspaces are emailed that
+        it's cancelled (unless its end time has already passed)."""
         return self._maintenance_call("DELETE", maintenance_id, "", idempotency_key)
 
     def end_maintenance(self, maintenance_id: int | str, *, idempotency_key: str | None = None) -> MaintenanceAction:

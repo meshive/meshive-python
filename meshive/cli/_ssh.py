@@ -10,9 +10,20 @@ with a space, a newline or a leading `-` could otherwise add ssh options, or a P
 ~/.ssh/config only gets one line, `Include meshive_config`, at the top (an Include further down could land inside a
 Host or Match block and only apply there), and only when no such top-level Include is there yet. Its other bytes
 are kept as they are.
+
+Host keys: the server reports the public host keys of the SSH server a pod is reached through. They go into
+~/.ssh/meshive_known_hosts (one `[host]:port <type> <base64>` line per key, replaced when the server reports other
+keys for that host), and ssh, scp and sftp get `UserKnownHostsFile=<that file>`, `StrictHostKeyChecking=yes` and
+`CheckHostIP=no`: they trust exactly those keys, so there is no "authenticity of host can't be established" question
+(which an agent without a terminal can't answer), and the first connection is checked as well. ~/.ssh/known_hosts is
+not read or changed for these hosts. When the server reports no host keys (an older server), nothing of this is
+used and ssh asks as before.
 """
 from __future__ import annotations
 
+import base64
+import binascii
+import errno
 import ntpath
 import os
 import posixpath
@@ -21,8 +32,10 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..models import SshConnection
@@ -113,10 +126,11 @@ NO_SSH = ("No OpenSSH client (ssh) was found. On Windows, add it under Settings 
           "OpenSSH Client; on Linux, install the openssh-client package.")
 
 
-def ssh_argv(ssh: str, target: Target, command: Sequence[str]) -> list[str]:
-    """ssh -p PORT HANDLE@HOST [-- COMMAND...]. The `--` keeps a command word that starts with `-` from being read
-    as an ssh option (ssh reads options after the destination too)."""
-    argv = [ssh, "-p", str(target.port), f"{target.handle}@{target.host}"]
+def ssh_argv(ssh: str, target: Target, command: Sequence[str], options: Sequence[str] = ()) -> list[str]:
+    """ssh [OPTIONS] -p PORT HANDLE@HOST [-- COMMAND...]. The `--` keeps a command word that starts with `-` from being
+    read as an ssh option (ssh reads options after the destination too). `options` are the host key options of
+    trust_host_keys."""
+    argv = [ssh, *options, "-p", str(target.port), f"{target.handle}@{target.host}"]
     if command:
         argv += ["--", *command]
     return argv
@@ -225,27 +239,30 @@ def _local_arg(path: str, platform: str) -> str:
 
 
 def scp_argv(scp: str, target: Target, local: Sequence[str], remote: Sequence[str], *, upload: bool,
-             recursive: bool, method: str, platform: str | None = None) -> list[str]:
-    """scp [-s] [-r] -P PORT -- SOURCES... DESTINATION, with each pod path written HANDLE@HOST:PATH. Uploading,
-    `local` are the sources and `remote` holds the one destination; downloading, the other way round. The `--` keeps
-    a path that starts with `-` from being read as an option."""
+             recursive: bool, method: str, platform: str | None = None, options: Sequence[str] = ()) -> list[str]:
+    """scp [-s] [-r] [OPTIONS] -P PORT -- SOURCES... DESTINATION, with each pod path written HANDLE@HOST:PATH.
+    Uploading, `local` are the sources and `remote` holds the one destination; downloading, the other way round. The
+    `--` keeps a path that starts with `-` from being read as an option. `options` are the host key options of
+    trust_host_keys (scp passes them to ssh)."""
     platform = sys.platform if platform is None else platform
     argv = [scp]
     if method == "scp-s":
         argv.append("-s")
     if recursive:
         argv.append("-r")
-    argv += ["-P", str(target.port), "--"]
+    argv += [*options, "-P", str(target.port), "--"]
     pod = [f"{target.handle}@{target.host}:{path}" for path in remote]
     locals_ = [_local_arg(path, platform) for path in local]
     return argv + (locals_ + pod if upload else pod + locals_)
 
 
-def sftp_argv(sftp: str, target: Target) -> list[str]:
+def sftp_argv(sftp: str, target: Target, options: Sequence[str] = ()) -> list[str]:
     """sftp reading its commands from standard input. -b turns off ssh's questions, including the one that trusts a
-    host the first time; ssh keeps the first value it gets for an option, and sftp adds its own after the options it
-    was given, so BatchMode=no in front keeps that question."""
-    return [sftp, "-o", "BatchMode=no", "-P", str(target.port), "-b", "-", "--", f"{target.handle}@{target.host}"]
+    host the first time and the one for a key's passphrase; ssh keeps the first value it gets for an option, and sftp
+    adds its own after the options it was given, so BatchMode=no in front keeps them. `options` are the host key
+    options of trust_host_keys; with them there is no question about the host."""
+    return [sftp, "-o", "BatchMode=no", *options, "-P", str(target.port), "-b", "-", "--",
+            f"{target.handle}@{target.host}"]
 
 
 def _sftp_word(path: str, *, local: bool, platform: str) -> str:
@@ -310,6 +327,177 @@ def shown(argv: Sequence[str], *, platform: str | None = None) -> str:
     return subprocess.list2cmdline(list(argv)) if platform == "win32" else shlex.join(argv)
 
 
+# --- Host keys: ~/.ssh/meshive_known_hosts ------------------------------------------------------------------------
+
+KNOWN_HOSTS_NAME = "meshive_known_hosts"
+_HOST_KEY = re.compile(r"(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) ([A-Za-z0-9+/]+={0,2})\Z")
+_MAX_HOST_KEYS = 8
+_KNOWN_HOSTS_HEADER = ("# Written by meshive: the host keys of the servers your pods are reached through, as the\n"
+                       "# Meshive API reports them. `meshive ssh`, `meshive cp` and `meshive ssh-config` keep each host's\n"
+                       "# lines up to date; lines for other hosts are kept.\n")
+_LOCK_SECONDS = 10.0
+_LOCK_BUSY = frozenset(code for code in (getattr(errno, name, None) for name in
+                                         ("EAGAIN", "EWOULDBLOCK", "EACCES", "EDEADLK", "EDEADLOCK")) if code)
+
+
+def _host_key_ok(entry: object) -> bool:
+    """`<type> <base64>` of an OpenSSH public key whose blob names the same type, with nothing else on the line."""
+    if not isinstance(entry, str) or len(entry) > 4096:
+        return False
+    match = _HOST_KEY.match(entry)
+    if match is None:
+        return False
+    try:
+        blob = base64.b64decode(match.group(2), validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    if base64.b64encode(blob).decode("ascii") != match.group(2) or len(blob) < 32:
+        return False
+    return blob[4:4 + int.from_bytes(blob[:4], "big")] == match.group(1).encode("ascii")
+
+
+def host_keys(connection: SshConnection) -> list[str] | None:
+    """The host keys the server reported for the pod's SSH server, or None when it reported none or one of them
+    doesn't look like an OpenSSH public key (then none is used: a known_hosts line is built from them)."""
+    keys = getattr(connection, "host_keys", None)
+    if not isinstance(keys, list) or not 0 < len(keys) <= _MAX_HOST_KEYS or not all(map(_host_key_ok, keys)):
+        return None
+    return list(dict.fromkeys(keys))
+
+
+def known_hosts_name(target: Target) -> str:
+    """How known_hosts names the host: `[host]:port`, or the bare host on port 22 (as ssh itself writes it)."""
+    return target.host if target.port == 22 else f"[{target.host}]:{target.port}"
+
+
+def update_known_hosts_text(existing: str, target: Target, keys: Sequence[str]) -> str | None:
+    """The known_hosts text with exactly `keys` for this host, or None when it has them already. Lines whose first
+    field is this host's name are this tool's; every other line (other hosts, comments, markers) stays as it is."""
+    name = known_hosts_name(target)
+    wanted = [f"{name} {key}" for key in keys]
+    lines = existing.splitlines()
+    mine = [line.strip() for line in lines if line.split()[:1] == [name]]
+    if sorted(" ".join(line.split()[:3]) for line in mine) == sorted(wanted) and len(mine) == len(wanted):
+        return None
+    kept = [line for line in lines if line.split()[:1] != [name]]
+    if not existing:
+        kept = _KNOWN_HOSTS_HEADER.splitlines()
+    return "\n".join(kept + wanted) + "\n"
+
+
+@contextmanager
+def _locked(path: Path) -> Iterator[None]:
+    """Holds an exclusive lock on `.<name>.lock` next to `path` while the file is read and replaced, so two copies
+    running at once don't drop each other's lines. When the lock can't be taken within a few seconds (or at all), the
+    update goes ahead without it."""
+    try:
+        fd = os.open(str(path.with_name(f".{path.name}.lock")), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        yield
+        return
+    locked = False
+    try:
+        deadline = time.monotonic() + _LOCK_SECONDS
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError as err:
+                # Only "someone else holds it" is worth waiting for; a folder that can't lock at all (some network
+                # homes) goes ahead at once.
+                if err.errno not in _LOCK_BUSY or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def write_known_hosts(path: Path, target: Target, keys: Sequence[str]) -> bool:
+    """Puts exactly `keys` for the target's host into the known_hosts file at `path` (made with mode 0600, in a 0700
+    folder when that is new). Returns whether the file changed. ValueError for a symbolic link: that file belongs to
+    whatever manages the link."""
+    if not path.parent.exists():
+        path.parent.mkdir(mode=0o700, parents=True)
+    if path.is_symlink():
+        raise ValueError(f"{path} is a symbolic link")
+    with _locked(path):
+        existing = path.read_text(encoding="utf-8") if path.exists() else ""
+        text = update_known_hosts_text(existing, target, keys)
+        if text is None:
+            return False
+        atomic_write(path, text.encode("utf-8"), 0o600)
+        return True
+
+
+def ssh_file_value(path: Path, *, platform: str | None = None) -> str | None:
+    """`path` as one value of an SSH option or config line, with `/` on Windows. In double quotes only when it has a
+    space (ssh would read a second file there): Git for Windows' ssh refuses `-o Name="C:/..."` written on a Windows
+    command line without a space ("invalid quotes"), since the quotes reach it escaped. None for a path with a character
+    that ssh would read another way (`"`, `%` and `${` are expanded by newer OpenSSH, a `\\` escapes) or a control
+    character."""
+    platform = sys.platform if platform is None else platform
+    text = str(path)
+    if platform == "win32":
+        text = text.replace("\\", "/")
+    if any(ch in text for ch in '"%$\\') or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return None
+    return f'"{text}"' if any(ch.isspace() for ch in text) else text
+
+
+def host_key_options(file_value: str) -> list[str]:
+    """ssh options that trust only the keys in the file: no question for a host that has them, a refusal for one that
+    doesn't. CheckHostIP=no keeps ssh from adding the host's IP address to the file (it is on by default before
+    OpenSSH 8.5, which Windows 10 ships)."""
+    return ["-o", f"UserKnownHostsFile={file_value}", "-o", "StrictHostKeyChecking=yes", "-o", "CheckHostIP=no"]
+
+
+@dataclass
+class HostKeyTrust:
+    """What trust_host_keys did: the ssh options to pass (empty: ssh decides as usual), the file value for an SSH
+    config, and a note for the user when the server's keys couldn't be used."""
+
+    options: list[str] = field(default_factory=list)
+    file_value: str | None = None
+    note: str | None = None
+
+
+def trust_host_keys(connection: SshConnection, target: Target, home: Path, *,
+                    platform: str | None = None) -> HostKeyTrust:
+    """Writes the server's host keys for the target into ~/.ssh/meshive_known_hosts and returns the ssh options that
+    trust only those. Nothing when the server reported no host keys."""
+    keys = host_keys(connection)
+    if keys is None:
+        return HostKeyTrust()
+    path = home / ".ssh" / KNOWN_HOSTS_NAME
+    value = ssh_file_value(path, platform=platform)
+    if value is None:
+        return HostKeyTrust(note=f"{path} can't be passed to ssh, so ssh asks whether to trust the host instead.")
+    try:
+        write_known_hosts(path, target, keys)
+    except (OSError, ValueError) as err:
+        reason = err.strerror if isinstance(err, OSError) and err.strerror else str(err)
+        return HostKeyTrust(note=f"Couldn't write {path} ({reason}), so ssh asks whether to trust the host instead.")
+    return HostKeyTrust(options=host_key_options(value), file_value=value)
+
+
 # --- ~/.ssh/meshive_config -----------------------------------------------------------------------------------------
 
 def proxy_ssh(*, platform: str | None = None, found: str | None = None) -> str:
@@ -325,14 +513,21 @@ def proxy_ssh(*, platform: str | None = None, found: str | None = None) -> str:
     return f'"{found}"'
 
 
-def render_section(target: Target, alias: str, proxy: str) -> str:
+def render_section(target: Target, alias: str, proxy: str, known_hosts: str | None = None) -> str:
     """One pod's section: the pod itself (`alias`) and the server inside it (`alias-vscode`, for VS Code Remote-SSH
-    and port forwarding). The inner server makes a new host key for every connection, so it isn't checked or kept."""
+    and port forwarding). With `known_hosts` (a file value from trust_host_keys), the first block trusts only the host
+    keys in that file. The inner server makes a new host key for every connection, so it isn't checked or kept."""
+    trust = ""
+    if known_hosts is not None:
+        trust = (f"    UserKnownHostsFile {known_hosts}\n"
+                 f"    StrictHostKeyChecking yes\n"
+                 f"    CheckHostIP no\n")
     return (f"{_BEGIN}{target.handle}\n"
             f"Host {alias}\n"
             f"    HostName {target.host}\n"
             f"    Port {target.port}\n"
             f"    User {target.handle}\n"
+            f"{trust}"
             f"Host {alias}-vscode\n"
             f"    ProxyCommand {proxy} -T {alias} meshive-sshd\n"
             f"    StrictHostKeyChecking no\n"
@@ -378,7 +573,7 @@ def _joined(lines: list[str]) -> str:
     return text + "\n" if text and not text.endswith("\n") else text
 
 
-def update_config_text(existing: str, target: Target, proxy: str) -> tuple[str, str]:
+def update_config_text(existing: str, target: Target, proxy: str, known_hosts: str | None = None) -> tuple[str, str]:
     """The new meshive_config text with this pod's section added or replaced, and the alias it got: the server's
     alias, or `meshive-<16 hex>` when another pod's section uses that alias already."""
     leading, sections, aliases, after = _sections(existing)
@@ -388,7 +583,7 @@ def update_config_text(existing: str, target: Target, proxy: str) -> tuple[str, 
         alias = "meshive-" + target.handle[2:]
         if alias in taken:
             raise ValueError(f"{CONFIG_NAME} uses the Host name {alias} for another pod already")
-    sections[target.handle] = render_section(target, alias, proxy)
+    sections[target.handle] = render_section(target, alias, proxy, known_hosts)
     return (_HEADER + _joined(leading)
             + "".join(sections[h] + _joined(after.get(h, [])) for h in sections)), alias
 
@@ -470,7 +665,8 @@ def plan_config(home: Path) -> ConfigPlan:
                       needs_include=needs, config_is_link=is_link)
 
 
-def write_config(plan: ConfigPlan, target: Target, proxy: str, *, add_include: bool) -> str:
+def write_config(plan: ConfigPlan, target: Target, proxy: str, *, add_include: bool,
+                 known_hosts: str | None = None) -> str:
     """Writes this pod's section into meshive_config and, when asked and needed, the Include line into ~/.ssh/config
     (never into a symbolic link: that file belongs to whatever manages the link). Returns the Host name used."""
     if not plan.ssh_dir.exists():
@@ -479,7 +675,7 @@ def write_config(plan: ConfigPlan, target: Target, proxy: str, *, add_include: b
     if managed.is_symlink():
         raise ValueError(f"{managed} is a symbolic link; remove it or point the link elsewhere first")
     existing = managed.read_text(encoding="utf-8") if managed.exists() else ""
-    text, alias = update_config_text(existing, target, proxy)
+    text, alias = update_config_text(existing, target, proxy, known_hosts)
     atomic_write(managed, text.encode("utf-8"), 0o600)
     if add_include and plan.needs_include and not plan.config_is_link:
         if plan.config_path.exists():

@@ -671,7 +671,13 @@ class SshConnection:
     `host` can change when the pod moves to another machine, so read it again instead of keeping it. `handle` is None
     for a pod that can't take keys; then the command and blocks are None too. The command and the two config blocks
     are the strings the console shows; a program that writes them into an SSH config should build its own from
-    `host`, `port`, `handle` and `alias` after checking them."""
+    `host`, `port`, `handle` and `alias` after checking them.
+
+    `host_keys` are the public host keys of the SSH server at `host`:`port`, each `"<type> <base64>"` as in a
+    known_hosts line. Trusting exactly these (`[host]:port <key>` in a known_hosts file, with
+    `StrictHostKeyChecking yes`) connects without the "authenticity of host can't be established" question, and the
+    first connection is checked too. None when the server doesn't know them yet, or is older; then ssh asks as usual.
+    `meshive ssh`, `meshive cp` and `meshive ssh-config` do this in ~/.ssh/meshive_known_hosts."""
 
     host: str
     port: int
@@ -683,17 +689,20 @@ class SshConnection:
     ssh_command: str | None = None
     config_block: str | None = None
     inner_config_block: str | None = None
+    host_keys: list[str] | None = None   # e.g. ["ssh-ed25519 AAAAC3Nza..."]; None if not reported
     raw: dict = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_dict(cls, d: dict) -> "SshConnection":
         key_access = d.get("keyAccess")
+        host_keys = d.get("hostKeys")
         return cls(host=str(d.get("host") or ""), port=_as_int(d.get("port")), handle=_optional_str(d.get("handle")),
                    alias=str(d.get("alias") or ""),
                    key_access=SshKeyAccess.from_dict(key_access) if isinstance(key_access, dict) else None,
                    tools=_optional_bool(d.get("tools")), ssh_command=_optional_str(d.get("sshCommand")),
                    config_block=_optional_str(d.get("configBlock")),
-                   inner_config_block=_optional_str(d.get("innerConfigBlock")), raw=d)
+                   inner_config_block=_optional_str(d.get("innerConfigBlock")),
+                   host_keys=([str(key) for key in host_keys] if isinstance(host_keys, list) else None), raw=d)
 
 
 @dataclass

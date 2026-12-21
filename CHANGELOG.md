@@ -25,6 +25,16 @@ pip install -U meshive
     it gets `-s` (the SFTP protocol); before 8.7 (Windows 10 ships 8.1) `sftp` copies instead.
   - It says what to do when it can't copy: no SSH key on the account (`meshive ssh-key add`), a machine not ready
     for keys yet, a pod that isn't running or needs one restart, or no scp on this computer.
+- **No "authenticity of host" question, and the first connection is checked.** The server now reports the host keys
+  of the SSH server a pod is reached through (`SshConnection.host_keys`, `"<type> <base64>"` each; None from older
+  servers).
+  - `meshive ssh`, `meshive cp` and `meshive ssh-config` put them into `~/.ssh/meshive_known_hosts` (one
+    `[host]:port` line per key, replaced when the server reports other keys) and have ssh, scp and sftp trust only
+    those: `UserKnownHostsFile=~/.ssh/meshive_known_hosts`, `StrictHostKeyChecking=yes`, `CheckHostIP=no`. A script
+    or an agent without a terminal no longer fails with `Host key verification failed` on a machine it hasn't
+    reached before, and nothing waits for a `yes`.
+  - `~/.ssh/known_hosts` isn't read or changed for these hosts. With a server that reports no host keys, ssh asks as
+    before.
 - **Which app asks for which sign-in value.** A pod with several apps (ComfyUI with Jupyter and VS Code, for example)
   often needs its password for only some of them.
   - `ConnectCredential.used_by_ports` lists the ports whose app asks for that value. None means unknown, `[]` that no

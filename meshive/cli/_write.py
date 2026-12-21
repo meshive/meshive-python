@@ -640,11 +640,14 @@ def _ssh_with_key(client: Meshive, args: argparse.Namespace) -> tuple[int | None
     ssh = ssh_cli.find_ssh()
     if ssh is None:
         return None, ssh_cli.NO_SSH
+    trust = ssh_cli.trust_host_keys(connection, target, Path.home())
+    if trust.note:
+        print(fmt.clean(f"Note: {trust.note}"), file=sys.stderr)
     if sys.stderr.isatty():
         print(fmt.clean(f"Connecting as {target.handle}@{target.host} with your SSH key. If the key is refused, "
                         "`meshive ssh-key list` shows the registered keys; `meshive ssh --password` gives a one-time "
                         "password instead."), file=sys.stderr)
-    return ssh_cli.run(ssh_cli.ssh_argv(ssh, target, args.cmd)), None
+    return ssh_cli.run(ssh_cli.ssh_argv(ssh, target, args.cmd, trust.options)), None
 
 
 def cmd_ssh(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
@@ -778,15 +781,23 @@ def cmd_ssh_config(client: Meshive, args: argparse.Namespace, output: str, color
         if not _confirm(args, f"Add the line to {plan.config_path}?"):
             return 2
     proxy = ssh_cli.proxy_ssh(found=ssh_cli.find_ssh())
+    trust = ssh_cli.trust_host_keys(connection, target, Path.home())
     try:
-        alias = ssh_cli.write_config(plan, target, proxy, add_include=add_include)
+        alias = ssh_cli.write_config(plan, target, proxy, add_include=add_include, known_hosts=trust.file_value)
     except ValueError as err:
-        print(fmt.clean(f"Error: {err}. Nothing was written."), file=sys.stderr)
+        print(fmt.clean(f"Error: {err}. The SSH config files were not changed."), file=sys.stderr)
         return 1
     raw = {**connection.raw, "hostAlias": alias, "configFile": str(plan.managed_path)}
+    if trust.file_value is not None:
+        raw["knownHostsFile"] = str(plan.ssh_dir / ssh_cli.KNOWN_HOSTS_NAME)
 
     def show() -> None:
-        _kv([("host", alias), ("vs code host", f"{alias}-vscode"), ("file", str(plan.managed_path))])
+        rows = [("host", alias), ("vs code host", f"{alias}-vscode"), ("file", str(plan.managed_path))]
+        if trust.file_value is not None:
+            rows.append(("host keys", str(plan.ssh_dir / ssh_cli.KNOWN_HOSTS_NAME)))
+        _kv(rows)
+        if trust.note:
+            print(fmt.clean(f"Note: {trust.note}"))
         if plan.needs_include and plan.config_is_link:
             print(f"{plan.config_path} is a symbolic link, so it was left alone. Add `{ssh_cli.INCLUDE_LINE}` at its "
                   "top yourself.")
@@ -888,16 +899,23 @@ def cmd_cp(client: Meshive, args: argparse.Namespace, output: str, color: bool) 
     method = ssh_cli.copy_method(ssh_cli.openssh_version(ssh_cli.sibling(scp, "ssh")))
     remote = [p.path for p in pods]
     batch = None
+    sftp = None
     if method == "sftp":
         sftp = ssh_cli.find_program("sftp")
         if sftp is None:
             print(ssh_cli.NO_SCP, file=sys.stderr)
             return 1
-        argv = ssh_cli.sftp_argv(sftp, target)
         batch = ssh_cli.sftp_batch(local, remote, upload=upload, recursive=args.recursive,
                                    progress=sys.stdout.isatty())
+    # Also with --dry-run: the printed command names the file, and works as printed.
+    trust = ssh_cli.trust_host_keys(connection, target, Path.home())
+    if trust.note:
+        print(fmt.clean(f"Note: {trust.note}"), file=sys.stderr)
+    if sftp is not None:
+        argv = ssh_cli.sftp_argv(sftp, target, trust.options)
     else:
-        argv = ssh_cli.scp_argv(scp, target, local, remote, upload=upload, recursive=args.recursive, method=method)
+        argv = ssh_cli.scp_argv(scp, target, local, remote, upload=upload, recursive=args.recursive, method=method,
+                                options=trust.options)
     if args.dry_run:
         print(ssh_cli.shown(argv))
         if batch is not None:
@@ -2917,7 +2935,9 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
                             "Otherwise, and with --password, prints a one-time SSH command and password "
                             "(read & write key).",
                        epilog="A command to run on the pod goes after -- (needs an SSH key): "
-                              "meshive ssh WS POD -- ls -la.")
+                              "meshive ssh WS POD -- ls -la. With your key, ssh trusts only the host keys Meshive "
+                              "reports for the pod (kept in ~/.ssh/meshive_known_hosts), so it doesn't ask whether to "
+                              "trust the host.")
     p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("pod_name", help="Pod name or ID.")
     # No COMMAND positional: main() takes the words after `--` as the command before parsing, so a stray word
     # without `--` stays a usage error instead of running on the pod.
@@ -2936,7 +2956,8 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     p = sub.add_parser("ssh-config", parents=[common],
                        help="Write SSH config Host blocks for a pod (for ssh, scp and VS Code Remote-SSH) into "
                             "~/.ssh/meshive_config, and add `Include meshive_config` at the top of ~/.ssh/config if "
-                            "it isn't there (asks first).")
+                            "it isn't there (asks first). The pod's host keys go into ~/.ssh/meshive_known_hosts, and "
+                            "the block trusts only those.")
     p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("pod_name", help="Pod name or ID.")
     _yes(p)
     p = sub.add_parser("cp", parents=[common],
@@ -2947,12 +2968,14 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
                               "meshive cp -r research/train-1:/workspace/out ./ ; "
                               "meshive cp train-1:/workspace/model.safetensors . (Personal space). "
                               "A local path with a `:` is written ./name. Needs an SSH key on your account "
-                              "(`meshive ssh-key add`).")
+                              "(`meshive ssh-key add`). The host is checked against the keys Meshive reports "
+                              "(~/.ssh/meshive_known_hosts), so nothing asks whether to trust it.")
     p.add_argument("paths", nargs="+", metavar="PATH",
                    help="SOURCE... DESTINATION. One side is this computer, the other one pod.")
     p.add_argument("-r", "--recursive", action="store_true", help="Copy folders with everything in them.")
     p.add_argument("--dry-run", action="store_true",
-                   help="Print the scp (or sftp) command instead of running it.")
+                   help="Print the scp (or sftp) command instead of running it. The pod's host keys are still "
+                        "written to ~/.ssh/meshive_known_hosts, so the command works as printed.")
     p = sub.add_parser("pod-exec", parents=[common],
                        help="Run a command in a running pod (read & write key). Exits with the command's exit code.")
     p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("pod_name", help="Pod name or ID.")

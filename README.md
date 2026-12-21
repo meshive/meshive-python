@@ -167,6 +167,7 @@ except WaitTimeoutError:
 | SSH into a pod (with your SSH key once it is added; otherwise it prints a one-time password) | `meshive ssh <workspace> <pod>` |
 | Add, list or remove the SSH keys of your account | `meshive ssh-key add ~/.ssh/id_ed25519.pub`, `meshive ssh-key list`, `meshive ssh-key remove <id>` |
 | Run a command in a pod over SSH, with its exit code | `meshive ssh <workspace> <pod> -- nvidia-smi` |
+| Copy files or folders between your computer and a pod (with your SSH key) | `meshive cp ./data.tar <workspace>/<pod>:/workspace/`, `meshive cp -r <workspace>/<pod>:/workspace/out ./` |
 | Use `ssh <host>`, scp and VS Code Remote-SSH with a pod | `meshive ssh-config <workspace> <pod>` (writes `~/.ssh/meshive_config` and includes it from `~/.ssh/config`) |
 | Run a command in a running pod (add `--background` for long work) | `meshive pod-exec <workspace> <pod> -- nvidia-smi` |
 | Upload a file or folder from your computer as an asset | `meshive asset-upload <workspace> ./my-data` |

@@ -1,5 +1,6 @@
-"""SSH with the account's own key: `meshive ssh` (runs ssh when key access is ready) and `meshive ssh-config` (writes
-Host blocks for a pod into ~/.ssh/meshive_config). Standard library only.
+"""SSH with the account's own key: `meshive ssh` (runs ssh when key access is ready), `meshive cp` (copies files with
+scp, or sftp when scp is too old) and `meshive ssh-config` (writes Host blocks for a pod into ~/.ssh/meshive_config).
+Standard library only.
 
 Nothing the server sends goes into an ssh command line or an SSH config as it is. host, port, handle and alias are
 checked against strict patterns first, and the command and blocks are built here from those four values: a value
@@ -72,17 +73,18 @@ def _runnable(path: str) -> bool:
     return os.path.isfile(path) and os.access(path, os.X_OK)
 
 
-def find_ssh(*, platform: str | None = None, environ: Mapping[str, str] | None = None,
-             exists: Callable[[str], bool] = _runnable) -> str | None:
-    """The OpenSSH client: `ssh` in a PATH directory, and on Windows the one that ships with Windows when PATH has
-    none. Only absolute PATH directories are searched. The current directory is never one of them, though Windows
-    would look there first, and neither is a relative PATH entry: a file called ssh in the folder you are working
-    in (one you downloaded, say) is not run. On Windows only `ssh.exe` counts, not a script such as `ssh.cmd`."""
+def find_program(name: str, *, platform: str | None = None, environ: Mapping[str, str] | None = None,
+                 exists: Callable[[str], bool] = _runnable) -> str | None:
+    """An OpenSSH program (`ssh`, `scp`, `sftp`): `name` in a PATH directory, and on Windows the one that ships with
+    Windows when PATH has none. Only absolute PATH directories are searched. The current directory is never one of
+    them, though Windows would look there first, and neither is a relative PATH entry: a file called ssh in the folder
+    you are working in (one you downloaded, say) is not run. On Windows only `<name>.exe` counts, not a script such as
+    `ssh.cmd`."""
     platform = sys.platform if platform is None else platform
     environ = os.environ if environ is None else environ
     windows = platform == "win32"
     paths = ntpath if windows else posixpath
-    name = "ssh.exe" if windows else "ssh"
+    program = f"{name}.exe" if windows else name
     search = environ.get("PATH")
     if search is None and not windows:
         search = os.defpath             # as for shutil.which; Windows' default ('.;C:\\bin') starts with the cwd
@@ -90,15 +92,21 @@ def find_ssh(*, platform: str | None = None, environ: Mapping[str, str] | None =
         if windows:
             folder = folder.strip().strip('"')
         if folder and paths.isabs(folder):
-            candidate = paths.join(folder, name)
+            candidate = paths.join(folder, program)
             if exists(candidate):
                 return candidate
     if windows:
         root = environ.get("SystemRoot") or environ.get("SYSTEMROOT") or r"C:\Windows"
-        candidate = root.rstrip("\\/") + r"\System32\OpenSSH\ssh.exe"
+        candidate = root.rstrip("\\/") + "\\System32\\OpenSSH\\" + program
         if exists(candidate):
             return candidate
     return None
+
+
+def find_ssh(*, platform: str | None = None, environ: Mapping[str, str] | None = None,
+             exists: Callable[[str], bool] = _runnable) -> str | None:
+    """The OpenSSH client `ssh` (see find_program)."""
+    return find_program("ssh", platform=platform, environ=environ, exists=exists)
 
 
 NO_SSH = ("No OpenSSH client (ssh) was found. On Windows, add it under Settings > System > Optional features > "
@@ -132,6 +140,168 @@ def run(argv: list[str], *, platform: str | None = None) -> int:
             return process.wait()
         except KeyboardInterrupt:
             continue
+
+
+# --- Copying files: `meshive cp` ---------------------------------------------------------------------------------
+
+NO_SCP = ("No OpenSSH scp was found. On Windows, add it under Settings > System > Optional features > OpenSSH Client; "
+          "on Linux, install the openssh-client package.")
+
+
+@dataclass(frozen=True)
+class PodPath:
+    """A `[WORKSPACE/]POD:PATH` argument of `meshive cp`. workspace is None for the Personal space; path "" is the
+    login folder of the pod's user."""
+
+    workspace: str | None
+    pod: str
+    path: str
+
+
+_DRIVE = re.compile(r"[A-Za-z]:")
+
+
+def parse_location(arg: str, *, platform: str | None = None) -> PodPath | None:
+    r"""The pod side of a `meshive cp` argument, or None for a path on this computer.
+
+    `[WORKSPACE/]POD:PATH` is a pod: the part before the first `:` holds at most one `/`. A path that starts with `/`,
+    `.`, `~` or `\`, one with a `\` or a second `/` before its first `:`, and on Windows a drive (`C:...`), are local.
+    A local file whose name has a `:` is written `./name:with:colons`. ValueError for an empty WORKSPACE or POD."""
+    platform = sys.platform if platform is None else platform
+    colon = arg.find(":")
+    if colon < 0 or arg[:1] in ("/", ".", "~", "\\"):
+        return None
+    if platform == "win32" and _DRIVE.match(arg):
+        return None
+    before, path = arg[:colon], arg[colon + 1:]
+    if "\\" in before or before.count("/") > 1:
+        return None
+    workspace, slash, pod = before.rpartition("/")
+    if not pod or (slash and not workspace):
+        raise ValueError(f"{arg!r}: write the pod side as POD:PATH or WORKSPACE/POD:PATH")
+    return PodPath(workspace=workspace or None, pod=pod, path=path)
+
+
+_OPENSSH_VERSION = re.compile(r"OpenSSH_(?:for_Windows_)?(\d+)\.(\d+)")
+
+
+def sibling(program: str, name: str) -> str:
+    """The OpenSSH program `name` in the same folder as `program` (scp and ssh come from the same package)."""
+    paths = ntpath if "\\" in program else posixpath
+    folder, base = paths.split(program)
+    return paths.join(folder, name + (".exe" if base.lower().endswith(".exe") else ""))
+
+
+def openssh_version(ssh: str, *, run_: Callable[..., subprocess.CompletedProcess] = subprocess.run
+                    ) -> tuple[int, int] | None:
+    """(major, minor) from `ssh -V`, or None when it can't be read."""
+    try:
+        result = run_([ssh, "-V"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = _OPENSSH_VERSION.search(f"{result.stderr or ''}{result.stdout or ''}")
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def copy_method(version: tuple[int, int] | None) -> str:
+    """How to copy with this OpenSSH. "scp": scp 9.0 and newer copies over the SFTP protocol, which needs nothing in
+    the pod's image. "scp-s": 8.7 to 8.9 do that with -s. "sftp": older scp runs an `scp` program inside the pod,
+    which many images don't have, so sftp is used instead (Windows 10 ships OpenSSH 8.1). An unreadable version is
+    taken as a current one."""
+    if version is None or version >= (9, 0):
+        return "scp"
+    if version >= (8, 7):
+        return "scp-s"
+    return "sftp"
+
+
+def _local_arg(path: str, platform: str) -> str:
+    """A local path for scp, which reads `name:rest` as a remote path unless a `/` comes before the `:` (or, on
+    Windows, it is a drive)."""
+    drive = platform == "win32" and _DRIVE.match(path)
+    if ":" in path and not path.startswith(("/", ".", "~", "\\")) and not drive:
+        return "./" + path
+    return path
+
+
+def scp_argv(scp: str, target: Target, local: Sequence[str], remote: Sequence[str], *, upload: bool,
+             recursive: bool, method: str, platform: str | None = None) -> list[str]:
+    """scp [-s] [-r] -P PORT -- SOURCES... DESTINATION, with each pod path written HANDLE@HOST:PATH. Uploading,
+    `local` are the sources and `remote` holds the one destination; downloading, the other way round. The `--` keeps
+    a path that starts with `-` from being read as an option."""
+    platform = sys.platform if platform is None else platform
+    argv = [scp]
+    if method == "scp-s":
+        argv.append("-s")
+    if recursive:
+        argv.append("-r")
+    argv += ["-P", str(target.port), "--"]
+    pod = [f"{target.handle}@{target.host}:{path}" for path in remote]
+    locals_ = [_local_arg(path, platform) for path in local]
+    return argv + (locals_ + pod if upload else pod + locals_)
+
+
+def sftp_argv(sftp: str, target: Target) -> list[str]:
+    """sftp reading its commands from standard input. -b turns off ssh's questions, including the one that trusts a
+    host the first time; ssh keeps the first value it gets for an option, and sftp adds its own after the options it
+    was given, so BatchMode=no in front keeps that question."""
+    return [sftp, "-o", "BatchMode=no", "-P", str(target.port), "-b", "-", "--", f"{target.handle}@{target.host}"]
+
+
+def _sftp_word(path: str, *, local: bool, platform: str) -> str:
+    r"""One path in an sftp command, in double quotes (glob characters in quotes are taken literally). sftp reads a
+    `\` in quotes as an escape, so Windows paths get `/`, and a path with `"`, `\` or a control character on the
+    pod side is refused. A path that starts with `-` gets `./` so that it isn't read as an option."""
+    if local and platform == "win32":
+        path = path.replace("\\", "/")
+    if any(ch in path for ch in '"\\') or any(ord(ch) < 32 for ch in path):
+        raise ValueError(f"{path!r} can't be passed to sftp; update OpenSSH to 9.0 or newer to copy it with scp")
+    if path.startswith("-"):
+        path = "./" + path
+    return f'"{path or "."}"'
+
+
+def sftp_batch(local: Sequence[str], remote: Sequence[str], *, upload: bool, recursive: bool, progress: bool,
+               platform: str | None = None) -> str:
+    """The sftp commands for the copy: one `put` per local source, or one `get` per pod source. sftp stops at the
+    first command that fails."""
+    platform = sys.platform if platform is None else platform
+    flag = " -r" if recursive else ""
+    lines = ["progress"] if progress else []     # -b turns the progress meter off; this turns it back on
+    if upload:
+        dest = _sftp_word(remote[0], local=False, platform=platform)
+        lines += [f"put{flag} {_sftp_word(src, local=True, platform=platform)} {dest}" for src in local]
+    else:
+        dest = _sftp_word(local[0], local=True, platform=platform)
+        lines += [f"get{flag} {_sftp_word(src, local=False, platform=platform)} {dest}" for src in remote]
+    return "\n".join(lines) + "\n"
+
+
+def run_with_input(argv: list[str], text: str) -> int:
+    """Runs a program as a child with `text` on its standard input and returns its exit code. Ctrl+C reaches the
+    child, and the wait goes on until it ends."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+    process = subprocess.Popen(argv, stdin=subprocess.PIPE)
+    try:
+        process.stdin.write(text.encode("utf-8"))
+        process.stdin.close()
+    except OSError:
+        pass                        # it ended before reading everything; its exit code says why
+    while True:
+        try:
+            return process.wait()
+        except KeyboardInterrupt:
+            continue
+
+
+def shown(argv: Sequence[str], *, platform: str | None = None) -> str:
+    """A command line as it would be typed in this computer's shell."""
+    platform = sys.platform if platform is None else platform
+    return subprocess.list2cmdline(list(argv)) if platform == "win32" else shlex.join(argv)
 
 
 # --- ~/.ssh/meshive_config -----------------------------------------------------------------------------------------

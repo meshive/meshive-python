@@ -16,6 +16,15 @@ pip install -U meshive
 
 ### Added
 
+- **`meshive cp`: copy files and folders between your computer and a pod** over your SSH key, with the `scp` on your
+  computer. The pod side is `POD:PATH`, or `WORKSPACE/POD:PATH` outside your Personal space:
+  `meshive cp ./data.tar research/train-1:/workspace/`, `meshive cp -r research/train-1:/workspace/out ./`.
+  - It reads the pod's address the way `meshive ssh` does, and exits with scp's exit code. `--dry-run` prints the
+    command instead of running it.
+  - scp older than OpenSSH 9.0 runs an `scp` program inside the pod, which many images don't have. From 8.7 to 8.9
+    it gets `-s` (the SFTP protocol); before 8.7 (Windows 10 ships 8.1) `sftp` copies instead.
+  - It says what to do when it can't copy: no SSH key on the account (`meshive ssh-key add`), a machine not ready
+    for keys yet, a pod that isn't running or needs one restart, or no scp on this computer.
 - **Which app asks for which sign-in value.** A pod with several apps (ComfyUI with Jupyter and VS Code, for example)
   often needs its password for only some of them.
   - `ConnectCredential.used_by_ports` lists the ports whose app asks for that value. None means unknown, `[]` that no

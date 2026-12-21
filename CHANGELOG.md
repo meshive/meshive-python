@@ -12,7 +12,7 @@ Upgrade with:
 pip install -U meshive
 ```
 
-## Unreleased
+## v1.17.0
 
 ### Added
 
@@ -23,6 +23,13 @@ pip install -U meshive
   - `meshive pod` adds a USED BY column to the credentials when the template says so.
   - `TemplateEnv.used_by_ports`, and `"used_by_ports": [8888]` in an `envs` item of `create_template` and
     `update_template`, set it for your own templates. Leaving it out of an update keeps what is stored; None clears it.
+
+### Changed
+
+- **Cancelling a maintenance window now emails the affected workspaces.** `cancel_maintenance` and
+  `meshive maintenance-cancel` say so: when a host cancels a window that hasn't started, the workspaces with pods or
+  storage on the machine are emailed that it's cancelled, unless its end time had already passed. Before, they said no
+  cancellation email was sent. The call itself is unchanged.
 
 ## v1.16.0
 

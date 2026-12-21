@@ -298,3 +298,15 @@ def test_find_program_finds_scp_like_ssh():
                                 exists=lambda p: p == "/usr/bin/sftp") == "/usr/bin/sftp"
     assert Path(ssh_cli.find_program("scp", platform="linux", environ={"PATH": ".:bin"}, exists=lambda p: True)
                 or "none") == Path("none")
+
+
+def test_sftp_refuses_wildcards_instead_of_copying_nothing():
+    """sftp takes `*` inside quotes literally, so on old OpenSSH a wildcard would fail as "not found"."""
+    import pytest
+    from meshive.cli import _ssh as ssh_cli
+
+    with pytest.raises(ValueError, match="wildcard"):
+        ssh_cli.sftp_batch(["."], ["/out/*.png"], upload=False, recursive=False, progress=False, platform="linux")
+    with pytest.raises(ValueError, match="wildcard"):
+        ssh_cli.sftp_batch(["data?.bin"], ["/workspace"], upload=True, recursive=False, progress=False,
+                           platform="win32")

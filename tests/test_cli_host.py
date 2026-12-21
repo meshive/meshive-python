@@ -345,7 +345,7 @@ def test_maintenance_update(capsys, non_tty):
 
 @pytest.mark.parametrize("command, method, words", [
     ("maintenance-end", "end_maintenance", "billed again from now on"),
-    ("maintenance-cancel", "cancel_maintenance", "don't get a cancellation email"),
+    ("maintenance-cancel", "cancel_maintenance", "emailed that it's cancelled"),
 ])
 def test_maintenance_window_actions_ask_first(capsys, monkeypatch, command, method, words):
     monkeypatch.setattr("sys.stdin", _Tty("n\n"))

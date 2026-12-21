@@ -4496,8 +4496,8 @@ class Meshive(_BaseClient):
         return MaintenanceAction.from_dict(data)
 
     def cancel_maintenance(self, maintenance_id: int | str, *, idempotency_key: str | None = None) -> MaintenanceAction:
-        """Cancel a window that hasn't started. It is removed for good, and workspaces that were notified don't get a
-        cancellation email."""
+        """Cancel a window that hasn't started. It is removed for good, and affected workspaces are emailed that
+        it's cancelled (unless its end time has already passed)."""
         return self._maintenance_call("DELETE", maintenance_id, "", idempotency_key)
 
     def end_maintenance(self, maintenance_id: int | str, *, idempotency_key: str | None = None) -> MaintenanceAction:

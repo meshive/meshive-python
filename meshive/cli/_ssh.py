@@ -249,13 +249,19 @@ def sftp_argv(sftp: str, target: Target) -> list[str]:
 
 
 def _sftp_word(path: str, *, local: bool, platform: str) -> str:
-    r"""One path in an sftp command, in double quotes (glob characters in quotes are taken literally). sftp reads a
+    r"""One path in an sftp command, in double quotes. Glob characters in quotes are taken literally, so a pod path
+    (or, on Windows, whose shell doesn't expand them, a local path) with `*`, `?` or `[` is refused here rather than
+    failing as "not found". sftp reads a
     `\` in quotes as an escape, so Windows paths get `/`, and a path with `"`, `\` or a control character on the
     pod side is refused. A path that starts with `-` gets `./` so that it isn't read as an option."""
     if local and platform == "win32":
         path = path.replace("\\", "/")
     if any(ch in path for ch in '"\\') or any(ord(ch) < 32 for ch in path):
         raise ValueError(f"{path!r} can't be passed to sftp; update OpenSSH to 9.0 or newer to copy it with scp")
+    # The shell has already expanded local wildcards except on Windows, so a local `*` elsewhere is a real name.
+    if any(ch in path for ch in "*?[") and (not local or platform == "win32"):
+        raise ValueError(f"{path!r} has a wildcard, which this OpenSSH can't expand over sftp; name the files, "
+                         "or update OpenSSH to 9.0 or newer to copy with scp")
     if path.startswith("-"):
         path = "./" + path
     return f'"{path or "."}"'

@@ -120,3 +120,23 @@ def test_money_matches_console_two_digits(value, expected):
 def test_money_per_gib_keeps_sub_cent_prices_apart(value, expected):
     from meshive.cli import _format as fmt
     assert fmt.money_per_gib(value) == expected
+
+
+@pytest.mark.parametrize("platform, git_bash, code_page, written", [
+    ("win32", False, "cp1252", b"? pod ??"),                              # an English or European Windows
+    ("win32", False, "cp949", "\u25cf pod \uc2e4\ud5d8".encode("cp949")),      # a Korean one has these characters
+    ("win32", True, "cp1252", "\u25cf pod \uc2e4\ud5d8".encode("utf-8")),
+    ("win32", True, "cp949", "\u25cf pod \uc2e4\ud5d8".encode("utf-8")),
+    ("linux", False, "utf-8", "\u25cf pod \uc2e4\ud5d8".encode("utf-8")),
+])
+def test_output_into_a_pipe_never_fails_on_a_character(monkeypatch, platform, git_bash, code_page, written):
+    """`meshive pods | cat` ended in "'charmap' codec can't encode character" on Windows."""
+    import io
+    from importlib import import_module
+    monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+    monkeypatch.setenv("MSYSTEM", "MINGW64") if git_bash else monkeypatch.delenv("MSYSTEM", raising=False)
+    raw = io.BytesIO()
+    monkeypatch.setattr("sys.stdout", io.TextIOWrapper(raw, encoding=code_page, newline=""))
+    import_module("meshive.cli.main")._make_output_safe(platform=platform)
+    print("\u25cf pod \uc2e4\ud5d8", end="", flush=True)
+    assert raw.getvalue() == written

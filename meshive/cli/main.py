@@ -1,5 +1,6 @@
 import argparse
 import getpass
+import io
 import json
 import math
 import os
@@ -2473,7 +2474,18 @@ def _show_notices() -> None:
     warnings.showwarning = show
 
 
+def _make_output_safe(*, platform: str | None = None) -> None:
+    """On Windows, output that doesn't go to a terminal is written in the computer's code page. One without `●` or a
+    pod's name ended the command with an error; such a character is now a `?`. Programs in Git Bash read UTF-8."""
+    if (platform or sys.platform) != "win32" or os.environ.get("PYTHONIOENCODING"):
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper) and not stream.isatty():
+            stream.reconfigure(encoding="utf-8" if os.environ.get("MSYSTEM") else stream.encoding, errors="replace")
+
+
 def main(argv: list[str] | None = None) -> int:
+    _make_output_safe()
     with warnings.catch_warnings():
         _show_notices()
         return _main(argv)

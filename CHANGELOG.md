@@ -60,6 +60,9 @@ pip install -U meshive
   `PATH`, expands `*`, `~`, `{a,b}` and `@file` in the words it gets: `meshive ssh <workspace> <pod> -- ls "*.log"`
   looked for names in the folder on your computer, and `-- curl -d @body.json ...` sent the text of a local file as part
   of the command. It also cut a word after 8,186 characters, so the end of a long script was missing.
+- **On Windows, `meshive pods | ...` works in every language.** Output into a pipe or a file is written in the computer's
+  code page, and one without `●` or a pod's name ended the command with `'charmap' codec can't encode character`. Such a
+  character is now a `?`; in Git Bash the output is UTF-8.
 - **Git Bash's changed paths are caught.** Git Bash turns a word such as `/workspace` into a Windows path before the CLI
   gets it. `meshive ssh`, `meshive cp` and `meshive pod-exec` now say so and name the way out (`MSYS_NO_PATHCONV=1`)
   instead of failing on a path you didn't type.

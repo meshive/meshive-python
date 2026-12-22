@@ -5,6 +5,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import threading
 
 import pytest
@@ -38,9 +39,8 @@ def _known_hosts(home):
 
 
 def _value(home):
-    """The file as ssh options name it: with `/` (also on Windows), in double quotes only with a space."""
-    text = _known_hosts(home).as_posix()
-    return f'"{text}"' if " " in text else text
+    """The file as ssh options name it: with `/` (also on Windows)."""
+    return _known_hosts(home).as_posix()
 
 
 def _options(home):
@@ -142,13 +142,21 @@ def test_copies_running_at_once_keep_every_hosts_lines(tmp_path):
     ("linux", "/home/${USER}/.ssh/meshive_known_hosts", None),
     ("linux", "/home/a\\b/.ssh/meshive_known_hosts", None),
     ("linux", "/home/a\nb/.ssh/meshive_known_hosts", None),
-    # ssh reads a lone ' as an open quote, and one before 8.7 ends the value at a =.
-    ("linux", "/home/o'neil/.ssh/meshive_known_hosts", None),
-    ("win32", "C:\\Users\\o'neil\\.ssh\\meshive_known_hosts", None),
-    ("linux", "/srv/team=ml/me/.ssh/meshive_known_hosts", None),
+    # Without quotes, ssh reads a lone ' as an open quote, and one before 8.7 ends the value at a =.
+    ("linux", "/home/o'neil/.ssh/meshive_known_hosts", '"/home/o\'neil/.ssh/meshive_known_hosts"'),
+    ("win32", "C:\\Users\\o'neil\\.ssh\\meshive_known_hosts", '"C:/Users/o\'neil/.ssh/meshive_known_hosts"'),
+    ("linux", "/srv/team=ml/me/.ssh/meshive_known_hosts", '"/srv/team=ml/me/.ssh/meshive_known_hosts"'),
+    ("win32", "C:\\Users\\R&D\\.ssh\\meshive_known_hosts", '"C:/Users/R&D/.ssh/meshive_known_hosts"'),
+    ("win32", "C:\\Users\\홍길동\\.ssh\\meshive_known_hosts", "C:/Users/홍길동/.ssh/meshive_known_hosts"),
 ])
 def test_the_file_as_an_ssh_value(platform, path, value):
     assert ssh_cli.ssh_file_value(path, platform=platform) == value
+
+
+def test_a_value_in_quotes_goes_after_a_space():
+    """Git for Windows' ssh refuses `Name="..."` on a Windows command line."""
+    assert ssh_cli.host_key_options("/home/me/k")[1] == "UserKnownHostsFile=/home/me/k"
+    assert ssh_cli.host_key_options('"/home/Jane Doe/k"')[1] == 'UserKnownHostsFile "/home/Jane Doe/k"'
 
 
 def test_a_pasted_command_has_no_quotes_inside_an_argument_on_windows():
@@ -160,7 +168,7 @@ def test_a_pasted_command_has_no_quotes_inside_an_argument_on_windows():
     assert ssh_cli.typed_options(ssh_cli.HostKeyTrust(), platform="win32") == []
 
 
-def _openssh(name):
+def _program(name):
     from shutil import which
     return which(name)
 
@@ -168,31 +176,36 @@ def _openssh(name):
 def _ssh_programs():
     """Every OpenSSH client on this computer the CLI could pick: the one on PATH, and on Windows also the one that
     ships with Windows and Git for Windows' (which reads a Windows command line differently)."""
-    found = {_openssh("ssh")}
+    found = {_program("ssh")}
     if os.name == "nt":
         found |= {p for p in (r"C:\Windows\System32\OpenSSH\ssh.exe", r"C:\Program Files\Git\usr\bin\ssh.exe")
                   if os.path.isfile(p)}
     return sorted(p for p in found if p)
 
 
+# Two spaces: `ssh -G` prints two files with one space between them, so one space would hide a path read as two.
+FOLDERS = ["home", "Jane  Doe", "홍  길동", "o'neil", "Pat O'Neil", "team=ml", "R&D", "a{b}c", "me(work)", "x #y",
+           "a\u3000b", "a,b;c"]
+
+
 @pytest.mark.skipif(not _ssh_programs(), reason="needs an OpenSSH client")
-@pytest.mark.parametrize("folder", ["home", "Jane Doe"])
+@pytest.mark.parametrize("folder", FOLDERS)
 def test_openssh_reads_the_options_as_one_file(tmp_path, folder):
     """`ssh -G` prints the options ssh would use, without connecting — through the same Popen argv as `meshive ssh`."""
     path = tmp_path / folder / "meshive_known_hosts"
     value = ssh_cli.ssh_file_value(path)
     for ssh in _ssh_programs():
         result = subprocess.run([ssh, "-G", *ssh_cli.host_key_options(value), "-p", "2222", f"{HANDLE}@{HOST}"],
-                                capture_output=True, text=True, timeout=30)
+                                capture_output=True, text=True, encoding="utf-8", timeout=30)
         assert result.returncode == 0, (ssh, result.stderr)
-        lines = dict(line.split(" ", 1) for line in result.stdout.lower().splitlines() if " " in line)
+        lines = dict(line.split(" ", 1) for line in result.stdout.lower().split("\n") if " " in line)
         assert lines["userknownhostsfile"].replace("\\", "/") == path.as_posix().lower(), ssh
         assert lines["stricthostkeychecking"] in ("true", "yes") and lines["checkhostip"] in ("no", "false"), ssh
 
 
 @pytest.mark.skipif(not _ssh_programs(), reason="needs an OpenSSH client")
-@pytest.mark.parametrize("folder", ["home", "Jane Doe", "홍 길동", "o'neil", "o'neil jr", "team=ml", "x #y", "100%"])
-def test_a_written_section_never_breaks_other_hosts(tmp_path, folder):
+@pytest.mark.parametrize("folder", [*FOLDERS, "100%"])
+def test_a_written_section_names_the_file_and_never_breaks_other_hosts(tmp_path, folder):
     """One line ssh can't read makes it refuse the whole config file, for every host in it."""
     home = tmp_path / folder
     connection = type("C", (), {"host_keys": [ED25519, RSA]})()
@@ -206,6 +219,9 @@ def test_a_written_section_never_breaks_other_hosts(tmp_path, folder):
                                     encoding="utf-8", timeout=30)
             assert result.returncode == 0, (ssh, result.stderr)
             assert f"hostname {address}" in result.stdout.lower().splitlines(), ssh
+            if name != "other" and trust.file_value is not None:
+                assert f"userknownhostsfile {_known_hosts(home).as_posix()}" in result.stdout.split("\n"), ssh
+    assert (trust.file_value is None) == ("%" in folder)
 
 
 # --- meshive ssh ---------------------------------------------------------------------------------------------------
@@ -279,35 +295,56 @@ def test_cp_dry_run_prints_a_command_that_works_as_printed(monkeypatch, capsys, 
     assert _entries(home) == [f"{NAME} {ED25519}", f"{NAME} {RSA}"]
 
 
-_PRINT_ARGS = "import json, sys; print(json.dumps(sys.argv[1:]))"
+@pytest.mark.skipif(os.name != "nt", reason="a Windows home folder")
+def test_cp_dry_run_on_windows_can_be_pasted(monkeypatch, capsys, tmp_path, local_file, copied):
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "Jane Doe"))
+    monkeypatch.setattr(ssh_cli, "find_program", lambda name, **kw: rf"C:\Program Files\Git\usr\bin\{name}.exe")
+    _use(monkeypatch, _cp_api())
+    assert cli.main(["cp", "--dry-run", "data.tar", "train-1:/workspace/my results/"]) == 0
+    assert capsys.readouterr().out.strip() == (
+        r'C:\"Program Files"\Git\usr\bin\scp.exe -o UserKnownHostsFile=~/.ssh/meshive_known_hosts '
+        f'-o StrictHostKeyChecking=yes -o CheckHostIP=no -P 2222 -- data.tar "{HANDLE}@{HOST}:/workspace/my results/"')
+    assert copied.argv is None
+
+
+@pytest.fixture(scope="module")
+def program_in_an_odd_folder(tmp_path_factory):
+    """A real program (Python) whose path has a space and characters that both shells give a meaning."""
+    import _winapi
+    folder = tmp_path_factory.mktemp("bin") / "R&D (my) tools"
+    _winapi.CreateJunction(sys.base_prefix, str(folder))       # a link to the folder, which needs no extra rights
+    yield str(folder / "python.exe")
+    os.rmdir(folder)            # the link only
 
 
 @pytest.mark.skipif(os.name != "nt", reason="PowerShell and Command Prompt")
-@pytest.mark.parametrize("shell", ["powershell", "cmd"])
-@pytest.mark.parametrize("folder", ["jane", "Jane Doe", "홍 길동"])
-@pytest.mark.parametrize("program", [r"C:\Windows\System32\OpenSSH\scp.exe", r"C:\Program Files\Git\usr\bin\scp.exe"])
-def test_the_dry_run_command_works_when_pasted_into_either_windows_shell(monkeypatch, capsys, tmp_path, local_file, copied,
-                                                                          shell, folder, program):
-    """Pastes the printed line with a stand-in for scp on PATH that prints the arguments it gets."""
-    home = tmp_path / folder
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setattr(ssh_cli, "find_program", lambda name, **kw: program)
-    _use(monkeypatch, _cp_api())
-    assert cli.main(["cp", "--dry-run", "data.tar", "train-1:/workspace/my results/"]) == 0
-    line = capsys.readouterr().out.strip()
-    assert "&" not in line and copied.argv is None
-    stand_in = tmp_path / "print_args.py"
-    stand_in.write_text(_PRINT_ARGS)
-    typed = line.replace(program, "scp") if " " not in program else line
-    assert typed.startswith("scp "), line
-    pasted = f'python {stand_in.name} {typed[len("scp "):]}'
-    command = (["powershell", "-NoProfile", "-NonInteractive", "-Command", pasted] if shell == "powershell"
-               else f'cmd /d /s /c "{pasted}"')     # a string: cmd reads the line as it is, without another round of quotes
-    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=60, cwd=tmp_path)
-    args = json.loads(result.stdout)
-    file = f"{home.as_posix()}/.ssh/meshive_known_hosts" if " " not in folder else "~/.ssh/meshive_known_hosts"
-    assert args == ["-o", f"UserKnownHostsFile={file}", "-o", "StrictHostKeyChecking=yes", "-o", "CheckHostIP=no",
-                    "-P", "2222", "--", "data.tar", f"{HANDLE}@{HOST}:/workspace/my results/"]
+@pytest.mark.parametrize("shell", ["powershell", "pwsh", "cmd"])
+def test_a_shown_command_works_when_pasted_into_either_windows_shell(tmp_path, shell, program_in_an_odd_folder):
+    if not _program(shell):
+        pytest.skip(f"no {shell} on this computer")
+    (tmp_path / "print_args.py").write_text("import json, sys; print(json.dumps(sys.argv[1:]))")
+    args = ["-o", "UserKnownHostsFile=~/.ssh/meshive_known_hosts", "-P", "2222", "--", "data.tar", "my file", "R(1).txt",
+            "-odd.txt", "*.log", "a?.txt", "‘최종’.pdf", "R&D;x", "a|b^c", "{x}", "it's", "@list", "a,b", "#1", "100%",
+            "한글 파일", "my dir\\", "C:\\x y\\", r"C:\Users\me\out.txt", f"{HANDLE}@{HOST}:/workspace/my results/"]
+    odd = [f"{HANDLE}@{HOST}:/w/$HOME/`x", "“draft”.md", "Jane’s $5.txt"]
+
+    def pasted(*argv):
+        line = ssh_cli.shown([program_in_an_odd_folder, "print_args.py", *argv], platform="win32")
+        command = (f'cmd /d /s /c "{line}"' if shell == "cmd"      # a string: cmd reads the line as it is
+                   else [shell, "-NoProfile", "-NonInteractive", "-Command", line])
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=60, cwd=tmp_path)
+        assert result.returncode == 0, (line, result.stderr)
+        return json.loads(result.stdout)
+
+    got = pasted(*args)
+    if shell == "pwsh":         # PowerShell 7 hands on both `\\` at the end of a folder's name, which changes nothing
+        got = [word.replace("\\\\", "\\") if word.endswith("\\") else word for word in got]
+    assert got == args
+    # Names that PowerShell would change: right there, and in Command Prompt ones that don't exist, never another file.
+    if shell == "cmd":
+        assert " ".join(pasted(*odd)) == " ".join(f"'{word}'" for word in odd).replace("Jane’s", "Jane’’s")
+    else:
+        assert pasted(*odd) == odd
 
 
 def test_cp_without_host_keys_is_as_before(monkeypatch, home, local_file, copied):

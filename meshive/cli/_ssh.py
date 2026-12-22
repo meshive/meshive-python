@@ -37,6 +37,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from ..models import SshConnection
 
@@ -136,10 +137,33 @@ def ssh_argv(ssh: str, target: Target, command: Sequence[str], options: Sequence
     return argv
 
 
-def run(argv: list[str], *, platform: str | None = None) -> int:
+def _in_quotes(word: str) -> str:
+    r"""A word in double quotes on a Windows command line, where a `\` counts double before a quote."""
+    return '"' + re.sub(r'(\\+)(?="|\Z)', r"\1\1", word).replace('"', '\\"') + '"'
+
+
+# What the programs of Git for Windows act on in a word without quotes: they expand `*.log`, `a{1,2}` and `~` with the
+# names on this computer, and read a lone `'` as an open quote.
+_NEEDS_QUOTES = re.compile(r"[*?\[\]{}()'\"]|\A~")
+
+
+def _command_line(argv: Sequence[str], sources: Sequence[str] = ()) -> str:
+    """argv as a Windows command line that hands every word to the program as it is, so that a command for the pod
+    (`ls *.log`) isn't expanded here. Only a wildcard in one of `sources`, the local files to copy, is left to the
+    program: Windows' shells don't expand it."""
+    return " ".join(_in_quotes(word) if _NEEDS_QUOTES.search(word) and not (word in sources and re.search("[*?]", word))
+                    else subprocess.list2cmdline([word]) for word in argv)
+
+
+def _start(argv: Sequence[str], sources: Sequence[str] = (), **options: Any) -> subprocess.Popen:
+    """The program as a child of this process."""
+    return subprocess.Popen(_command_line(argv, sources) if sys.platform == "win32" else argv, **options)
+
+
+def run(argv: list[str], *, sources: Sequence[str] = (), platform: str | None = None) -> int:
     """Runs ssh in place of this process and returns its exit code. On Windows, os.exec* starts a separate process and
     returns at once (the exit code is lost), so ssh runs as a child there and this process waits for it; Ctrl+C
-    reaches ssh, and the wait goes on until ssh itself ends."""
+    reaches ssh, and the wait goes on until ssh itself ends. `sources` are the local files in a copy command."""
     platform = sys.platform if platform is None else platform
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -148,7 +172,7 @@ def run(argv: list[str], *, platform: str | None = None) -> int:
             pass
     if platform != "win32":
         os.execv(argv[0], argv)
-    process = subprocess.Popen(argv)
+    process = _start(argv, sources)
     while True:
         try:
             return process.wait()
@@ -227,6 +251,16 @@ def copy_method(version: tuple[int, int] | None) -> str:
     if version >= (8, 7):
         return "scp-s"
     return "sftp"
+
+
+def local_path(text: str, *, platform: str | None = None) -> str:
+    """`~` and `~/...` as the home folder, which a POSIX shell does before the program sees it. Command Prompt and
+    PowerShell don't, and scp takes the `~` for a name. Any other name that starts with a `~` stays as it is."""
+    platform = sys.platform if platform is None else platform
+    starts = ("~/", "~\\") if platform == "win32" else ("~/",)
+    if (text == "~" or text.startswith(starts)) and not os.path.lexists(text):
+        return os.path.expanduser(text)
+    return text
 
 
 def _local_arg(path: str, platform: str) -> str:
@@ -308,7 +342,7 @@ def run_with_input(argv: list[str], text: str) -> int:
             stream.flush()
         except (OSError, ValueError):
             pass
-    process = subprocess.Popen(argv, stdin=subprocess.PIPE)
+    process = _start(argv, stdin=subprocess.PIPE)
     try:
         process.stdin.write(text.encode("utf-8"))
         process.stdin.close()
@@ -321,17 +355,46 @@ def run_with_input(argv: list[str], text: str) -> int:
             continue
 
 
+# What PowerShell and Command Prompt both hand to a program as it is, without quotes. PowerShell cuts a word that starts
+# with a `-` at its first dot (`-odd.txt`), so only options are left plain there. Wildcards are for the program.
+_WINDOWS_PLAIN = re.compile(r"(?:--?[A-Za-z]*|[A-Za-z0-9_+=:./\\*?][A-Za-z0-9_@+=:./\\~*?-]*)\Z")
+_WINDOWS_PLAIN_FOLDER = re.compile(r"[A-Za-z0-9_.:~+-]*\Z")
+
+
+def _windows_arg(arg: str, plain: re.Pattern[str] = _WINDOWS_PLAIN) -> str:
+    """One argument as typed in PowerShell or Command Prompt. Double quotes work in both, except around a `$`, a backtick
+    or a curly double quote, which PowerShell still reads there. Those get its single quotes (a quote inside is written
+    twice, a curly one too), and Command Prompt then finds no such file instead of copying another one."""
+    if plain.match(arg):
+        return arg
+    if re.search("[$`\u201c-\u201e]", arg):
+        return "'" + re.sub("(['\u2018-\u201b])", r"\1\1", arg) + "'"
+    return _in_quotes(arg)
+
+
 def shown(argv: Sequence[str], *, platform: str | None = None) -> str:
     """A command line as it would be typed in this computer's shell. On Windows it works in PowerShell and in Command
-    Prompt: PowerShell runs a quoted program path only after a `&`, which Command Prompt refuses, so a program with a
-    space in its path is written by its name (find_program found it on PATH)."""
+    Prompt alike (which replaces the `%NAME%` of a variable even in quotes). PowerShell runs a program path in quotes
+    only after a `&`, which Command Prompt refuses, so only the folders that need quotes get them:
+    `C:\\"Program Files"\\Git\\usr\\bin\\scp.exe`."""
     platform = sys.platform if platform is None else platform
     if platform != "win32":
         return shlex.join(argv)
     program, *rest = argv
-    if " " in program:
-        program = ntpath.splitext(ntpath.basename(program))[0]
-    return subprocess.list2cmdline([program, *rest])
+    folders = program.replace("/", "\\").split("\\")
+    return " ".join(["\\".join(_windows_arg(folder, _WINDOWS_PLAIN_FOLDER) for folder in folders),
+                     *map(_windows_arg, rest)])
+
+
+def shown_with_input(argv: Sequence[str], text: str, *, platform: str | None = None) -> str:
+    """A command line that also gives the program `text` on its standard input. On Windows, where no pipe works in both
+    shells, the lines follow the command as comments."""
+    platform = sys.platform if platform is None else platform
+    lines = text.rstrip("\n").split("\n")
+    if platform != "win32":
+        return f"printf '%s\\n' {shlex.join(lines)} | {shown(argv, platform=platform)}"
+    return "\n".join([shown(argv, platform=platform), "# It then waits for these lines; type them:",
+                      *(f"# {line}" for line in [*lines, "bye"])])
 
 
 # --- Host keys: ~/.ssh/meshive_known_hosts ------------------------------------------------------------------------
@@ -454,27 +517,33 @@ def write_known_hosts(path: Path, target: Target, keys: Sequence[str]) -> bool:
         return True
 
 
+# A path that every OpenSSH reads as one value without quotes. Elsewhere a space starts a second file, a `'` opens a
+# quote (in a config file ssh then refuses the whole file, for every host in it), a `=` ends the value before OpenSSH
+# 8.7, and Git for Windows' ssh expands `{}`.
+_PLAIN_VALUE = re.compile(r"[A-Za-z0-9._/:@+,~\u0080-\U0010ffff-]+\Z")
+
+
 def ssh_file_value(path: Path, *, platform: str | None = None) -> str | None:
-    """`path` as one value of an SSH option or config line, with `/` on Windows. In double quotes only when it has a
-    space (ssh would read a second file there): Git for Windows' ssh refuses `-o Name="C:/..."` written on a Windows
-    command line without a space ("invalid quotes"), since the quotes reach it escaped. None for a path with a character
-    that ssh would read another way: a quote (a lone `'` opens one, and in a config file ssh then refuses the whole
-    file, for every host in it), `%` and `${` (expanded by newer OpenSSH), a `\\` (escapes), a `=` (ends the value
-    before OpenSSH 8.7) or a control character."""
+    """`path` as one value of an SSH option or config line, with `/` on Windows and in double quotes when it needs them.
+    None for a path with a character that ssh reads another way even in quotes (`"`, a `\\`, `%` and `${`, which newer
+    OpenSSH expands) or a control character."""
     platform = sys.platform if platform is None else platform
     text = str(path)
     if platform == "win32":
         text = text.replace("\\", "/")
-    if any(ch in text for ch in "\"'%$\\=") or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+    if any(ch in text for ch in '"%$\\') or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
         return None
-    return f'"{text}"' if any(ch.isspace() for ch in text) else text
+    return text if _PLAIN_VALUE.match(text) else f'"{text}"'
 
 
 def host_key_options(file_value: str) -> list[str]:
     """ssh options that trust only the keys in the file: no question for a host that has them, a refusal for one that
     doesn't. CheckHostIP=no keeps ssh from adding the host's IP address to the file (it is on by default before
-    OpenSSH 8.5, which Windows 10 ships)."""
-    return ["-o", f"UserKnownHostsFile={file_value}", "-o", "StrictHostKeyChecking=yes", "-o", "CheckHostIP=no"]
+    OpenSSH 8.5, which Windows 10 ships). A value in quotes goes after a space, as in a config file: on a Windows
+    command line the quotes of `Name="..."` reach Git for Windows' ssh escaped, and it refuses them."""
+    separator = " " if file_value.startswith('"') else "="
+    return ["-o", f"UserKnownHostsFile{separator}{file_value}",
+            "-o", "StrictHostKeyChecking=yes", "-o", "CheckHostIP=no"]
 
 
 @dataclass
@@ -488,9 +557,9 @@ class HostKeyTrust:
 
 
 def typed_options(trust: HostKeyTrust, *, platform: str | None = None) -> list[str]:
-    """The options of `trust` for a command line that someone pastes. On Windows a home folder with a space would put
-    quotes inside an argument, and PowerShell doesn't pass those on, so there the file is written with `~`. No Windows
-    shell expands it in the middle of a word; ssh itself does."""
+    """The options of `trust` for a command line that someone pastes. PowerShell doesn't hand on quotes inside an
+    argument, so on Windows a file value in quotes is written with `~` instead. No Windows shell expands it in the
+    middle of a word; ssh does, to the user's home folder, which is where the file is unless HOME points elsewhere."""
     platform = sys.platform if platform is None else platform
     if platform == "win32" and trust.file_value is not None and trust.file_value.startswith('"'):
         return host_key_options(f"~/.ssh/{KNOWN_HOSTS_NAME}")

@@ -51,9 +51,13 @@ pip install -U meshive
 
 - **The line under a one-time password** (`meshive ssh`, `meshive storage-connect`) now says that ssh may ask whether to
   trust the host before it asks for the password.
+- **`meshive ssh-config` also prints the machine's address**, so after a pod moved you can see that its entry changed.
 
 ### Fixed
 
+- **On Windows, a command for the pod reaches it as you typed it.** With Git for Windows' ssh first on `PATH`,
+  `meshive ssh <workspace> <pod> -- ls "*.log"` looked for names in the folder on your computer: those programs expand
+  `*`, `~` and `{a,b}` themselves.
 - **`meshive asset-storage` and `meshive storage-create` print the full price per GiB-month.** The price was rounded
   to 2 decimals, so $0.015 was printed as $0.02. It now has up to 4 decimals, like the console.
 

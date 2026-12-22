@@ -16,7 +16,7 @@ from meshive._credentials import config_dir
 from meshive.cli import _ssh as ssh_cli
 from tests.test_cp import PERSONAL, copied, local_file, not_in_git_bash  # noqa: F401  (fixtures)
 from tests.test_sdk import isolate_config_dir, sync_client  # noqa: F401  (autouse fixture)
-from tests.test_ssh_keys import ACCESS, ACCESS_PATH, HANDLE, HOST, Api, _tty, _use, home, posix_proxy, ran  # noqa: F401
+from tests.test_ssh_keys import ACCESS, ACCESS_PATH, HANDLE, HOST, STATUS, Api, _tty, _use, home, posix_proxy, ran  # noqa: F401
 
 cli = importlib.import_module("meshive.cli.main")
 
@@ -294,9 +294,20 @@ def test_saved_keys_are_used_while_the_server_reports_none(monkeypatch, capsys, 
     _use(monkeypatch, Api({("GET", ACCESS_PATH): (200, WITH_KEYS)}))
     cli.main(["ssh", "ws", "p-0", "--", "true"])
     first = ran.argv
+    assert capsys.readouterr().err == ""
     _use(monkeypatch, Api({("GET", ACCESS_PATH): (200, {**ACCESS, "hostKeys": keys})}))
     cli.main(["ssh", "ws", "p-0", "--", "true"])
     assert ran.argv == first and _entries(home) == [f"{NAME} {ED25519}", f"{NAME} {RSA}"]
+    assert "saved from an earlier connection" in capsys.readouterr().err
+
+
+def test_ssh_says_why_it_asks_when_the_server_reports_no_keys(monkeypatch, capsys, home, ran):
+    """A script then ends with ssh's bare "Host key verification failed"."""
+    _use(monkeypatch, Api({("GET", ACCESS_PATH): (200, {**ACCESS, "hostKeys": None})}))
+    cli.main(["ssh", "ws", "p-0", "--", "true"])
+    assert "-o" not in ran.argv and "Try again in a few minutes" in capsys.readouterr().err
+    _use(monkeypatch, Api())                    # a server that doesn't know host keys at all: nothing to say
+    cli.main(["ssh", "ws", "p-0", "--", "true"])
     assert capsys.readouterr().err == ""
 
 
@@ -423,6 +434,16 @@ def test_ssh_config_keeps_the_strict_lines_while_the_server_reports_no_keys(monk
     _use(monkeypatch, Api())
     assert cli.main(["ssh-config", "ws", "p-0"]) == 0
     assert (home / ".ssh" / "meshive_config").read_text() == first and "StrictHostKeyChecking yes" in first
+
+
+def test_ssh_config_says_that_the_pod_is_stopped(monkeypatch, capsys, home, posix_proxy):
+    """It may start on another machine, and the address written now is then the old one."""
+    stopped = (200, {"podName": "p-0", "status": "stopped"})
+    _use(monkeypatch, Api({("GET", ACCESS_PATH): (200, WITH_KEYS), STATUS: stopped}))
+    assert cli.main(["ssh-config", "ws", "p-0"]) == 0
+    out = capsys.readouterr().out
+    assert "The pod is stopped" in out and "meshive pod-start ws p-0" in out
+    assert (home / ".ssh" / "meshive_config").exists()
 
 
 def test_ssh_config_that_cant_write_says_so_without_a_traceback(monkeypatch, capsys, home, posix_proxy):

@@ -2390,6 +2390,11 @@ def _parse(argv: list[str]) -> argparse.Namespace:
         return parser.parse_args(argv)
     except _UsageError as err:
         first = err
+        if argv[:1] == ["ssh-key"]:             # argparse before Python 3.14 refuses FILE or ID after an option
+            args, rest = build_parser().parse_known_args(argv)
+            if args.target is None and len(rest) == 1 and not rest[0].startswith("-"):
+                args.target = rest[0]
+                return args
         short = build_parser()
         command = _commands(short).get(next((word for word in argv if not word.startswith("-")), ""))
         workspace = _takes_workspace(command) if command else None

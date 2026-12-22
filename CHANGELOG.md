@@ -63,7 +63,11 @@ pip install -U meshive
 - **Git Bash's changed paths are caught.** Git Bash turns a word such as `/workspace` into a Windows path before the CLI
   gets it. `meshive ssh`, `meshive cp` and `meshive pod-exec` now say so and name the way out (`MSYS_NO_PATHCONV=1`)
   instead of failing on a path you didn't type.
-- **`meshive ssh-config` says what it couldn't write** instead of printing a traceback.
+- **`meshive ssh <workspace> <pod> < script.sh` no longer looks like it worked.** It ran nothing, printed a one-time
+  password and exited with 0. It now names the command that runs the script (`-- bash -s < script.sh`) and exits with 2.
+- **`meshive ssh-config` says what it couldn't write** instead of printing a traceback, and mentions a stopped pod, which
+  may start on another machine.
+- **`meshive ssh-key add --name laptop FILE`** works on every Python version, not only with the file in front.
 - **`meshive asset-storage` and `meshive storage-create` print the full price per GiB-month.** The price was rounded
   to 2 decimals, so $0.015 was printed as $0.02. It now has up to 4 decimals, like the console.
 

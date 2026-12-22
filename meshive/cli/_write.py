@@ -797,7 +797,8 @@ def cmd_ssh_config(client: Meshive, args: argparse.Namespace, output: str, color
         raw["knownHostsFile"] = str(plan.ssh_dir / ssh_cli.KNOWN_HOSTS_NAME)
 
     def show() -> None:
-        rows = [("host", alias), ("vs code host", f"{alias}-vscode"), ("file", str(plan.managed_path))]
+        rows = [("host", alias), ("vs code host", f"{alias}-vscode"), ("address", target.host),
+                ("file", str(plan.managed_path))]
         if trust.file_value is not None:
             rows.append(("host keys", str(plan.ssh_dir / ssh_cli.KNOWN_HOSTS_NAME)))
         _kv(rows)
@@ -848,7 +849,7 @@ def _cp_local_problem(sources: list[str], recursive: bool) -> str | None:
     for source in sources:
         if _GLOB.search(source):
             continue
-        path = Path(source).expanduser()
+        path = Path(source)
         if not path.exists():
             return f"{source}: no such file or folder."
         if path.is_dir() and not recursive:
@@ -860,6 +861,7 @@ def cmd_cp(client: Meshive, args: argparse.Namespace, output: str, color: bool) 
     """Copies files between this computer and a pod with scp (sftp when this computer's scp is older than OpenSSH 8.7)
     over the account's SSH key, and exits with its exit code. It never asks for or issues a password."""
     local, pods, upload = _cp_locations(args.paths)
+    local = [ssh_cli.local_path(path) for path in local]
     if upload:
         problem = _cp_local_problem(local, args.recursive)
         if problem:
@@ -911,7 +913,7 @@ def cmd_cp(client: Meshive, args: argparse.Namespace, output: str, color: bool) 
             print(ssh_cli.NO_SCP, file=sys.stderr)
             return 1
         batch = ssh_cli.sftp_batch(local, remote, upload=upload, recursive=args.recursive,
-                                   progress=sys.stdout.isatty())
+                                   progress=sys.stdout.isatty() and not args.dry_run)
     # Also with --dry-run: the printed command names the file, and works as printed.
     trust = ssh_cli.trust_host_keys(connection, target, Path.home())
     if trust.note:
@@ -923,15 +925,14 @@ def cmd_cp(client: Meshive, args: argparse.Namespace, output: str, color: bool) 
         argv = ssh_cli.scp_argv(scp, target, local, remote, upload=upload, recursive=args.recursive, method=method,
                                 options=options)
     if args.dry_run:
-        print(ssh_cli.shown(argv))
-        if batch is not None:
-            print("# sftp reads these commands on standard input:")
-            print(batch, end="")
+        print(ssh_cli.shown(argv) if batch is None else ssh_cli.shown_with_input(argv, batch))
         return 0
     if sys.stderr.isatty():
         note = " with sftp (this computer's scp is older than OpenSSH 8.7)" if method == "sftp" else ""
         print(fmt.clean(f"Copying as {target.handle}@{target.host} with your SSH key{note}."), file=sys.stderr)
-    return ssh_cli.run_with_input(argv, batch) if batch is not None else ssh_cli.run(argv)
+    if batch is not None:
+        return ssh_cli.run_with_input(argv, batch)
+    return ssh_cli.run(argv, sources=local if upload else ())
 
 
 def cmd_pod_watch(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
@@ -2962,8 +2963,8 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     p = sub.add_parser("ssh-config", parents=[common],
                        help="Write SSH config Host blocks for a pod (for ssh, scp and VS Code Remote-SSH) into "
                             "~/.ssh/meshive_config, and add `Include meshive_config` at the top of ~/.ssh/config if "
-                            "it isn't there (asks first). The pod's host keys go into ~/.ssh/meshive_known_hosts, and "
-                            "the block trusts only those.")
+                            "it isn't there (asks first if you have that file). The pod's host keys go into "
+                            "~/.ssh/meshive_known_hosts, and the block trusts only those.")
     p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("pod_name", help="Pod name or ID.")
     _yes(p)
     p = sub.add_parser("cp", parents=[common],

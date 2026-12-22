@@ -1,5 +1,6 @@
 """`meshive cp`: copying files between this computer and a pod with scp (or sftp) over the account's SSH key."""
 import importlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -23,11 +24,12 @@ def copied(monkeypatch):
         code = 0
         argv: list[str] | None = None
         batch: str | None = None
+        sources: list[str] | None = None
         version = "OpenSSH_9.6p1 Ubuntu-3ubuntu13.5, OpenSSL 3.0.13 30 Jan 2024"
         versions_read: list[list[str]] = []
 
-    def fake_run(argv):
-        Copied.argv = argv
+    def fake_run(argv, *, sources=()):
+        Copied.argv, Copied.sources = argv, list(sources)
         return Copied.code
 
     def fake_run_with_input(argv, text):
@@ -156,7 +158,10 @@ def test_shown():
     assert ssh_cli.shown(argv, platform="linux") == f"scp -P 2222 -- 'my file' {HANDLE}@{HOST}:/workspace/"
     assert ssh_cli.shown(argv, platform="win32") == f'scp -P 2222 -- "my file" {HANDLE}@{HOST}:/workspace/'
     for program, typed in ((r"C:\Windows\System32\OpenSSH\scp.exe", r"C:\Windows\System32\OpenSSH\scp.exe"),
-                           (r"C:\Program Files\Git\usr\bin\scp.exe", "scp")):     # PowerShell can't run a quoted path
+                           (r"C:\Program Files\Git\usr\bin\scp.exe", r'C:\"Program Files"\Git\usr\bin\scp.exe'),
+                           (r"C:/Program Files/Git/usr/bin\scp.exe", r'C:\"Program Files"\Git\usr\bin\scp.exe'),
+                           (r"C:\a=b\scp.exe", r'C:\"a=b"\scp.exe'),       # Command Prompt ends a program's name at a =
+                           (r"\\server\tools\scp.exe", r"\\server\tools\scp.exe")):
         assert ssh_cli.shown([program, "-P", "2222"], platform="win32") == f"{typed} -P 2222"
 
 
@@ -218,7 +223,22 @@ def test_dry_run_with_sftp_prints_its_commands_too(monkeypatch, capsys, copied, 
     _use(monkeypatch, Api())
     assert cli.main(["cp", "--dry-run", "ws/p-0:/workspace/out.png", "."]) == 0
     out = capsys.readouterr().out
-    assert 'get "/workspace/out.png" "."' in out and "standard input" in out and copied.argv is None
+    assert copied.argv is None and out.strip() == ssh_cli.shown_with_input(
+        ["/usr/bin/sftp", "-o", "BatchMode=no", "-P", "2222", "-b", "-", "--", f"{HANDLE}@{HOST}"],
+        'get "/workspace/out.png" "."\n')
+
+
+def test_shown_with_input():
+    argv, batch = ["/usr/bin/sftp", "-b", "-", "--", "p@h"], 'put "my file" "/workspace/"\nput "it\'s" "/workspace/"\n'
+    windows = ssh_cli.shown_with_input([r"C:\Windows\System32\OpenSSH\sftp.exe", *argv[1:]], batch,
+                                       platform="win32").splitlines()
+    assert windows[0] == r"C:\Windows\System32\OpenSSH\sftp.exe -b - -- p@h"
+    assert windows[1].startswith("# ") and windows[2:] == [f"# {line}" for line in [*batch.splitlines(), "bye"]]
+    line = ssh_cli.shown_with_input(argv, batch, platform="linux")
+    assert "\n" not in line and line.endswith(" | /usr/bin/sftp -b - -- p@h")
+    if os.name != "nt":             # the pasted line gives the program exactly those lines
+        line = line.replace("/usr/bin/sftp -b - -- p@h", "cat")
+        assert subprocess.run(["sh", "-c", line], capture_output=True, text=True).stdout == batch
 
 
 @pytest.mark.parametrize("access, says", [
@@ -292,6 +312,57 @@ def test_run_with_input_hands_over_the_commands(tmp_path):
     fake.chmod(0o755)
     assert ssh_cli.run_with_input([str(fake)], 'put "a" "b"\n') == 4
     assert record.read_text() == 'put "a" "b"\n'
+
+
+GIT_PRINTF = r"C:\Program Files\Git\usr\bin\printf.exe"
+
+
+@pytest.mark.skipif(not os.path.isfile(GIT_PRINTF), reason="needs Git for Windows")
+def test_git_for_windows_programs_get_the_words_as_typed(tmp_path, monkeypatch, capfd):
+    """Its ssh and scp expand words without quotes themselves, with the names on this computer. Its printf reads its
+    command line the same way and shows what arrives."""
+    monkeypatch.chdir(tmp_path)
+    for name in ("one.log", "two.log", "a1.csv", "a2.csv", "photo1.png"):
+        (tmp_path / name).write_text("")
+    words = ["it's.txt", "a{1,2}.csv", "*.log", "~", f"{HANDLE}@{HOST}:/w/*.log", "photo[1].png", "(x)", "my file",
+             'say "hi"', "C:\\x y\\z", r"\\server\share\x", "한글.txt", "a=b", "plain"]
+    assert ssh_cli.run([GIT_PRINTF, "%s\\n", *words]) == 0
+    assert capfd.readouterr().out.splitlines() == words
+    # A wildcard in a source to copy is for the program: Windows' shells don't expand it.
+    assert ssh_cli.run([GIT_PRINTF, "%s\\n", "*.log", "a{1,2}.csv"], sources=["*.log", "a{1,2}.csv"]) == 0
+    assert capfd.readouterr().out.splitlines() == ["one.log", "two.log", "a{1,2}.csv"]
+
+
+def test_cp_says_which_words_are_local_sources(monkeypatch, copied, local_file):
+    _use(monkeypatch, Api())
+    assert cli.main(["cp", "*.tar", "data.tar", "ws/p-0:/workspace/"]) == 0
+    assert copied.sources == ["*.tar", "data.tar"]
+    assert cli.main(["cp", "ws/p-0:/workspace/*.log", "."]) == 0
+    assert copied.sources == []
+
+
+def test_a_home_folder_path_that_the_shell_left_is_expanded(monkeypatch, copied, local_file, tmp_path_factory):
+    """Command Prompt and PowerShell hand `~/x` to the program as it is, and scp takes the `~` for a folder's name."""
+    home = tmp_path_factory.mktemp("home")
+    (home / "in home.txt").write_text("x")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    _use(monkeypatch, Api())
+    assert cli.main(["cp", "~/in home.txt", "ws/p-0:/workspace/"]) == 0
+    assert Path(copied.argv[-2]) == home / "in home.txt"
+    assert cli.main(["cp", "ws/p-0:/workspace/a.txt", "~/"]) == 0
+    assert copied.argv[-1][-1] == "/" and Path(copied.argv[-1]) == home
+    assert cli.main(["cp", "ws/p-0:/workspace/a.txt", "~"]) == 0
+    assert Path(copied.argv[-1]) == home
+
+
+def test_a_name_that_starts_with_a_tilde_is_a_name(monkeypatch, capsys, copied, local_file):
+    (local_file / "~draft.txt").write_text("x")
+    _use(monkeypatch, Api())
+    assert cli.main(["cp", "~draft.txt", "ws/p-0:/workspace/"]) == 0
+    assert copied.argv[-2] == "~draft.txt"
+    assert cli.main(["cp", "~missing.txt", "ws/p-0:/workspace/"]) == 1
+    assert "~missing.txt: no such file" in capsys.readouterr().err
 
 
 def test_find_program_finds_scp_like_ssh():

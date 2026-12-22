@@ -322,9 +322,16 @@ def run_with_input(argv: list[str], text: str) -> int:
 
 
 def shown(argv: Sequence[str], *, platform: str | None = None) -> str:
-    """A command line as it would be typed in this computer's shell."""
+    """A command line as it would be typed in this computer's shell. On Windows it works in PowerShell and in Command
+    Prompt: PowerShell runs a quoted program path only after a `&`, which Command Prompt refuses, so a program with a
+    space in its path is written by its name (find_program found it on PATH)."""
     platform = sys.platform if platform is None else platform
-    return subprocess.list2cmdline(list(argv)) if platform == "win32" else shlex.join(argv)
+    if platform != "win32":
+        return shlex.join(argv)
+    program, *rest = argv
+    if " " in program:
+        program = ntpath.splitext(ntpath.basename(program))[0]
+    return subprocess.list2cmdline([program, *rest])
 
 
 # --- Host keys: ~/.ssh/meshive_known_hosts ------------------------------------------------------------------------
@@ -451,13 +458,14 @@ def ssh_file_value(path: Path, *, platform: str | None = None) -> str | None:
     """`path` as one value of an SSH option or config line, with `/` on Windows. In double quotes only when it has a
     space (ssh would read a second file there): Git for Windows' ssh refuses `-o Name="C:/..."` written on a Windows
     command line without a space ("invalid quotes"), since the quotes reach it escaped. None for a path with a character
-    that ssh would read another way (`"`, `%` and `${` are expanded by newer OpenSSH, a `\\` escapes) or a control
-    character."""
+    that ssh would read another way: a quote (a lone `'` opens one, and in a config file ssh then refuses the whole
+    file, for every host in it), `%` and `${` (expanded by newer OpenSSH), a `\\` (escapes), a `=` (ends the value
+    before OpenSSH 8.7) or a control character."""
     platform = sys.platform if platform is None else platform
     text = str(path)
     if platform == "win32":
         text = text.replace("\\", "/")
-    if any(ch in text for ch in '"%$\\') or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+    if any(ch in text for ch in "\"'%$\\=") or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
         return None
     return f'"{text}"' if any(ch.isspace() for ch in text) else text
 
@@ -477,6 +485,16 @@ class HostKeyTrust:
     options: list[str] = field(default_factory=list)
     file_value: str | None = None
     note: str | None = None
+
+
+def typed_options(trust: HostKeyTrust, *, platform: str | None = None) -> list[str]:
+    """The options of `trust` for a command line that someone pastes. On Windows a home folder with a space would put
+    quotes inside an argument, and PowerShell doesn't pass those on, so there the file is written with `~`. No Windows
+    shell expands it in the middle of a word; ssh itself does."""
+    platform = sys.platform if platform is None else platform
+    if platform == "win32" and trust.file_value is not None and trust.file_value.startswith('"'):
+        return host_key_options(f"~/.ssh/{KNOWN_HOSTS_NAME}")
+    return trust.options
 
 
 def trust_host_keys(connection: SshConnection, target: Target, home: Path, *,

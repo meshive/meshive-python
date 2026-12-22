@@ -2968,9 +2968,11 @@ class Meshive(_BaseClient):
         return SshAccess.from_dict(data)
 
     def get_ssh_connection(self, pod_name: str, workspace: str | None = None) -> SshConnection:
-        """How to reach a pod with the account's own SSH key: host, port, user name (`handle`) and whether key access
-        works now (`key_access`). Nothing is issued and nothing here is a secret. Read it again before each connection:
-        the host changes when the pod moves to another machine."""
+        """How to reach a pod with the account's own SSH key: host, port, user name (`handle`), whether key access works
+        now (`key_access`) and the machine's host keys (`host_keys`). Trust exactly those host keys and ssh doesn't ask
+        whether to trust the machine, so a program without a terminal can connect too; SshConnection says how. Nothing
+        is issued and nothing here is a secret. Read it again before each connection: the host and its keys change when
+        the pod moves to another machine."""
         workspace = self._workspace_or_default(workspace)
         try:
             data = self._get(f"/pods/{_path_segment(pod_name, 'pod_name')}/ssh-access",

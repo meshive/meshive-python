@@ -676,7 +676,8 @@ class SshConnection:
     `host_keys` are the public host keys of the SSH server at `host`:`port`, each `"<type> <base64>"` as in a
     known_hosts line. Trusting exactly these (`[host]:port <key>` in a known_hosts file, with
     `StrictHostKeyChecking yes`) connects without the "authenticity of host can't be established" question, and the
-    first connection is checked too. None when the server doesn't know them yet, or is older; then ssh asks as usual.
+    first connection is checked too. None when the server doesn't know them yet, or is older; then ssh asks as usual,
+    and a program without a terminal, which can't answer, should try again a few minutes later.
     `meshive ssh`, `meshive cp` and `meshive ssh-config` do this in ~/.ssh/meshive_known_hosts."""
 
     host: str

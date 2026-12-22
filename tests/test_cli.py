@@ -111,3 +111,12 @@ def test_money_hourly_matches_console_three_digits(value, expected):
 def test_money_matches_console_two_digits(value, expected):
     from meshive.cli import _format as fmt
     assert fmt.money(value) == expected
+
+
+@pytest.mark.parametrize("value,expected", [
+    (0.015, "$0.015"), ("0.0125", "$0.0125"), ("0.06000000", "$0.06"), ("1", "$1.00"),
+    ("0.10", "$0.10"), (None, "-"),
+])
+def test_money_per_gib_keeps_sub_cent_prices_apart(value, expected):
+    from meshive.cli import _format as fmt
+    assert fmt.money_per_gib(value) == expected

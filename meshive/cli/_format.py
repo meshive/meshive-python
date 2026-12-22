@@ -15,7 +15,7 @@ import sys
 from datetime import date, datetime, timezone
 from typing import TextIO
 
-from ..formatting import format_hourly, format_usd
+from ..formatting import MISSING, _usd, format_hourly, format_usd
 
 _RESET = "\033[0m"
 _COLORS = {
@@ -143,6 +143,15 @@ def money_hourly(value: str | float | None) -> str:
     (Host earnings earn/hr and current/hr use 2 decimals in the console, so they use `money` — mirroring the console.)
     """
     return format_hourly(value)
+
+
+def money_per_gib(value: str | float | None) -> str:
+    """Storage price per GiB per month → '$0.015' (2 to 4 decimals). Same as the web console.
+
+    With 2 decimals alone, $0.015 would print as $0.02.
+    """
+    text = _usd(value, 4)
+    return text if text == MISSING else text[:-2] + text[-2:].rstrip("0")
 
 
 def yes_no(value: bool) -> str:

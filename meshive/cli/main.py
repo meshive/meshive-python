@@ -1657,7 +1657,7 @@ _ASSET_FILE_ROWS = 50
 
 def _print_asset_storage(s: AssetStorage, color: bool) -> None:
     print(f"managed:       {fmt.bytes_human(s.managed_bytes)}")
-    print(f"price:         {fmt.money(s.price_per_gb_month)} per GiB-month")
+    print(f"price:         {fmt.money_per_gib(s.price_per_gb_month)} per GiB-month")
     print(f"est. monthly:  {fmt.money(s.estimated_monthly_cost)}")
     state = s.credit_state or "-"
     tone = None

@@ -3,15 +3,18 @@
 import importlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
 import threading
+from pathlib import Path
 
 import pytest
 
+from meshive._credentials import config_dir
 from meshive.cli import _ssh as ssh_cli
-from tests.test_cp import PERSONAL, copied, local_file  # noqa: F401  (fixtures)
+from tests.test_cp import PERSONAL, copied, local_file, not_in_git_bash  # noqa: F401  (fixtures)
 from tests.test_sdk import isolate_config_dir, sync_client  # noqa: F401  (autouse fixture)
 from tests.test_ssh_keys import ACCESS, ACCESS_PATH, HANDLE, HOST, Api, _tty, _use, home, posix_proxy, ran  # noqa: F401
 
@@ -160,12 +163,15 @@ def test_a_value_in_quotes_goes_after_a_space():
 
 
 def test_a_pasted_command_has_no_quotes_inside_an_argument_on_windows():
-    plain = ssh_cli.HostKeyTrust(ssh_cli.host_key_options("C:/Users/me/k"), "C:/Users/me/k")
-    spaced = ssh_cli.HostKeyTrust(ssh_cli.host_key_options('"C:/Users/Jane Doe/k"'), '"C:/Users/Jane Doe/k"')
-    assert ssh_cli.typed_options(spaced, platform="win32")[1] == "UserKnownHostsFile=~/.ssh/meshive_known_hosts"
-    assert ssh_cli.typed_options(plain, platform="win32") == plain.options
-    assert ssh_cli.typed_options(spaced, platform="linux") == spaced.options         # a POSIX shell keeps them
-    assert ssh_cli.typed_options(ssh_cli.HostKeyTrust(), platform="win32") == []
+    home = Path("C:/Users/Jane Doe")
+    spaced = ssh_cli.HostKeyTrust(ssh_cli.host_key_options('"C:/Users/Jane Doe/.ssh/k"'), '"C:/Users/Jane Doe/.ssh/k"',
+                                  home / ".ssh" / "k")
+    plain = ssh_cli.HostKeyTrust(ssh_cli.host_key_options("C:/Users/me/k"), "C:/Users/me/k", Path("C:/Users/me/k"))
+    assert ssh_cli.typed_options(spaced, home, platform="win32")[1] == "UserKnownHostsFile=~/.ssh/k"
+    assert ssh_cli.typed_options(spaced, Path("D:/x"), platform="win32") == spaced.options      # not in the home folder
+    assert ssh_cli.typed_options(plain, home, platform="win32") == plain.options
+    assert ssh_cli.typed_options(spaced, home, platform="linux") == spaced.options   # a POSIX shell keeps them
+    assert ssh_cli.typed_options(ssh_cli.HostKeyTrust(), home, platform="win32") == []
 
 
 def _program(name):
@@ -191,11 +197,12 @@ FOLDERS = ["home", "Jane  Doe", "홍  길동", "o'neil", "Pat O'Neil", "team=ml"
 @pytest.mark.skipif(not _ssh_programs(), reason="needs an OpenSSH client")
 @pytest.mark.parametrize("folder", FOLDERS)
 def test_openssh_reads_the_options_as_one_file(tmp_path, folder):
-    """`ssh -G` prints the options ssh would use, without connecting — through the same Popen argv as `meshive ssh`."""
+    """`ssh -G` prints the options ssh would use, without connecting."""
     path = tmp_path / folder / "meshive_known_hosts"
     value = ssh_cli.ssh_file_value(path)
     for ssh in _ssh_programs():
-        result = subprocess.run([ssh, "-G", *ssh_cli.host_key_options(value), "-p", "2222", f"{HANDLE}@{HOST}"],
+        argv = [ssh, "-G", *ssh_cli.host_key_options(value), "-p", "2222", f"{HANDLE}@{HOST}"]
+        result = subprocess.run(ssh_cli._command_line(argv) if os.name == "nt" else argv,
                                 capture_output=True, text=True, encoding="utf-8", timeout=30)
         assert result.returncode == 0, (ssh, result.stderr)
         lines = dict(line.split(" ", 1) for line in result.stdout.lower().split("\n") if " " in line)
@@ -209,7 +216,7 @@ def test_a_written_section_names_the_file_and_never_breaks_other_hosts(tmp_path,
     """One line ssh can't read makes it refuse the whole config file, for every host in it."""
     home = tmp_path / folder
     connection = type("C", (), {"host_keys": [ED25519, RSA]})()
-    trust = ssh_cli.trust_host_keys(connection, TARGET, home)
+    trust = ssh_cli.trust_host_keys(connection, TARGET, home, tmp_path / "own%")     # ssh can't take that folder
     config = tmp_path / "config"
     config.write_text(ssh_cli.render_section(TARGET, "meshive-57e06965", "ssh", trust.file_value)
                       + "Host other\n    HostName other.example\n", encoding="utf-8")
@@ -255,13 +262,49 @@ def test_ssh_without_host_keys_is_as_before(monkeypatch, home, ran):
     assert not _known_hosts(home).exists()
 
 
-def test_ssh_that_cant_write_the_file_says_so_and_lets_ssh_ask(monkeypatch, capsys, home, ran):
+def _own_file():
+    """The same file in the CLI's own folder (~/.meshive; a folder of the test here)."""
+    return config_dir() / "meshive_known_hosts"
+
+
+def test_ssh_keeps_the_keys_in_its_own_folder_when_the_ssh_folder_cant_be_written(monkeypatch, capsys, home, ran):
+    """A container often gets ~/.ssh mounted read-only, with just the private key in it."""
     (home / ".ssh").mkdir()
     _known_hosts(home).mkdir()                 # a folder where the file should be
     _use(monkeypatch, Api({("GET", ACCESS_PATH): (200, WITH_KEYS)}))
     assert cli.main(["ssh", "ws", "p-0", "--", "true"]) == 0
+    value = ssh_cli.ssh_file_value(_own_file())
+    assert ran.argv == ["/usr/bin/ssh", *ssh_cli.host_key_options(value), "-p", "2222", f"{HANDLE}@{HOST}", "--", "true"]
+    assert f"{NAME} {ED25519}" in _own_file().read_text() and capsys.readouterr().err == ""
+
+
+def test_ssh_that_cant_write_the_file_anywhere_says_so_and_lets_ssh_ask(monkeypatch, capsys, home, ran):
+    (home / ".ssh").mkdir()
+    _known_hosts(home).mkdir()
+    _own_file().mkdir(parents=True)
+    _use(monkeypatch, Api({("GET", ACCESS_PATH): (200, WITH_KEYS)}))
+    assert cli.main(["ssh", "ws", "p-0", "--", "true"]) == 0
     assert ran.argv == ["/usr/bin/ssh", "-p", "2222", f"{HANDLE}@{HOST}", "--", "true"]
     assert "ssh asks whether to trust the host" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("keys", [None, [], [ED25519, "broken"]])
+def test_saved_keys_are_used_while_the_server_reports_none(monkeypatch, capsys, home, ran, keys):
+    """The server reads a machine's keys now and then, and reports none when that failed for a while."""
+    _use(monkeypatch, Api({("GET", ACCESS_PATH): (200, WITH_KEYS)}))
+    cli.main(["ssh", "ws", "p-0", "--", "true"])
+    first = ran.argv
+    _use(monkeypatch, Api({("GET", ACCESS_PATH): (200, {**ACCESS, "hostKeys": keys})}))
+    cli.main(["ssh", "ws", "p-0", "--", "true"])
+    assert ran.argv == first and _entries(home) == [f"{NAME} {ED25519}", f"{NAME} {RSA}"]
+    assert capsys.readouterr().err == ""
+
+
+def test_ssh_says_when_the_machine_has_a_new_host_key(monkeypatch, capsys, home, ran):
+    for keys, says in (([ED25519], False), ([ED25519, RSA], False), ([ED25519_NEW], True), ([ED25519_NEW], False)):
+        _use(monkeypatch, Api({("GET", ACCESS_PATH): (200, {**ACCESS, "hostKeys": keys})}))
+        cli.main(["ssh", "ws", "p-0", "--", "true"])
+        assert ("new host key" in capsys.readouterr().err) is says
 
 
 # --- meshive cp ----------------------------------------------------------------------------------------------------
@@ -318,31 +361,32 @@ def program_in_an_odd_folder(tmp_path_factory):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="PowerShell and Command Prompt")
-@pytest.mark.parametrize("shell", ["powershell", "pwsh", "cmd"])
-def test_a_shown_command_works_when_pasted_into_either_windows_shell(tmp_path, shell, program_in_an_odd_folder):
+@pytest.mark.parametrize("shell", ["powershell", "pwsh", "cmd", r"C:\Program Files\Git\bin\bash.exe"])
+def test_a_shown_command_works_when_pasted_into_a_windows_shell(monkeypatch, tmp_path, shell, program_in_an_odd_folder):
     if not _program(shell):
         pytest.skip(f"no {shell} on this computer")
+    bash = shell.endswith("bash.exe")
+    if bash:
+        monkeypatch.setenv("MSYSTEM", "MINGW64")
     (tmp_path / "print_args.py").write_text("import json, sys; print(json.dumps(sys.argv[1:]))")
     args = ["-o", "UserKnownHostsFile=~/.ssh/meshive_known_hosts", "-P", "2222", "--", "data.tar", "my file", "R(1).txt",
             "-odd.txt", "*.log", "a?.txt", "‘최종’.pdf", "R&D;x", "a|b^c", "{x}", "it's", "@list", "a,b", "#1", "100%",
             "한글 파일", "my dir\\", "C:\\x y\\", r"C:\Users\me\out.txt", f"{HANDLE}@{HOST}:/workspace/my results/"]
-    odd = [f"{HANDLE}@{HOST}:/w/$HOME/`x", "“draft”.md", "Jane’s $5.txt"]
+    odd = [f"{HANDLE}@{HOST}:/w/$HOME/`x", "“draft”.md", "Jane’s $5.txt", "C:\\US$ reports\\", "end"]
 
     def pasted(*argv):
         line = ssh_cli.shown([program_in_an_odd_folder, "print_args.py", *argv], platform="win32")
         command = (f'cmd /d /s /c "{line}"' if shell == "cmd"      # a string: cmd reads the line as it is
-                   else [shell, "-NoProfile", "-NonInteractive", "-Command", line])
+                   else [shell, "-c", line] if bash else [shell, "-NoProfile", "-NonInteractive", "-Command", line])
         result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=60, cwd=tmp_path)
         assert result.returncode == 0, (line, result.stderr)
-        return json.loads(result.stdout)
+        # PowerShell 7 hands on both `\\` at the end of a folder's name, which changes nothing.
+        return [re.sub(r"\\+\Z", r"\\", word) for word in json.loads(result.stdout)]
 
-    got = pasted(*args)
-    if shell == "pwsh":         # PowerShell 7 hands on both `\\` at the end of a folder's name, which changes nothing
-        got = [word.replace("\\\\", "\\") if word.endswith("\\") else word for word in got]
-    assert got == args
+    assert pasted(*args) == args
     # Names that PowerShell would change: right there, and in Command Prompt ones that don't exist, never another file.
     if shell == "cmd":
-        assert " ".join(pasted(*odd)) == " ".join(f"'{word}'" for word in odd).replace("Jane’s", "Jane’’s")
+        assert " ".join(pasted(*odd)) == " ".join(map(ssh_cli._windows_arg, odd))
     else:
         assert pasted(*odd) == odd
 
@@ -370,6 +414,22 @@ def test_ssh_config_block_trusts_only_the_reported_keys(monkeypatch, capsys, hom
             f"Host meshive-57e06965-vscode\n") in managed
     assert _entries(home) == [f"{NAME} {ED25519}", f"{NAME} {RSA}"]
     assert "meshive_known_hosts" in capsys.readouterr().out
+
+
+def test_ssh_config_keeps_the_strict_lines_while_the_server_reports_no_keys(monkeypatch, home, posix_proxy):
+    _use(monkeypatch, Api({("GET", ACCESS_PATH): (200, WITH_KEYS)}))
+    cli.main(["ssh-config", "ws", "p-0"])
+    first = (home / ".ssh" / "meshive_config").read_text()
+    _use(monkeypatch, Api())
+    assert cli.main(["ssh-config", "ws", "p-0"]) == 0
+    assert (home / ".ssh" / "meshive_config").read_text() == first and "StrictHostKeyChecking yes" in first
+
+
+def test_ssh_config_that_cant_write_says_so_without_a_traceback(monkeypatch, capsys, home, posix_proxy):
+    (home / ".ssh").write_text("")              # a file where the folder should be
+    _use(monkeypatch, Api({("GET", ACCESS_PATH): (200, WITH_KEYS)}))
+    assert cli.main(["ssh-config", "ws", "p-0"]) == 1
+    assert "Error: couldn't write" in capsys.readouterr().err
 
 
 def test_ssh_config_without_host_keys_writes_the_old_block(monkeypatch, home, posix_proxy):

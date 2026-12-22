@@ -133,26 +133,50 @@ def ssh_argv(ssh: str, target: Target, command: Sequence[str], options: Sequence
     trust_host_keys."""
     argv = [ssh, *options, "-p", str(target.port), f"{target.handle}@{target.host}"]
     if command:
+        if any(len(word) > _LONGEST_WORD for word in command):
+            command = " ".join(command).split(" ")          # ssh puts the words together with spaces again
         argv += ["--", *command]
     return argv
 
 
-def _in_quotes(word: str) -> str:
-    r"""A word in double quotes on a Windows command line, where a `\` counts double before a quote."""
-    return '"' + re.sub(r'(\\+)(?="|\Z)', r"\1\1", word).replace('"', '\\"') + '"'
+# Git for Windows' programs cut a longer word (at 8,186 characters) without a message.
+_LONGEST_WORD = 8000
 
 
-# What the programs of Git for Windows act on in a word without quotes: they expand `*.log`, `a{1,2}` and `~` with the
-# names on this computer, and read a lone `'` as an open quote.
-_NEEDS_QUOTES = re.compile(r"[*?\[\]{}()'\"]|\A~")
+def _on_posix_layer(program: str) -> bool:
+    """Whether a Windows program is one of Git for Windows', MSYS2's or Cygwin's, which read a command line their way."""
+    folder = os.path.dirname(program)
+    return any(os.path.isfile(os.path.join(folder, layer)) for layer in ("msys-2.0.dll", "cygwin1.dll"))
 
 
 def _command_line(argv: Sequence[str], sources: Sequence[str] = ()) -> str:
-    """argv as a Windows command line that hands every word to the program as it is, so that a command for the pod
-    (`ls *.log`) isn't expanded here. Only a wildcard in one of `sources`, the local files to copy, is left to the
-    program: Windows' shells don't expand it."""
-    return " ".join(_in_quotes(word) if _NEEDS_QUOTES.search(word) and not (word in sources and re.search("[*?]", word))
-                    else subprocess.list2cmdline([word]) for word in argv)
+    """argv as a Windows command line that hands every word to the program as it is. Git for Windows' ssh and scp expand
+    `*.log`, `a{1,2}`, `~` and `@file` in a word without quotes with what is on this computer, also in a command meant
+    for the pod; in quotes, a `\\` escapes the next `\\` or `"`. A `*` or `?` in one of `sources`, the local files to
+    copy, is left to the program: Windows' shells don't expand it."""
+    def quoted(text: str) -> str:
+        return '"' + re.sub(r'(["\\])', r"\\\1", text) + '"'
+
+    program, *words = argv
+    line = [subprocess.list2cmdline([program])]
+    posix_layer = _on_posix_layer(program)
+    for word in words:
+        if not posix_layer:
+            line.append(subprocess.list2cmdline([word]))
+        elif word in sources and re.search("[*?]", word):
+            line.append(re.sub(r"[^*?]+", lambda part: quoted(part[0]), word.replace("\\", "/")))
+        elif len(word) <= _LONGEST_WORD:
+            line.append(quoted(word))
+        else:
+            raise ValueError(_TOO_LONG)
+    text = " ".join(line)
+    if len(text) > 32_000:                  # Windows takes 32,767 characters
+        raise ValueError(_TOO_LONG)
+    return text
+
+
+_TOO_LONG = ("this is longer than a Windows command line can be. Give a long script on standard input "
+             "(`meshive ssh ... -- bash -s < script.sh`), and copy many files as their folder (`meshive cp -r`)")
 
 
 def _start(argv: Sequence[str], sources: Sequence[str] = (), **options: Any) -> subprocess.Popen:
@@ -258,9 +282,23 @@ def local_path(text: str, *, platform: str | None = None) -> str:
     PowerShell don't, and scp takes the `~` for a name. Any other name that starts with a `~` stays as it is."""
     platform = sys.platform if platform is None else platform
     starts = ("~/", "~\\") if platform == "win32" else ("~/",)
-    if (text == "~" or text.startswith(starts)) and not os.path.lexists(text):
-        return os.path.expanduser(text)
-    return text
+    return os.path.expanduser(text) if text == "~" or text.startswith(starts) else text
+
+
+def in_git_bash(*, platform: str | None = None) -> bool:
+    """Whether Git Bash (or another MSYS2 shell) on Windows started this program."""
+    return (sys.platform if platform is None else platform) == "win32" and bool(os.environ.get("MSYSTEM"))
+
+
+_CHANGED_PATH = re.compile(r"(?:\A|[=:;,])[A-Za-z]:[/\\]")
+
+
+def changed_by_git_bash(words: Sequence[str], *, platform: str | None = None) -> str | None:
+    """The first of the words for the pod in which Git Bash replaced a path: it hands `/workspace` to a Windows program
+    as `C:/Program Files/Git/workspace`, unless MSYS_NO_PATHCONV is set."""
+    if not in_git_bash(platform=platform) or os.environ.get("MSYS_NO_PATHCONV"):
+        return None
+    return next((word for word in words if _CHANGED_PATH.search(word)), None)
 
 
 def _local_arg(path: str, platform: str) -> str:
@@ -287,6 +325,8 @@ def scp_argv(scp: str, target: Target, local: Sequence[str], remote: Sequence[st
     argv += [*options, "-P", str(target.port), "--"]
     pod = [f"{target.handle}@{target.host}:{path}" for path in remote]
     locals_ = [_local_arg(path, platform) for path in local]
+    if platform == "win32" and not _on_posix_layer(scp):        # Windows' own scp reads `photo[1].png` as `photo1.png`
+        locals_ = [path.replace("[", "[[]") if os.path.lexists(path) else path for path in locals_]
     return argv + (locals_ + pod if upload else pod + locals_)
 
 
@@ -307,6 +347,8 @@ def _sftp_word(path: str, *, local: bool, platform: str) -> str:
     pod side is refused. A path that starts with `-` gets `./` so that it isn't read as an option."""
     if local and platform == "win32":
         path = path.replace("\\", "/")
+    if not local and (path == "~" or path.startswith("~/")):
+        path = path[2:].lstrip("/")         # sftp starts in the home folder and takes the `~` for a name
     if any(ch in path for ch in '"\\') or any(ord(ch) < 32 for ch in path):
         raise ValueError(f"{path!r} can't be passed to sftp; update OpenSSH to 9.0 or newer to copy it with scp")
     # The shell has already expanded local wildcards except on Windows, so a local `*` elsewhere is a real name.
@@ -321,14 +363,20 @@ def _sftp_word(path: str, *, local: bool, platform: str) -> str:
 def sftp_batch(local: Sequence[str], remote: Sequence[str], *, upload: bool, recursive: bool, progress: bool,
                platform: str | None = None) -> str:
     """The sftp commands for the copy: one `put` per local source, or one `get` per pod source. sftp stops at the
-    first command that fails."""
+    first command that fails. Several sources need a folder to go into: sftp would take the name of a missing one for
+    each file's, and the last file would replace the others."""
     platform = sys.platform if platform is None else platform
     flag = " -r" if recursive else ""
     lines = ["progress"] if progress else []     # -b turns the progress meter off; this turns it back on
     if upload:
         dest = _sftp_word(remote[0], local=False, platform=platform)
+        if len(local) > 1:
+            lines.append(f"cd {dest}")
+            dest = '"."'
         lines += [f"put{flag} {_sftp_word(src, local=True, platform=platform)} {dest}" for src in local]
     else:
+        if len(remote) > 1 and not os.path.isdir(local[0]):
+            raise ValueError(f"{local[0]} isn't a folder on this computer; several files need one")
         dest = _sftp_word(local[0], local=True, platform=platform)
         lines += [f"get{flag} {_sftp_word(src, local=False, platform=platform)} {dest}" for src in remote]
     return "\n".join(lines) + "\n"
@@ -367,20 +415,24 @@ def _windows_arg(arg: str, plain: re.Pattern[str] = _WINDOWS_PLAIN) -> str:
     twice, a curly one too), and Command Prompt then finds no such file instead of copying another one."""
     if plain.match(arg):
         return arg
+    arg = re.sub(r'(\\+)(?="|\Z)', r"\1\1", arg)            # a `\` counts double before a quote
     if re.search("[$`\u201c-\u201e]", arg):
         return "'" + re.sub("(['\u2018-\u201b])", r"\1\1", arg) + "'"
-    return _in_quotes(arg)
+    return '"' + arg.replace('"', '\\"') + '"'
 
 
 def shown(argv: Sequence[str], *, platform: str | None = None) -> str:
     """A command line as it would be typed in this computer's shell. On Windows it works in PowerShell and in Command
-    Prompt alike (which replaces the `%NAME%` of a variable even in quotes). PowerShell runs a program path in quotes
-    only after a `&`, which Command Prompt refuses, so only the folders that need quotes get them:
-    `C:\\"Program Files"\\Git\\usr\\bin\\scp.exe`."""
+    Prompt alike. PowerShell runs a program path in quotes only after a `&`, which Command Prompt refuses, so only the
+    folders that need quotes get them: `C:\\"Program Files"\\Git\\usr\\bin\\scp.exe`. Git Bash gets a line for a POSIX
+    shell. Two things can't be written for both: Command Prompt replaces the `%NAME%` of a variable even in quotes, and
+    PowerShell drops the quotes of a word without a space, so Git for Windows' scp then expands a `{a,b}` in it."""
     platform = sys.platform if platform is None else platform
+    program, *rest = argv
+    if in_git_bash(platform=platform):
+        return shlex.join([program.replace("\\", "/"), *rest])
     if platform != "win32":
         return shlex.join(argv)
-    program, *rest = argv
     folders = program.replace("/", "\\").split("\\")
     return " ".join(["\\".join(_windows_arg(folder, _WINDOWS_PLAIN_FOLDER) for folder in folders),
                      *map(_windows_arg, rest)])
@@ -391,7 +443,7 @@ def shown_with_input(argv: Sequence[str], text: str, *, platform: str | None = N
     shells, the lines follow the command as comments."""
     platform = sys.platform if platform is None else platform
     lines = text.rstrip("\n").split("\n")
-    if platform != "win32":
+    if platform != "win32" or in_git_bash(platform=platform):
         return f"printf '%s\\n' {shlex.join(lines)} | {shown(argv, platform=platform)}"
     return "\n".join([shown(argv, platform=platform), "# It then waits for these lines; type them:",
                       *(f"# {line}" for line in [*lines, "bye"])])
@@ -500,6 +552,15 @@ def _locked(path: Path) -> Iterator[None]:
         os.close(fd)
 
 
+def saved_host_keys(path: Path, target: Target) -> list[str]:
+    """The keys the file at `path` holds for the target's host; none when it can't be read."""
+    try:
+        words = [line.split() for line in path.read_text(encoding="utf-8").splitlines()]
+    except (OSError, ValueError):
+        return []
+    return [" ".join(line[1:3]) for line in words if line[:1] == [known_hosts_name(target)]]
+
+
 def write_known_hosts(path: Path, target: Target, keys: Sequence[str]) -> bool:
     """Puts exactly `keys` for the target's host into the known_hosts file at `path` (made with mode 0600, in a 0700
     folder when that is new). Returns whether the file changed. ValueError for a symbolic link: that file belongs to
@@ -548,41 +609,57 @@ def host_key_options(file_value: str) -> list[str]:
 
 @dataclass
 class HostKeyTrust:
-    """What trust_host_keys did: the ssh options to pass (empty: ssh decides as usual), the file value for an SSH
-    config, and a note for the user when the server's keys couldn't be used."""
+    """What trust_host_keys did: the ssh options to pass (empty: ssh decides as usual), the file with the keys as a
+    value for an SSH config and as a path, and a note for the user."""
 
     options: list[str] = field(default_factory=list)
     file_value: str | None = None
+    path: Path | None = None
     note: str | None = None
 
 
-def typed_options(trust: HostKeyTrust, *, platform: str | None = None) -> list[str]:
+def typed_options(trust: HostKeyTrust, home: Path, *, platform: str | None = None) -> list[str]:
     """The options of `trust` for a command line that someone pastes. PowerShell doesn't hand on quotes inside an
     argument, so on Windows a file value in quotes is written with `~` instead. No Windows shell expands it in the
     middle of a word; ssh does, to the user's home folder, which is where the file is unless HOME points elsewhere."""
     platform = sys.platform if platform is None else platform
-    if platform == "win32" and trust.file_value is not None and trust.file_value.startswith('"'):
-        return host_key_options(f"~/.ssh/{KNOWN_HOSTS_NAME}")
+    if (platform == "win32" and not in_git_bash(platform=platform) and (trust.file_value or "").startswith('"')
+            and trust.path.is_relative_to(home)):
+        return host_key_options(f"~/{trust.path.relative_to(home).as_posix()}")
     return trust.options
 
 
-def trust_host_keys(connection: SshConnection, target: Target, home: Path, *,
+def trust_host_keys(connection: SshConnection, target: Target, home: Path, own_folder: Path, *,
                     platform: str | None = None) -> HostKeyTrust:
     """Writes the server's host keys for the target into ~/.ssh/meshive_known_hosts and returns the ssh options that
-    trust only those. Nothing when the server reported no host keys."""
+    trust only those. Where that can't be written (a container with ~/.ssh mounted read-only), the file goes into
+    `own_folder`, the CLI's. While the server reports no keys, the ones saved for the host stay in use; without any,
+    ssh decides as usual."""
     keys = host_keys(connection)
+    problem = ""
+    for folder in (home / ".ssh", own_folder):
+        path = folder / KNOWN_HOSTS_NAME
+        value = ssh_file_value(path, platform=platform)
+        if value is None:
+            problem = problem or f"{path} can't be passed to ssh"
+            continue
+        saved = saved_host_keys(path, target)
+        if keys is not None:
+            try:
+                write_known_hosts(path, target, keys)
+            except (OSError, ValueError) as err:
+                reason = err.strerror if isinstance(err, OSError) and err.strerror else str(err)
+                problem = problem or f"Couldn't write {path} ({reason})"
+                continue
+        elif not saved:
+            continue
+        note = None
+        if keys is not None and saved and not set(saved) & set(keys):
+            note = "This machine has a new host key since your last connection. Meshive reports it, so it was saved."
+        return HostKeyTrust(host_key_options(value), value, path, note)
     if keys is None:
         return HostKeyTrust()
-    path = home / ".ssh" / KNOWN_HOSTS_NAME
-    value = ssh_file_value(path, platform=platform)
-    if value is None:
-        return HostKeyTrust(note=f"{path} can't be passed to ssh, so ssh asks whether to trust the host instead.")
-    try:
-        write_known_hosts(path, target, keys)
-    except (OSError, ValueError) as err:
-        reason = err.strerror if isinstance(err, OSError) and err.strerror else str(err)
-        return HostKeyTrust(note=f"Couldn't write {path} ({reason}), so ssh asks whether to trust the host instead.")
-    return HostKeyTrust(options=host_key_options(value), file_value=value)
+    return HostKeyTrust(note=f"{problem}, so ssh asks whether to trust the host instead.")
 
 
 # --- ~/.ssh/meshive_config -----------------------------------------------------------------------------------------

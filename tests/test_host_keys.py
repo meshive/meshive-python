@@ -1,6 +1,7 @@
 """The host keys of a pod's SSH server: the SDK field, ~/.ssh/meshive_known_hosts, and the ssh options `meshive ssh`,
 `meshive cp` and `meshive ssh-config` use so that nothing asks whether to trust the host."""
 import importlib
+import json
 import os
 import stat
 import subprocess
@@ -141,9 +142,22 @@ def test_copies_running_at_once_keep_every_hosts_lines(tmp_path):
     ("linux", "/home/${USER}/.ssh/meshive_known_hosts", None),
     ("linux", "/home/a\\b/.ssh/meshive_known_hosts", None),
     ("linux", "/home/a\nb/.ssh/meshive_known_hosts", None),
+    # ssh reads a lone ' as an open quote, and one before 8.7 ends the value at a =.
+    ("linux", "/home/o'neil/.ssh/meshive_known_hosts", None),
+    ("win32", "C:\\Users\\o'neil\\.ssh\\meshive_known_hosts", None),
+    ("linux", "/srv/team=ml/me/.ssh/meshive_known_hosts", None),
 ])
 def test_the_file_as_an_ssh_value(platform, path, value):
     assert ssh_cli.ssh_file_value(path, platform=platform) == value
+
+
+def test_a_pasted_command_has_no_quotes_inside_an_argument_on_windows():
+    plain = ssh_cli.HostKeyTrust(ssh_cli.host_key_options("C:/Users/me/k"), "C:/Users/me/k")
+    spaced = ssh_cli.HostKeyTrust(ssh_cli.host_key_options('"C:/Users/Jane Doe/k"'), '"C:/Users/Jane Doe/k"')
+    assert ssh_cli.typed_options(spaced, platform="win32")[1] == "UserKnownHostsFile=~/.ssh/meshive_known_hosts"
+    assert ssh_cli.typed_options(plain, platform="win32") == plain.options
+    assert ssh_cli.typed_options(spaced, platform="linux") == spaced.options         # a POSIX shell keeps them
+    assert ssh_cli.typed_options(ssh_cli.HostKeyTrust(), platform="win32") == []
 
 
 def _openssh(name):
@@ -174,6 +188,24 @@ def test_openssh_reads_the_options_as_one_file(tmp_path, folder):
         lines = dict(line.split(" ", 1) for line in result.stdout.lower().splitlines() if " " in line)
         assert lines["userknownhostsfile"].replace("\\", "/") == path.as_posix().lower(), ssh
         assert lines["stricthostkeychecking"] in ("true", "yes") and lines["checkhostip"] in ("no", "false"), ssh
+
+
+@pytest.mark.skipif(not _ssh_programs(), reason="needs an OpenSSH client")
+@pytest.mark.parametrize("folder", ["home", "Jane Doe", "홍 길동", "o'neil", "o'neil jr", "team=ml", "x #y", "100%"])
+def test_a_written_section_never_breaks_other_hosts(tmp_path, folder):
+    """One line ssh can't read makes it refuse the whole config file, for every host in it."""
+    home = tmp_path / folder
+    connection = type("C", (), {"host_keys": [ED25519, RSA]})()
+    trust = ssh_cli.trust_host_keys(connection, TARGET, home)
+    config = tmp_path / "config"
+    config.write_text(ssh_cli.render_section(TARGET, "meshive-57e06965", "ssh", trust.file_value)
+                      + "Host other\n    HostName other.example\n", encoding="utf-8")
+    for ssh in _ssh_programs():
+        for name, address in (("other", "other.example"), ("meshive-57e06965", HOST)):
+            result = subprocess.run([ssh, "-G", "-F", config.as_posix(), name], capture_output=True, text=True,
+                                    encoding="utf-8", timeout=30)
+            assert result.returncode == 0, (ssh, result.stderr)
+            assert f"hostname {address}" in result.stdout.lower().splitlines(), ssh
 
 
 # --- meshive ssh ---------------------------------------------------------------------------------------------------
@@ -245,6 +277,37 @@ def test_cp_dry_run_prints_a_command_that_works_as_printed(monkeypatch, capsys, 
     assert cli.main(["cp", "--dry-run", "data.tar", "train-1:/workspace/"]) == 0
     assert "StrictHostKeyChecking=yes" in capsys.readouterr().out and copied.argv is None
     assert _entries(home) == [f"{NAME} {ED25519}", f"{NAME} {RSA}"]
+
+
+_PRINT_ARGS = "import json, sys; print(json.dumps(sys.argv[1:]))"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="PowerShell and Command Prompt")
+@pytest.mark.parametrize("shell", ["powershell", "cmd"])
+@pytest.mark.parametrize("folder", ["jane", "Jane Doe", "홍 길동"])
+@pytest.mark.parametrize("program", [r"C:\Windows\System32\OpenSSH\scp.exe", r"C:\Program Files\Git\usr\bin\scp.exe"])
+def test_the_dry_run_command_works_when_pasted_into_either_windows_shell(monkeypatch, capsys, tmp_path, local_file, copied,
+                                                                          shell, folder, program):
+    """Pastes the printed line with a stand-in for scp on PATH that prints the arguments it gets."""
+    home = tmp_path / folder
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(ssh_cli, "find_program", lambda name, **kw: program)
+    _use(monkeypatch, _cp_api())
+    assert cli.main(["cp", "--dry-run", "data.tar", "train-1:/workspace/my results/"]) == 0
+    line = capsys.readouterr().out.strip()
+    assert "&" not in line and copied.argv is None
+    stand_in = tmp_path / "print_args.py"
+    stand_in.write_text(_PRINT_ARGS)
+    typed = line.replace(program, "scp") if " " not in program else line
+    assert typed.startswith("scp "), line
+    pasted = f'python {stand_in.name} {typed[len("scp "):]}'
+    command = (["powershell", "-NoProfile", "-NonInteractive", "-Command", pasted] if shell == "powershell"
+               else f'cmd /d /s /c "{pasted}"')     # a string: cmd reads the line as it is, without another round of quotes
+    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=60, cwd=tmp_path)
+    args = json.loads(result.stdout)
+    file = f"{home.as_posix()}/.ssh/meshive_known_hosts" if " " not in folder else "~/.ssh/meshive_known_hosts"
+    assert args == ["-o", f"UserKnownHostsFile={file}", "-o", "StrictHostKeyChecking=yes", "-o", "CheckHostIP=no",
+                    "-P", "2222", "--", "data.tar", f"{HANDLE}@{HOST}:/workspace/my results/"]
 
 
 def test_cp_without_host_keys_is_as_before(monkeypatch, home, local_file, copied):

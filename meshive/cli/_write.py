@@ -600,6 +600,11 @@ def _key_access_problem(connection: SshConnection) -> str | None:
     return None
 
 
+# Printed under a one-time command and password. On a machine this computer hasn't connected to, ssh asks about the host
+# before it asks for the password.
+_PASSWORD_HINT = ("One-time password — run the command, answer yes if ssh asks whether to trust the host, then paste the "
+                  "password.")
+
 # A pod in these states has no running container: neither the key nor a password can log in, so `meshive ssh` says
 # what has to happen first instead of issuing a password.
 _NO_LOGIN = {
@@ -676,7 +681,7 @@ def cmd_ssh(client: Meshive, args: argparse.Namespace, output: str, color: bool)
     def show() -> None:
         _kv([("command", access.command), ("password", access.password),
              ("expires", fmt.relative_time(access.expires_at) if access.expires_at else "-")])
-        print(fmt.paint("One-time password — run the command and paste it when asked.", "dim", color))
+        print(fmt.paint(_PASSWORD_HINT, "dim", color))
 
     _emit(output, access.raw, [access.command], show)
     return 0
@@ -911,11 +916,12 @@ def cmd_cp(client: Meshive, args: argparse.Namespace, output: str, color: bool) 
     trust = ssh_cli.trust_host_keys(connection, target, Path.home())
     if trust.note:
         print(fmt.clean(f"Note: {trust.note}"), file=sys.stderr)
+    options = ssh_cli.typed_options(trust) if args.dry_run else trust.options
     if sftp is not None:
-        argv = ssh_cli.sftp_argv(sftp, target, trust.options)
+        argv = ssh_cli.sftp_argv(sftp, target, options)
     else:
         argv = ssh_cli.scp_argv(scp, target, local, remote, upload=upload, recursive=args.recursive, method=method,
-                                options=trust.options)
+                                options=options)
     if args.dry_run:
         print(ssh_cli.shown(argv))
         if batch is not None:
@@ -1533,7 +1539,7 @@ def cmd_storage_connect(client: Meshive, args: argparse.Namespace, output: str, 
                       ("expires", fmt.relative_time(access.expires_at) if access.expires_at else "-")]
         _kv(pairs)
         if access:
-            print(fmt.paint("One-time password — run the command and paste it when asked.", "dim", color))
+            print(fmt.paint(_PASSWORD_HINT, "dim", color))
         else:
             print(fmt.paint(f"Not ready yet. Run `meshive storage-connect {args.workspace} {args.storage_name}` "
                             "again for the SSH command.", "dim", color))

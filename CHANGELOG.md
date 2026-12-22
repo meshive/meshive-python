@@ -20,7 +20,7 @@ pip install -U meshive
   computer. The pod side is `POD:PATH`, or `WORKSPACE/POD:PATH` outside your Personal space:
   `meshive cp ./data.tar research/train-1:/workspace/`, `meshive cp -r research/train-1:/workspace/out ./`.
   - It reads the pod's address the way `meshive ssh` does, and exits with scp's exit code. `--dry-run` prints the
-    command instead of running it.
+    command instead of running it, on Windows one that you can paste into PowerShell or Command Prompt.
   - scp older than OpenSSH 9.0 runs an `scp` program inside the pod, which many images don't have. From 8.7 to 8.9
     it gets `-s` (the SFTP protocol); before 8.7 (Windows 10 ships 8.1) `sftp` copies instead.
   - It says what to do when it can't copy: no SSH key on the account (`meshive ssh-key add`), a machine not ready
@@ -46,6 +46,11 @@ pip install -U meshive
   - The filters narrow the list only. To place a GPU pod by CUDA, pass `min_cuda` to `create_pod` /
     `estimate_pod` (CLI: `pod-create --min-cuda`): the pod then goes only to machines whose GPU driver supports
     that CUDA version or later, and an edit keeps it.
+
+### Changed
+
+- **The line under a one-time password** (`meshive ssh`, `meshive storage-connect`) now says that ssh may ask whether to
+  trust the host before it asks for the password.
 
 ### Fixed
 

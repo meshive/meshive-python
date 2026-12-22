@@ -155,6 +155,9 @@ def test_shown():
     argv = ["scp", "-P", "2222", "--", "my file", f"{HANDLE}@{HOST}:/workspace/"]
     assert ssh_cli.shown(argv, platform="linux") == f"scp -P 2222 -- 'my file' {HANDLE}@{HOST}:/workspace/"
     assert ssh_cli.shown(argv, platform="win32") == f'scp -P 2222 -- "my file" {HANDLE}@{HOST}:/workspace/'
+    for program, typed in ((r"C:\Windows\System32\OpenSSH\scp.exe", r"C:\Windows\System32\OpenSSH\scp.exe"),
+                           (r"C:\Program Files\Git\usr\bin\scp.exe", "scp")):     # PowerShell can't run a quoted path
+        assert ssh_cli.shown([program, "-P", "2222"], platform="win32") == f"{typed} -P 2222"
 
 
 # --- The command ---------------------------------------------------------------------------------------------------

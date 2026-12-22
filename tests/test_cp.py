@@ -17,6 +17,12 @@ TARGET = ssh_cli.Target(host=HOST, port=2222, handle=HANDLE, alias="meshive-57e0
 PERSONAL = {"namespaceName": "aaaaaaaaaaaaaaaa", "workspaceName": "Personal", "isPersonal": True}
 
 
+@pytest.fixture(autouse=True)
+def not_in_git_bash(monkeypatch):
+    """The tests may be started from Git Bash, which changes what is printed."""
+    monkeypatch.delenv("MSYSTEM", raising=False)
+
+
 @pytest.fixture
 def copied(monkeypatch):
     """Records what would run instead of running it. OpenSSH is found at /usr/bin and reports `version`."""
@@ -139,12 +145,31 @@ def test_sftp_argv_keeps_the_host_key_question():
                                                  f"{HANDLE}@{HOST}"]
 
 
-def test_sftp_batch():
+def test_sftp_batch(monkeypatch):
     assert ssh_cli.sftp_batch(["data.tar", "-odd", "a*b"], ["/workspace/"], upload=True, recursive=False,
                               progress=True, platform="linux") \
-        == 'progress\nput "data.tar" "/workspace/"\nput "./-odd" "/workspace/"\nput "a*b" "/workspace/"\n'
+        == 'progress\ncd "/workspace/"\nput "data.tar" "."\nput "./-odd" "."\nput "a*b" "."\n'
+    monkeypatch.setattr("os.path.isdir", lambda path: True)
     assert ssh_cli.sftp_batch([r"C:\Users\me\out"], ["/a", ""], upload=False, recursive=True, progress=False,
                               platform="win32") == 'get -r "/a" "C:/Users/me/out"\nget -r "." "C:/Users/me/out"\n'
+
+
+def test_sftp_copies_several_sources_only_into_a_folder(tmp_path):
+    """Each `put` would take the name of a missing folder for the file's, so only the last file would be left."""
+    assert ssh_cli.sftp_batch(["a.txt", "runs"], ["/workspace/new"], upload=True, recursive=True, progress=False,
+                              platform="linux") == 'cd "/workspace/new"\nput -r "a.txt" "."\nput -r "runs" "."\n'
+    into = dict(upload=False, recursive=False, progress=False)
+    assert ssh_cli.sftp_batch([str(tmp_path)], ["/a", "/b"], **into).count("get ") == 2
+    with pytest.raises(ValueError, match="isn't a folder"):
+        ssh_cli.sftp_batch([str(tmp_path / "typo")], ["/a", "/b"], **into)
+    assert ssh_cli.sftp_batch([str(tmp_path / "one")], ["/a"], **into).count("get ") == 1
+
+
+def test_sftp_reads_the_pods_home_folder():
+    """sftp starts in the home folder and takes a `~` for a name; scp understands it."""
+    into = dict(upload=True, recursive=False, progress=False, platform="linux")
+    assert ssh_cli.sftp_batch(["a"], ["~/out/"], **into) == 'put "a" "out/"\n'
+    assert ssh_cli.sftp_batch(["a"], ["~"], **into) == ssh_cli.sftp_batch(["a"], ["~/"], **into) == 'put "a" "."\n'
 
 
 @pytest.mark.parametrize("path", ['a"b', "a\nb", "a\\b"])
@@ -282,6 +307,7 @@ def test_no_scp(monkeypatch, capsys, copied, local_file):
 @pytest.mark.parametrize("argv, says", [
     (["cp", "missing.bin", "ws/p-0:/workspace/"], "no such file"),
     (["cp", "dataset", "ws/p-0:/workspace/"], "Add -r"),
+    (["cp", "photo[12].png", "ws/p-0:/workspace/"], "no such file"),
 ])
 def test_local_sources_are_checked_before_the_server(monkeypatch, capsys, copied, local_file, argv, says):
     api = Api()
@@ -294,6 +320,7 @@ def test_local_sources_are_checked_before_the_server(monkeypatch, capsys, copied
     (["cp", "data.tar"], "a source and a destination"),
     (["cp", "data.tar", "copy.tar"], "one side must be a pod"),
     (["cp", "ws/p-0:/a", "ws/p-1:/b"], "from one pod to another"),
+    (["cp", "backup-10:30.log", "ws/p-1:/b"], "written ./name"),
     (["cp", "ws/p-0:/a", "ws/p-1:/b", "."], "the same pod"),
     (["cp", "ws/:/a", "."], "POD:PATH"),
 ])
@@ -315,22 +342,92 @@ def test_run_with_input_hands_over_the_commands(tmp_path):
 
 
 GIT_PRINTF = r"C:\Program Files\Git\usr\bin\printf.exe"
+needs_git = pytest.mark.skipif(not os.path.isfile(GIT_PRINTF), reason="needs Git for Windows")
 
 
-@pytest.mark.skipif(not os.path.isfile(GIT_PRINTF), reason="needs Git for Windows")
+@needs_git
 def test_git_for_windows_programs_get_the_words_as_typed(tmp_path, monkeypatch, capfd):
-    """Its ssh and scp expand words without quotes themselves, with the names on this computer. Its printf reads its
-    command line the same way and shows what arrives."""
+    """Its ssh and scp expand words themselves, with what is on this computer. Its printf reads its command line the same
+    way and shows what arrives."""
     monkeypatch.chdir(tmp_path)
-    for name in ("one.log", "two.log", "a1.csv", "a2.csv", "photo1.png"):
+    for name in ("one.log", "two.log", "a1.csv", "a2.csv", "photo1.png", "logs/1.csv", "logs/2.csv", "my data/1.csv"):
+        (tmp_path / name).parent.mkdir(exist_ok=True)
         (tmp_path / name).write_text("")
-    words = ["it's.txt", "a{1,2}.csv", "*.log", "~", f"{HANDLE}@{HOST}:/w/*.log", "photo[1].png", "(x)", "my file",
-             'say "hi"', "C:\\x y\\z", r"\\server\share\x", "한글.txt", "a=b", "plain"]
-    assert ssh_cli.run([GIT_PRINTF, "%s\\n", *words]) == 0
-    assert capfd.readouterr().out.splitlines() == words
+    (tmp_path / "list").write_text("text of a local file")
+
+    def arrives(*words, sources=()):
+        assert ssh_cli.run([GIT_PRINTF, "%s\\0", *words], sources=sources) == 0
+        return capfd.readouterr().out.split("\0")[:-1]
+
+    words = ["it's.txt", "a{1,2}.csv", "*.log", "~", "@list", f"{HANDLE}@{HOST}:/w/*.log", "photo[1].png", "(x)", "my file",
+             'say "hi"', '{"re": "\\\\d+"}', "a\\\\b c", "pwd\nls", "C:\\x y\\z", "my dir\\", r"\\server\share\photo(1).png",
+             "한글.txt", "a=b", "-p", "", "plain"]
+    assert arrives(*words) == words
     # A wildcard in a source to copy is for the program: Windows' shells don't expand it.
-    assert ssh_cli.run([GIT_PRINTF, "%s\\n", "*.log", "a{1,2}.csv"], sources=["*.log", "a{1,2}.csv"]) == 0
-    assert capfd.readouterr().out.splitlines() == ["one.log", "two.log", "a{1,2}.csv"]
+    sources = ["*.log", r"logs\*.csv", "my data/?.csv", "a{1,2}.csv"]
+    assert arrives(*sources, sources=sources) == ["one.log", "two.log", "logs/1.csv", "logs/2.csv", "my data/1.csv",
+                                                  "a{1,2}.csv"]
+
+
+@needs_git
+def test_a_word_that_git_for_windows_programs_would_cut_is_refused():
+    with pytest.raises(ValueError, match="bash -s"):
+        ssh_cli.run([GIT_PRINTF, "x" * 9000])
+
+
+def test_a_long_command_is_handed_over_in_short_words():
+    """Git for Windows' ssh cuts a word after 8,186 characters. ssh puts the words together with spaces again."""
+    script = "echo  one two;" * 700
+    argv = ssh_cli.ssh_argv("ssh", TARGET, ["sh", "-c", script])
+    command = argv[argv.index("--") + 1:]
+    assert " ".join(command) == f"sh -c {script}" and max(map(len, command)) < 100
+    assert ssh_cli.ssh_argv("ssh", TARGET, ["echo a  b"])[-1] == "echo a  b"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows command lines")
+def test_other_windows_programs_get_a_command_line_as_python_writes_it():
+    argv = [sys.executable, "-c", "x y", "*.log", "@list", 'say "hi"', "my dir\\"]
+    assert ssh_cli._command_line(argv, ["*.log"]) == subprocess.list2cmdline(argv)
+    with pytest.raises(ValueError, match="bash -s"):
+        ssh_cli._command_line([sys.executable, "x " * 17000])
+
+
+def test_windows_own_scp_gets_brackets_as_a_name(tmp_path, monkeypatch):
+    """It reads local names as patterns: `photo[1].png` would be `photo1.png`."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "photo[1].png").write_text("")
+    argv = lambda scp, platform: ssh_cli.scp_argv(scp, TARGET, ["photo[1].png", "new[1].png"], ["/w/"], upload=True,
+                                                  recursive=False, method="scp", platform=platform)[-3:-1]
+    assert argv(r"C:\Windows\System32\OpenSSH\scp.exe", "win32") == ["photo[[]1].png", "new[1].png"]
+    assert argv("/usr/bin/scp", "linux") == ["photo[1].png", "new[1].png"]
+    (tmp_path / "msys-2.0.dll").write_text("")
+    assert argv(str(tmp_path / "scp.exe"), "win32") == ["photo[1].png", "new[1].png"]
+
+
+@pytest.mark.parametrize("words, changed", [
+    (["ls", "C:/Program Files/Git/workspace"], True), (["x", "--out=C:/Program Files/Git/w"], True),
+    (["ls", "/workspace"], False), (["curl", "http://localhost:8000/"], False), (["echo", "a:b"], False),
+])
+def test_a_path_that_git_bash_changed_is_not_run(monkeypatch, words, changed):
+    monkeypatch.setenv("MSYSTEM", "MINGW64")
+    monkeypatch.delenv("MSYS_NO_PATHCONV", raising=False)
+    assert bool(ssh_cli.changed_by_git_bash(words, platform="win32")) is changed
+    assert ssh_cli.changed_by_git_bash(words, platform="linux") is None
+    monkeypatch.setenv("MSYS_NO_PATHCONV", "1")
+    assert ssh_cli.changed_by_git_bash(words, platform="win32") is None
+
+
+def test_cp_and_ssh_say_what_git_bash_did(monkeypatch, capsys, copied, local_file):
+    monkeypatch.setattr(ssh_cli, "in_git_bash", lambda **kw: True)
+    api = Api()
+    _use(monkeypatch, api)
+    for argv in (["cp", "data.tar", "ws\\p-0;C:\\Program Files\\Git\\workspace\\"],
+                 ["ssh", "ws", "p-0", "--", "ls", "C:/Program Files/Git/workspace"],
+                 ["pod-exec", "ws", "p-0", "--", "ls", "C:/Program Files/Git/workspace"]):
+        assert cli.main(argv) == 2
+        assert "MSYS_NO_PATHCONV=1" in capsys.readouterr().err
+    assert api.requests == [] and copied.argv is None
+    assert cli.main(["cp", str(local_file / "data.tar"), "ws/p-0:/workspace/"]) == 0      # a local C:\\ path is fine
 
 
 def test_cp_says_which_words_are_local_sources(monkeypatch, copied, local_file):
@@ -359,8 +456,9 @@ def test_a_home_folder_path_that_the_shell_left_is_expanded(monkeypatch, copied,
 def test_a_name_that_starts_with_a_tilde_is_a_name(monkeypatch, capsys, copied, local_file):
     (local_file / "~draft.txt").write_text("x")
     _use(monkeypatch, Api())
-    assert cli.main(["cp", "~draft.txt", "ws/p-0:/workspace/"]) == 0
-    assert copied.argv[-2] == "~draft.txt"
+    for name in ("~draft.txt", "./~draft.txt"):
+        assert cli.main(["cp", name, "ws/p-0:/workspace/"]) == 0
+        assert copied.argv[-2] == name
     assert cli.main(["cp", "~missing.txt", "ws/p-0:/workspace/"]) == 1
     assert "~missing.txt: no such file" in capsys.readouterr().err
 

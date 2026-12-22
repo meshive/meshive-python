@@ -33,8 +33,9 @@ pip install -U meshive
     those: `UserKnownHostsFile=~/.ssh/meshive_known_hosts`, `StrictHostKeyChecking=yes`, `CheckHostIP=no`. A script
     or an agent without a terminal no longer fails with `Host key verification failed` on a machine it hasn't
     reached before, and nothing waits for a `yes`.
-  - `~/.ssh/known_hosts` isn't read or changed for these hosts. With a server that reports no host keys, ssh asks as
-    before.
+  - `~/.ssh/known_hosts` isn't read or changed for these hosts. Where `~/.ssh` can't be written (a container with only
+    the key mounted there), the file goes into `~/.meshive`. While the server reports no host keys, the saved ones stay
+    in use; without any, ssh asks as before. When a machine has a new host key, the CLI says so once.
 - **Machine details and filters on the GPU and CPU lists.**
   - `GpuAvailability.machines` and `CpuLine.machines` list each machine behind a row (`RentableMachine`): what one pod
     can get on it, the host's region, the highest CUDA version its GPU driver supports, uptime and measured download
@@ -55,9 +56,14 @@ pip install -U meshive
 
 ### Fixed
 
-- **On Windows, a command for the pod reaches it as you typed it.** With Git for Windows' ssh first on `PATH`,
-  `meshive ssh <workspace> <pod> -- ls "*.log"` looked for names in the folder on your computer: those programs expand
-  `*`, `~` and `{a,b}` themselves.
+- **On Windows, a command for the pod reaches it as you typed it.** Git for Windows' ssh, when it is the first on
+  `PATH`, expands `*`, `~`, `{a,b}` and `@file` in the words it gets: `meshive ssh <workspace> <pod> -- ls "*.log"`
+  looked for names in the folder on your computer, and `-- curl -d @body.json ...` sent the text of a local file as part
+  of the command. It also cut a word after 8,186 characters, so the end of a long script was missing.
+- **Git Bash's changed paths are caught.** Git Bash turns a word such as `/workspace` into a Windows path before the CLI
+  gets it. `meshive ssh`, `meshive cp` and `meshive pod-exec` now say so and name the way out (`MSYS_NO_PATHCONV=1`)
+  instead of failing on a path you didn't type.
+- **`meshive ssh-config` says what it couldn't write** instead of printing a traceback.
 - **`meshive asset-storage` and `meshive storage-create` print the full price per GiB-month.** The price was rounded
   to 2 decimals, so $0.015 was printed as $0.02. It now has up to 4 decimals, like the console.
 

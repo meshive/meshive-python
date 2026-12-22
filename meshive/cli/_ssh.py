@@ -654,12 +654,18 @@ def trust_host_keys(connection: SshConnection, target: Target, home: Path, own_f
         elif not saved:
             continue
         note = None
-        if keys is not None and saved and not set(saved) & set(keys):
+        if keys is None:
+            note = ("Meshive can't tell this machine's host keys right now, so the ones saved from an earlier connection "
+                    "are used.")
+        elif saved and not set(saved) & set(keys):
             note = "This machine has a new host key since your last connection. Meshive reports it, so it was saved."
         return HostKeyTrust(host_key_options(value), value, path, note)
-    if keys is None:
-        return HostKeyTrust()
-    return HostKeyTrust(note=f"{problem}, so ssh asks whether to trust the host instead.")
+    if keys is not None:
+        return HostKeyTrust(note=f"{problem}, so ssh asks whether to trust the host instead.")
+    if "hostKeys" in connection.raw:            # an older server doesn't know the field: ssh asks as it always did
+        return HostKeyTrust(note="Meshive can't tell this machine's host keys right now, so ssh asks whether to trust "
+                                 "it. Try again in a few minutes.")
+    return HostKeyTrust()
 
 
 # --- ~/.ssh/meshive_config -----------------------------------------------------------------------------------------

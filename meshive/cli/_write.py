@@ -46,8 +46,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shlex
+import stat
 import sys
 import time
 import warnings
@@ -663,6 +665,14 @@ def _ssh_with_key(client: Meshive, args: argparse.Namespace) -> tuple[int | None
     return ssh_cli.run(ssh_cli.ssh_argv(ssh, target, args.cmd, trust.options)), None
 
 
+def _stdin_is_a_file() -> bool:
+    """`< file`, as opposed to a terminal, a pipe or /dev/null, which programs often leave there."""
+    try:
+        return stat.S_ISREG(os.fstat(sys.stdin.fileno()).st_mode)
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 def cmd_ssh(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
     """With a command, or on a terminal with table output: connects with the account's SSH key when the pod is ready
     for it, and exits with ssh's exit code. Otherwise (and with --password) prints the connect command and a one-time
@@ -672,6 +682,10 @@ def cmd_ssh(client: Meshive, args: argparse.Namespace, output: str, color: bool)
         print("Error: a command needs an SSH key; --password only prints a one-time password.", file=sys.stderr)
         return 2
     _refuse_changed_paths(args.cmd)
+    if not args.cmd and not args.password and output == "table" and _stdin_is_a_file():
+        raise ValueError("a script on standard input needs a command that reads it: `meshive ssh "
+                         f"{shlex.quote(args.workspace)} {shlex.quote(args.pod_name)} -- bash -s < script.sh`. Nothing "
+                         "was run.")
     reason = _no_login_reason(client, args)
     if reason:
         print(fmt.clean(f"Error: {reason}"), file=sys.stderr)
@@ -826,7 +840,7 @@ def cmd_ssh_config(client: Meshive, args: argparse.Namespace, output: str, color
                   "top yourself.")
         print(fmt.paint(f"Connect with `ssh {alias}`; in VS Code, Remote-SSH: Connect to Host… {alias}-vscode. Run "
                         "this again if the pod moves to another machine.", "dim", color))
-        problem = _key_access_problem(connection)
+        problem = _no_login_reason(client, args) or _key_access_problem(connection)
         if problem:
             print(fmt.clean(f"Note: {problem}"))
         elif connection.tools is False:
@@ -947,7 +961,8 @@ def cmd_cp(client: Meshive, args: argparse.Namespace, output: str, color: bool) 
         print(ssh_cli.shown(argv) if batch is None else ssh_cli.shown_with_input(argv, batch))
         return 0
     if sys.stderr.isatty():
-        note = " with sftp (this computer's scp is older than OpenSSH 8.7)" if method == "sftp" else ""
+        links = "; links inside folders are skipped" if args.recursive else ""
+        note = f" with sftp (this computer's scp is older than OpenSSH 8.7{links})" if method == "sftp" else ""
         print(fmt.clean(f"Copying as {target.handle}@{target.host} with your SSH key{note}."), file=sys.stderr)
     if batch is not None:
         return ssh_cli.run_with_input(argv, batch)

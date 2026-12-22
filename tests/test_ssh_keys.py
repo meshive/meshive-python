@@ -509,7 +509,7 @@ def test_ssh_config_in_a_new_home(monkeypatch, capsys, home, posix_proxy):
         assert _mode(home / ".ssh") == 0o700
         assert _mode(home / ".ssh" / "meshive_config") == 0o600 and _mode(home / ".ssh" / "config") == 0o600
     assert "meshive-57e06965-vscode" in capsys.readouterr().out
-    assert api.paths() == [("GET", ACCESS_PATH)]
+    assert api.paths() == [("GET", ACCESS_PATH), STATUS]
     assert sorted(p.name for p in (home / ".ssh").iterdir()) == ["config", "meshive_config"]   # no temp files left
 
 
@@ -777,3 +777,33 @@ def test_run_hands_over_argv_and_exit_code(tmp_path, platform):
     result = subprocess.run([sys.executable, "-c", code, root, platform, *argv], timeout=60)
     assert result.returncode == 7
     assert record.read_text().splitlines() == argv[1:]
+
+
+def test_a_script_on_standard_input_is_not_dropped_silently(monkeypatch, capsys, ran, tmp_path):
+    """`meshive ssh ws pod < script.sh` printed a one-time password, ran nothing and reported success."""
+    script = tmp_path / "script.sh"
+    script.write_text("echo hi")
+    api = Api()
+    _use(monkeypatch, api)
+    with open(script) as file:
+        monkeypatch.setattr("sys.stdin", file)
+        assert cli.main(["ssh", "ws", "p-0"]) == 2
+        assert "meshive ssh ws p-0 -- bash -s < script.sh" in capsys.readouterr().err
+        assert ran.argv is None and not [path for path in api.paths() if path[1].endswith("/ssh")]
+        assert cli.main(["ssh", "ws", "p-0", "--", "bash", "-s"]) == 0
+        assert ran.argv[-3:] == ["--", "bash", "-s"]
+        assert cli.main(["ssh", "--password", "ws", "p-0"]) == 0        # asked for: prints it as before
+
+
+@pytest.mark.parametrize("words", [["d.pub", "--name", "laptop", "-y"], ["--name", "laptop", "-y", "d.pub"],
+                                   ["-y", "d.pub", "--name", "laptop"]])
+def test_ssh_key_add_takes_its_options_before_or_after_the_file(words):
+    """argparse before Python 3.14 refuses an optional word that comes after an option."""
+    args = cli._parse(["ssh-key", "add", *words])
+    assert (args.action, args.target, args.name, args.yes) == ("add", "d.pub", "laptop", True)
+
+
+def test_ssh_key_still_refuses_words_it_doesnt_know():
+    for words in (["add", "a.pub", "b.pub"], ["add", "--nmae", "x"], ["list", "-x"]):
+        with pytest.raises(SystemExit):
+            cli._parse(["ssh-key", *words])

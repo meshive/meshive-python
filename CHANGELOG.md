@@ -47,6 +47,11 @@ pip install -U meshive
     `estimate_pod` (CLI: `pod-create --min-cuda`): the pod then goes only to machines whose GPU driver supports
     that CUDA version or later, and an edit keeps it.
 
+### Fixed
+
+- **`meshive asset-storage` and `meshive storage-create` print the full price per GiB-month.** The price was rounded
+  to 2 decimals, so $0.015 was printed as $0.02. It now has up to 4 decimals, like the console.
+
 ## v1.17.0
 
 ### Added

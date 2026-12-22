@@ -1378,7 +1378,7 @@ def _print_storage_estimate(est: StorageEstimate, color: bool) -> None:
     size = _flexible_size_cell(est.size_gb, est.flexible_max_size_gb) if flexible else f"{est.size_gb} GiB"
     _kv([("estimate", fmt.paint(f"{fmt.money_hourly(est.price_per_hour)}/hr" + (" to start" if flexible else ""),
                                 "green", color)),
-         ("per GiB·month", fmt.money(est.price_per_gb_month)), ("size", size),
+         ("per GiB·month", fmt.money_per_gib(est.price_per_gb_month)), ("size", size),
          ("type", f"{est.storage_type} / {est.disk_type}"), ("node space", f"{est.max_size_gb} GiB")])
     print(fmt.paint(est.note, "dim", color))
 

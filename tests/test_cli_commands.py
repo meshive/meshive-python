@@ -1391,7 +1391,7 @@ def test_asset_storage_output_and_name(capsys):
     assert cli.main(["asset-storage", "ns"]) == 0
     out = capsys.readouterr().out
     assert "managed:       2.00 GiB" in out
-    assert "$0.02 per GiB-month" in out and "$0.03" in out   # asset storage is billed per GiB
+    assert "$0.015 per GiB-month" in out and "$0.03" in out   # asset storage is billed per GiB
     assert "grace (uploads block in" in out
     assert "billing credit: none (pods and tasks cannot start)" in out
     assert "paid balance:" not in out

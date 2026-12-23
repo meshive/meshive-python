@@ -12,17 +12,10 @@ Upgrade with:
 pip install -U meshive
 ```
 
-## v1.17.0
+## v1.18.0
 
 ### Added
 
-- **Which app asks for which sign-in value.** A pod with several apps (ComfyUI with Jupyter and VS Code, for example)
-  often needs its password for only some of them.
-  - `ConnectCredential.used_by_ports` lists the ports whose app asks for that value. None means unknown, `[]` that no
-    app does.
-  - `meshive pod` adds a USED BY column to the credentials when the template says so.
-  - `TemplateEnv.used_by_ports`, and `"used_by_ports": [8888]` in an `envs` item of `create_template` and
-    `update_template`, set it for your own templates. Leaving it out of an update keeps what is stored; None clears it.
 - **Machine details and filters on the GPU and CPU lists.**
   - `GpuAvailability.machines` and `CpuLine.machines` list each machine behind a row (`RentableMachine`): what one pod
     can get on it, the host's region, the highest CUDA version its GPU driver supports, uptime and measured download
@@ -34,6 +27,18 @@ pip install -U meshive
   - The filters narrow the list only. To place a GPU pod by CUDA, pass `min_cuda` to `create_pod` /
     `estimate_pod` (CLI: `pod-create --min-cuda`): the pod then goes only to machines whose GPU driver supports
     that CUDA version or later, and an edit keeps it.
+
+## v1.17.0
+
+### Added
+
+- **Which app asks for which sign-in value.** A pod with several apps (ComfyUI with Jupyter and VS Code, for example)
+  often needs its password for only some of them.
+  - `ConnectCredential.used_by_ports` lists the ports whose app asks for that value. None means unknown, `[]` that no
+    app does.
+  - `meshive pod` adds a USED BY column to the credentials when the template says so.
+  - `TemplateEnv.used_by_ports`, and `"used_by_ports": [8888]` in an `envs` item of `create_template` and
+    `update_template`, set it for your own templates. Leaving it out of an update keeps what is stored; None clears it.
 
 ### Changed
 

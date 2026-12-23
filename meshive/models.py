@@ -671,7 +671,14 @@ class SshConnection:
     `host` can change when the pod moves to another machine, so read it again instead of keeping it. `handle` is None
     for a pod that can't take keys; then the command and blocks are None too. The command and the two config blocks
     are the strings the console shows; a program that writes them into an SSH config should build its own from
-    `host`, `port`, `handle` and `alias` after checking them."""
+    `host`, `port`, `handle` and `alias` after checking them.
+
+    `host_keys` are the public host keys of the SSH server at `host`:`port`, each `"<type> <base64>"` as in a
+    known_hosts line. Trusting exactly these (`[host]:port <key>` in a known_hosts file, with
+    `StrictHostKeyChecking yes`) connects without the "authenticity of host can't be established" question, and the
+    first connection is checked too. None when the server doesn't know them yet, or is older; then ssh asks as usual,
+    and a program without a terminal, which can't answer, should try again a few minutes later.
+    `meshive ssh`, `meshive cp` and `meshive ssh-config` do this in ~/.ssh/meshive_known_hosts."""
 
     host: str
     port: int
@@ -683,17 +690,20 @@ class SshConnection:
     ssh_command: str | None = None
     config_block: str | None = None
     inner_config_block: str | None = None
+    host_keys: list[str] | None = None   # e.g. ["ssh-ed25519 AAAAC3Nza..."]; None if not reported
     raw: dict = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_dict(cls, d: dict) -> "SshConnection":
         key_access = d.get("keyAccess")
+        host_keys = d.get("hostKeys")
         return cls(host=str(d.get("host") or ""), port=_as_int(d.get("port")), handle=_optional_str(d.get("handle")),
                    alias=str(d.get("alias") or ""),
                    key_access=SshKeyAccess.from_dict(key_access) if isinstance(key_access, dict) else None,
                    tools=_optional_bool(d.get("tools")), ssh_command=_optional_str(d.get("sshCommand")),
                    config_block=_optional_str(d.get("configBlock")),
-                   inner_config_block=_optional_str(d.get("innerConfigBlock")), raw=d)
+                   inner_config_block=_optional_str(d.get("innerConfigBlock")),
+                   host_keys=([str(key) for key in host_keys] if isinstance(host_keys, list) else None), raw=d)
 
 
 @dataclass
@@ -1774,11 +1784,43 @@ class MachineMetrics:
 
 
 @dataclass
+class RentableMachine:
+    """One machine behind a GPU tier or CPU line (a `combinations` item): what one pod can get on it, and the host's
+    region, CUDA, uptime and measured internet speed — the values `list_gpus` / `list_cpus` filter on.
+
+    The filters narrow the list only; create_pod(min_cuda=...) places a GPU pod only on machines with that CUDA or later.
+    """
+
+    max_gpus: int                  # 0 on a CPU line
+    max_vcpus: int
+    max_ram: int                   # MiB
+    region: str | None             # ISO 3166-1 alpha-2 country code of the host
+    cuda: str | None               # highest CUDA version the host's GPU driver supports (None on a CPU line or unknown)
+    uptime_percent: float | None
+    download_mbps: int | None      # measured on the host's public network interface
+    upload_mbps: int | None
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "RentableMachine":
+        uptime = d.get("uptimePercent")
+        return cls(
+            max_gpus=_as_int(d.get("maxGpu")),
+            max_vcpus=_as_int(d.get("maxCpu")),
+            max_ram=_as_int(d.get("maxRam")),
+            region=d.get("region") or None,
+            cuda=d.get("cuda") or None,
+            uptime_percent=None if uptime is None else _as_float(uptime),
+            download_mbps=_optional_int_or_none(d.get("downloadMbps")),
+            upload_mbps=_optional_int_or_none(d.get("uploadMbps")),
+        )
+
+
+@dataclass
 class GpuAvailability:
     """GET /v1/sdk/gpus item — a (model, VRAM) GPU tier that can be rented now.
 
-    combinations (max allocatable per machine) is summarized as available_gpus / max_gpus_per_pod;
-    the original is in `.raw["combinations"]`.
+    combinations (max allocatable per machine) is summarized as available_gpus / max_gpus_per_pod and listed in
+    `machines`; the original is in `.raw["combinations"]`.
     """
 
     gpu_model: str
@@ -1790,6 +1832,7 @@ class GpuAvailability:
     available_gpus: int        # total across all machines
     max_gpus_per_pod: int      # max number one pod can get on a single machine
     machine_count: int
+    machines: list[RentableMachine] = field(default_factory=list)
     raw: dict = field(default_factory=dict, repr=False)
 
     @classmethod
@@ -1806,6 +1849,7 @@ class GpuAvailability:
             available_gpus=sum(per_machine),
             max_gpus_per_pod=max(per_machine, default=0),
             machine_count=len(combos),
+            machines=[RentableMachine.from_dict(c) for c in combos],
             raw=d,
         )
 
@@ -1820,8 +1864,8 @@ class CpuLine:
     DDR generation), the choice the console offers for CPU pods.
 
     Pass `cpu_line` to `create_pod(cpu_line=...)` (CLI: `pod-create --cpu-line`) to put a CPU pod on this line.
-    combinations (max allocatable per machine) is summarized as max_vcpus_per_pod / max_ram_per_pod / machine_count;
-    the original and the disk sizing (baseEphemeralStorage, ephemeralStoragePerCore, scratchDiskInitialGb) are in `.raw`.
+    combinations (max allocatable per machine) is summarized as max_vcpus_per_pod / max_ram_per_pod / machine_count and
+    listed in `machines`; the original and the disk sizing (baseEphemeralStorage, ephemeralStoragePerCore, scratchDiskInitialGb) are in `.raw`.
     """
 
     cpu_line: str                  # cpuModel — the line key (not a CPU model name)
@@ -1835,6 +1879,7 @@ class CpuLine:
     max_vcpus_per_pod: int         # the most one pod can get on a single machine
     max_ram_per_pod: int           # MiB, same scope
     machine_count: int
+    machines: list[RentableMachine] = field(default_factory=list)
     raw: dict = field(default_factory=dict, repr=False)
 
     @classmethod
@@ -1853,6 +1898,7 @@ class CpuLine:
             max_vcpus_per_pod=max((_as_int(c.get("maxCpu")) for c in combos), default=0),
             max_ram_per_pod=max((_as_int(c.get("maxRam")) for c in combos), default=0),
             machine_count=len(combos),
+            machines=[RentableMachine.from_dict(c) for c in combos],
             raw=d,
         )
 

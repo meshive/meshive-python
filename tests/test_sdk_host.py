@@ -611,4 +611,4 @@ def test_new_models_are_exported():
 
 
 def test_version_is_1_17():
-    assert meshive.__version__.startswith("1.17.")
+    assert meshive.__version__.startswith("1.18.")

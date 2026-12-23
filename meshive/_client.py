@@ -431,11 +431,8 @@ def _date_range_params(start_date: date | datetime | str | None,
     return params
 
 
-def _gpus_params(rental_type: str, min_vram: int | None) -> dict[str, Any]:
-    rental = (rental_type or "").strip().lower()
-    if rental not in _RENTAL_TYPES:
-        raise ValueError(f"rental_type must be one of {', '.join(_RENTAL_TYPES)}")
-    params: dict[str, Any] = {"rentalType": rental}
+def _gpus_params(rental_type: str, min_vram: int | None, **machine: Any) -> dict[str, Any]:
+    params = _cpus_params(rental_type, **machine)
     if min_vram is not None:
         if isinstance(min_vram, bool) or not isinstance(min_vram, int) or min_vram < 0:
             raise ValueError("min_vram must be a non-negative integer (GB)")
@@ -443,11 +440,21 @@ def _gpus_params(rental_type: str, min_vram: int | None) -> dict[str, Any]:
     return params
 
 
-def _cpus_params(rental_type: str) -> dict[str, Any]:
+def _cpus_params(rental_type: str, *, region: str | list[str] | None = None, min_cuda: str | None = None,
+                 min_uptime: float | None = None, min_download_mbps: int | None = None,
+                 min_upload_mbps: int | None = None) -> dict[str, Any]:
+    """rentalType plus the machine filters of GET /gpus and /cpus. The server checks the values."""
     rental = (rental_type or "").strip().lower()
     if rental not in _RENTAL_TYPES:
         raise ValueError(f"rental_type must be one of {', '.join(_RENTAL_TYPES)}")
-    return {"rentalType": rental}
+    params: dict[str, Any] = {"rentalType": rental}
+    if region:
+        params["region"] = region if isinstance(region, str) else ",".join(region)
+    for key, value in (("minCuda", min_cuda), ("minUptime", min_uptime), ("minDownloadMbps", min_download_mbps),
+                       ("minUploadMbps", min_upload_mbps)):
+        if value is not None:
+            params[key] = value
+    return params
 
 
 def _templates_params(workspace: str | None, app_type: str | None) -> dict[str, Any]:
@@ -1814,17 +1821,28 @@ class Meshive(_BaseClient):
         segment = _path_segment(machine_id, "machine_id")
         return MachineMetrics.from_dict(self._get(f"/machines/{segment}/metrics"))
 
-    def list_gpus(self, *, rental_type: str = "demand",
-                  min_vram: int | None = None) -> list[GpuAvailability]:
-        """GPU tiers available to rent now, with prices (GET /gpus?rentalType=&vram=)."""
-        return [GpuAvailability.from_dict(d)
-                for d in self._get("/gpus", params=_gpus_params(rental_type, min_vram))]
+    def list_gpus(self, *, rental_type: str = "demand", min_vram: int | None = None,
+                  region: str | list[str] | None = None, min_cuda: str | None = None, min_uptime: float | None = None,
+                  min_download_mbps: int | None = None, min_upload_mbps: int | None = None) -> list[GpuAvailability]:
+        """GPU tiers available to rent now, with prices (GET /gpus?rentalType=&vram=).
 
-    def list_cpus(self, *, rental_type: str = "demand") -> list[CpuLine]:
+        Machine filters (they narrow the list; to place a pod by CUDA, pass min_cuda to create_pod):
+        `region` country codes ("KR" or ["KR", "US"]), `min_cuda` ("12.8": the host's GPU driver supports at least this
+        CUDA), `min_uptime` (percent), `min_download_mbps` / `min_upload_mbps` (measured). A machine whose value isn't
+        known is left out when its filter is given. Each item's `machines` shows these values per machine."""
+        params = _gpus_params(rental_type, min_vram, region=region, min_cuda=min_cuda, min_uptime=min_uptime,
+                              min_download_mbps=min_download_mbps, min_upload_mbps=min_upload_mbps)
+        return [GpuAvailability.from_dict(d) for d in self._get("/gpus", params=params)]
+
+    def list_cpus(self, *, rental_type: str = "demand", region: str | list[str] | None = None,
+                  min_uptime: float | None = None, min_download_mbps: int | None = None,
+                  min_upload_mbps: int | None = None) -> list[CpuLine]:
         """CPU lines available to rent now, with prices (GET /cpus?rentalType=). Pass a line's `cpu_line` to
-        create_pod / estimate_pod to put a CPU pod on it."""
+        create_pod / estimate_pod to put a CPU pod on it. Machine filters as in list_gpus (no CUDA)."""
+        params = _cpus_params(rental_type, region=region, min_uptime=min_uptime,
+                              min_download_mbps=min_download_mbps, min_upload_mbps=min_upload_mbps)
         try:
-            data = self._get("/cpus", params=_cpus_params(rental_type))
+            data = self._get("/cpus", params=params)
         except MeshiveAPIError as err:
             raise _not_supported(err, "CPU lines") from None
         return [CpuLine.from_dict(d) for d in data]
@@ -2237,7 +2255,7 @@ class Meshive(_BaseClient):
                      model_set: str | None = None, watched_template_folders: Any = None,
                      hf_token_id: int | str | None = None, lock_public_ports: bool = True,
                      stop_after_minutes: int | None = None, stop_at: datetime | str | None = None,
-                     idle_stop_minutes: int | None = None) -> PodEstimate:
+                     idle_stop_minutes: int | None = None, min_cuda: str | None = None) -> PodEstimate:
         """Pod estimate — creates nothing (read scope is enough). Same arguments as create_pod; the price includes any
         new local_volumes (breakdown "local_storage"), and `model_set` describes the model set when one is given.
         `port_locks` lists the lock each public port would get, and a lock the server can't give is refused here
@@ -2255,7 +2273,7 @@ class Meshive(_BaseClient):
                                cpu_line=cpu_line, template_ports=template_ports, model_set=model_set,
                                watched_template_folders=watched_template_folders, hf_token_id=hf_token_id,
                                lock_public_ports=lock_public_ports, stop_after_minutes=stop_after_minutes,
-                               stop_at=stop_at, idle_stop_minutes=idle_stop_minutes)
+                               stop_at=stop_at, idle_stop_minutes=idle_stop_minutes, min_cuda=min_cuda)
         self._check_auto_stop(body, "estimate")
         locks = self._pod_port_locks(body, template_id, params["workspace"], lock_public_ports, "create")
         try:
@@ -2278,7 +2296,7 @@ class Meshive(_BaseClient):
                    model_set: str | None = None, watched_template_folders: Any = None,
                    hf_token_id: int | str | None = None, lock_public_ports: bool = True,
                    stop_after_minutes: int | None = None, stop_at: datetime | str | None = None,
-                   idle_stop_minutes: int | None = None) -> PodCreated:
+                   idle_stop_minutes: int | None = None, min_cuda: str | None = None) -> PodCreated:
         """Create a pod (202 accepted). It is billed hourly — check the price with estimate_pod first;
         max_price_per_hour caps the final hourly compute price. Placement above it can fail asynchronously.
         Storage (including the automatic PV) and asset storage charges are separate and not covered by the cap.
@@ -2287,7 +2305,9 @@ class Meshive(_BaseClient):
         optionally "usage_warning", "usage_warning_threshold", "encrypted", "size_mode", "max_size_gb",
         "delete_with_pod"}; with size_mode "flexible" leave size_gb out: the volume starts at 10 GiB, grows as it
         fills up to max_size_gb when given, and is billed at its current size). cpu_line puts a CPU pod on a line from
-        list_cpus (default: the cheapest line that fits). region is deprecated and ignored.
+        list_cpus (default: the cheapest line that fits). min_cuda ("12.8") puts a GPU pod only on machines whose GPU
+        driver supports that CUDA version or later — list_gpus(min_cuda=...) shows which ones; an edit keeps it.
+        region is deprecated and ignored.
         ports opens new ports; template_ports changes the ports the template already opens, as the console's deploy
         screen does: [{"port": 8080, "name": "ide", "new_port": 8443, "external": False}] — port is the template's
         port, and each other key, when given, renames it, renumbers it or exposes/hides it (template ports can't be
@@ -2350,7 +2370,7 @@ class Meshive(_BaseClient):
                                cpu_line=cpu_line, template_ports=template_ports, model_set=model_set,
                                watched_template_folders=watched_template_folders, hf_token_id=hf_token_id,
                                lock_public_ports=lock_public_ports, stop_after_minutes=stop_after_minutes,
-                               stop_at=stop_at, idle_stop_minutes=idle_stop_minutes)
+                               stop_at=stop_at, idle_stop_minutes=idle_stop_minutes, min_cuda=min_cuda)
         self._check_auto_stop(body, "create")
         locks = self._pod_port_locks(body, template_id, params["workspace"], lock_public_ports, "create")
         try:
@@ -2948,9 +2968,11 @@ class Meshive(_BaseClient):
         return SshAccess.from_dict(data)
 
     def get_ssh_connection(self, pod_name: str, workspace: str | None = None) -> SshConnection:
-        """How to reach a pod with the account's own SSH key: host, port, user name (`handle`) and whether key access
-        works now (`key_access`). Nothing is issued and nothing here is a secret. Read it again before each connection:
-        the host changes when the pod moves to another machine."""
+        """How to reach a pod with the account's own SSH key: host, port, user name (`handle`), whether key access works
+        now (`key_access`) and the machine's host keys (`host_keys`). Trust exactly those host keys and ssh doesn't ask
+        whether to trust the machine, so a program without a terminal can connect too; SshConnection says how. Nothing
+        is issued and nothing here is a secret. Read it again before each connection: the host and its keys change when
+        the pod moves to another machine."""
         workspace = self._workspace_or_default(workspace)
         try:
             data = self._get(f"/pods/{_path_segment(pod_name, 'pod_name')}/ssh-access",
@@ -5131,16 +5153,25 @@ class AsyncMeshive(_BaseClient):
         segment = _path_segment(machine_id, "machine_id")
         return MachineMetrics.from_dict(await self._get(f"/machines/{segment}/metrics"))
 
-    async def list_gpus(self, *, rental_type: str = "demand",
-                        min_vram: int | None = None) -> list[GpuAvailability]:
-        """GPU tiers available to rent now, with prices (GET /gpus?rentalType=&vram=)."""
-        data = await self._get("/gpus", params=_gpus_params(rental_type, min_vram))
+    async def list_gpus(self, *, rental_type: str = "demand", min_vram: int | None = None,
+                        region: str | list[str] | None = None, min_cuda: str | None = None,
+                        min_uptime: float | None = None, min_download_mbps: int | None = None,
+                        min_upload_mbps: int | None = None) -> list[GpuAvailability]:
+        """GPU tiers available to rent now, with prices (GET /gpus?rentalType=&vram=). Filters as in Meshive.list_gpus."""
+        params = _gpus_params(rental_type, min_vram, region=region, min_cuda=min_cuda, min_uptime=min_uptime,
+                              min_download_mbps=min_download_mbps, min_upload_mbps=min_upload_mbps)
+        data = await self._get("/gpus", params=params)
         return [GpuAvailability.from_dict(d) for d in data]
 
-    async def list_cpus(self, *, rental_type: str = "demand") -> list[CpuLine]:
-        """CPU lines available to rent now, with prices (GET /cpus?rentalType=). Pass a line's `cpu_line` to create_pod."""
+    async def list_cpus(self, *, rental_type: str = "demand", region: str | list[str] | None = None,
+                        min_uptime: float | None = None, min_download_mbps: int | None = None,
+                        min_upload_mbps: int | None = None) -> list[CpuLine]:
+        """CPU lines available to rent now, with prices (GET /cpus?rentalType=). Pass a line's `cpu_line` to create_pod.
+        Machine filters as in Meshive.list_gpus (no CUDA)."""
+        params = _cpus_params(rental_type, region=region, min_uptime=min_uptime,
+                              min_download_mbps=min_download_mbps, min_upload_mbps=min_upload_mbps)
         try:
-            data = await self._get("/cpus", params=_cpus_params(rental_type))
+            data = await self._get("/cpus", params=params)
         except MeshiveAPIError as err:
             raise _not_supported(err, "CPU lines") from None
         return [CpuLine.from_dict(d) for d in data]
@@ -5498,7 +5529,7 @@ class AsyncMeshive(_BaseClient):
                      model_set: str | None = None, watched_template_folders: Any = None,
                      hf_token_id: int | str | None = None, lock_public_ports: bool = True,
                      stop_after_minutes: int | None = None, stop_at: datetime | str | None = None,
-                     idle_stop_minutes: int | None = None) -> PodEstimate:
+                     idle_stop_minutes: int | None = None, min_cuda: str | None = None) -> PodEstimate:
         """Pod estimate — creates nothing (read scope is enough). Same arguments as create_pod; the price includes any
         new local_volumes (breakdown "local_storage"), and `model_set` describes the model set when one is given.
         `port_locks` lists the lock each public port would get, and a lock the server can't give is refused here
@@ -5516,7 +5547,7 @@ class AsyncMeshive(_BaseClient):
                                cpu_line=cpu_line, template_ports=template_ports, model_set=model_set,
                                watched_template_folders=watched_template_folders, hf_token_id=hf_token_id,
                                lock_public_ports=lock_public_ports, stop_after_minutes=stop_after_minutes,
-                               stop_at=stop_at, idle_stop_minutes=idle_stop_minutes)
+                               stop_at=stop_at, idle_stop_minutes=idle_stop_minutes, min_cuda=min_cuda)
         await self._check_auto_stop(body, "estimate")
         locks = await self._pod_port_locks(body, template_id, params["workspace"], lock_public_ports, "create")
         try:
@@ -5539,7 +5570,7 @@ class AsyncMeshive(_BaseClient):
                    model_set: str | None = None, watched_template_folders: Any = None,
                    hf_token_id: int | str | None = None, lock_public_ports: bool = True,
                    stop_after_minutes: int | None = None, stop_at: datetime | str | None = None,
-                   idle_stop_minutes: int | None = None) -> PodCreated:
+                   idle_stop_minutes: int | None = None, min_cuda: str | None = None) -> PodCreated:
         """Create a pod (202 accepted). It is billed hourly — check the price with estimate_pod first;
         max_price_per_hour caps the final hourly compute price. Placement above it can fail asynchronously.
         Storage (including the automatic PV) and asset storage charges are separate and not covered by the cap.
@@ -5598,7 +5629,7 @@ class AsyncMeshive(_BaseClient):
                                cpu_line=cpu_line, template_ports=template_ports, model_set=model_set,
                                watched_template_folders=watched_template_folders, hf_token_id=hf_token_id,
                                lock_public_ports=lock_public_ports, stop_after_minutes=stop_after_minutes,
-                               stop_at=stop_at, idle_stop_minutes=idle_stop_minutes)
+                               stop_at=stop_at, idle_stop_minutes=idle_stop_minutes, min_cuda=min_cuda)
         await self._check_auto_stop(body, "create")
         locks = await self._pod_port_locks(body, template_id, params["workspace"], lock_public_ports, "create")
         try:

@@ -12,6 +12,68 @@ Upgrade with:
 pip install -U meshive
 ```
 
+## v1.18.0
+
+### Added
+
+- **`meshive cp`: copy files and folders between your computer and a pod** over your SSH key, with the `scp` on your
+  computer. The pod side is `POD:PATH`, or `WORKSPACE/POD:PATH` outside your Personal space:
+  `meshive cp ./data.tar research/train-1:/workspace/`, `meshive cp -r research/train-1:/workspace/out ./`.
+  - It reads the pod's address the way `meshive ssh` does, and exits with scp's exit code. `--dry-run` prints the
+    command instead of running it, on Windows one that you can paste into PowerShell or Command Prompt.
+  - scp older than OpenSSH 9.0 runs an `scp` program inside the pod, which many images don't have. From 8.7 to 8.9
+    it gets `-s` (the SFTP protocol); before 8.7 (Windows 10 ships 8.1) `sftp` copies instead.
+  - It says what to do when it can't copy: no SSH key on the account (`meshive ssh-key add`), a machine not ready
+    for keys yet, a pod that isn't running or needs one restart, or no scp on this computer.
+- **No "authenticity of host" question, and the first connection is checked.** The server now reports the host keys
+  of the SSH server a pod is reached through (`SshConnection.host_keys`, `"<type> <base64>"` each; None from older
+  servers).
+  - `meshive ssh`, `meshive cp` and `meshive ssh-config` put them into `~/.ssh/meshive_known_hosts` (one
+    `[host]:port` line per key, replaced when the server reports other keys) and have ssh, scp and sftp trust only
+    those: `UserKnownHostsFile=~/.ssh/meshive_known_hosts`, `StrictHostKeyChecking=yes`, `CheckHostIP=no`. A script
+    or an agent without a terminal no longer fails with `Host key verification failed` on a machine it hasn't
+    reached before, and nothing waits for a `yes`.
+  - `~/.ssh/known_hosts` isn't read or changed for these hosts. Where `~/.ssh` can't be written (a container with only
+    the key mounted there), the file goes into `~/.meshive`. While the server reports no host keys, the saved ones stay
+    in use; without any, ssh asks as before. When a machine has a new host key, the CLI says so once.
+- **Machine details and filters on the GPU and CPU lists.**
+  - `GpuAvailability.machines` and `CpuLine.machines` list each machine behind a row (`RentableMachine`): what one pod
+    can get on it, the host's region, the highest CUDA version its GPU driver supports, uptime and measured download
+    and upload speed.
+  - `list_gpus` takes `region`, `min_cuda`, `min_uptime`, `min_download_mbps` and `min_upload_mbps`; `list_cpus` takes
+    the same without `min_cuda`. A row whose machines all fail a filter is left out.
+  - `meshive gpus` and `meshive cpus` take `--region`, `--min-cuda` (gpus), `--min-uptime`, `--min-download` and
+    `--min-upload`, and add CUDA, REGION, UPTIME, DOWN and UP columns.
+  - The filters narrow the list only. To place a GPU pod by CUDA, pass `min_cuda` to `create_pod` /
+    `estimate_pod` (CLI: `pod-create --min-cuda`): the pod then goes only to machines whose GPU driver supports
+    that CUDA version or later, and an edit keeps it.
+
+### Changed
+
+- **The line under a one-time password** (`meshive ssh`, `meshive storage-connect`) now says that ssh may ask whether to
+  trust the host before it asks for the password.
+- **`meshive ssh-config` also prints the machine's address**, so after a pod moved you can see that its entry changed.
+
+### Fixed
+
+- **On Windows, a command for the pod reaches it as you typed it.** Git for Windows' ssh, when it is the first on
+  `PATH`, expands `*`, `~`, `{a,b}` and `@file` in the words it gets: `meshive ssh <workspace> <pod> -- ls "*.log"`
+  looked for names in the folder on your computer, and `-- curl -d @body.json ...` sent the text of a local file as part
+  of the command. It also cut a word after 8,186 characters, so the end of a long script was missing.
+- **On Windows, `meshive pods | ...` works in every language.** Output into a pipe or a file is written in the computer's
+  code page, and one without `●` or a pod's name ended the command with `'charmap' codec can't encode character`. Such a
+  character is now a `?`; in Git Bash the output is UTF-8.
+- **Git Bash's changed paths are caught.** Git Bash turns a word such as `/workspace` into a Windows path before the CLI
+  gets it. `meshive ssh`, `meshive cp` and `meshive pod-exec` now say so and name the way out (`MSYS_NO_PATHCONV=1`)
+  instead of failing on a path you didn't type.
+- **`meshive ssh <workspace> <pod> < script.sh` no longer looks like it worked.** It ran nothing, printed a one-time
+  password and exited with 0. It now names the command that runs the script (`-- bash -s < script.sh`) and exits with 2.
+- **`meshive ssh-config` says what it couldn't write** instead of printing a traceback, and mentions a stopped pod, which
+  may start on another machine.
+- **`meshive ssh-key add --name laptop FILE`** works on every Python version, not only with the file in front.
+- **`meshive asset-storage` and `meshive storage-create` print the full price per GiB-month.** The price was rounded
+  to 2 decimals, so $0.015 was printed as $0.02. It now has up to 4 decimals, like the console.
+
 ## v1.17.0
 
 ### Added

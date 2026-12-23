@@ -5,8 +5,9 @@ Pods: pod-exec runs a command in a running pod (pod-exec-status reads a backgrou
 local file or folder as an asset. pod-auto-stop shows, sets or turns off a pod's auto-stop (its time stop and idle
 stop), and pod-keep-running postpones a coming one; pod-create takes the same --stop-after, --stop-at and
 --idle-stop.
-SSH: ssh runs ssh with the account's key when the pod takes it (else prints a one-time password); ssh-key lists, adds
-and removes the account's public keys; ssh-config writes Host blocks for a pod (see _ssh.py).
+SSH: ssh runs ssh with the account's key when the pod takes it (else prints a one-time password); cp copies files to
+or from a pod with scp over that key; ssh-key lists, adds and removes the account's public keys; ssh-config writes
+Host blocks for a pod (see _ssh.py).
 Port locks: port-lock / port-unlock switch one public port's lock; port-preflight lets CORS preflight requests to a
 locked port through without a key; port-keys, port-key-create, port-key-roll and port-key-revoke manage the port's
 access keys; pod-browser-sessions-revoke signs out the browser sessions on a pod's locked ports, and
@@ -45,8 +46,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shlex
+import stat
 import sys
 import time
 import warnings
@@ -59,7 +62,7 @@ import httpx
 
 from . import _format as fmt
 from . import _ssh as ssh_cli
-from .. import _write as _write_body
+from .. import _credentials, _write as _write_body
 from .._client import LONG_RUNNING_READ_TIMEOUT, _NOT_STARTED_EXCEPTIONS, Meshive
 from ..exceptions import (ConflictError, EndpointLockUnavailableError, MeshiveAPIError, MeshiveError, NotFoundError,
                           PodCreationFailedError, PortNotLockedError, WaitTimeoutError)
@@ -550,8 +553,9 @@ def _pod_kwargs(args: argparse.Namespace) -> dict[str, Any]:
                                        args.unlock_port)
     # Ports are created locked unless --no-lock is given; the argument is passed only then (the SDK's default locks).
     lock = {"lock_public_ports": False} if args.no_lock else {}
+    cuda = {"min_cuda": args.min_cuda} if getattr(args, "min_cuda", None) else {}
     return dict(
-        **lock,
+        **lock, **cuda,
         gpu_model=args.gpu, gpu_count=args.gpu_count, gpu_vram_gb=args.vram,
         rental_type="spot" if args.spot else "demand", vcpu=args.vcpu, ram_gb=args.ram, cpu_line=args.cpu_line,
         volumes=_parse_volumes(args.volume), local_volumes=_parse_local_volumes(args.local_volume) or None,
@@ -598,6 +602,11 @@ def _key_access_problem(connection: SshConnection) -> str | None:
     return None
 
 
+# Printed under a one-time command and password. On a machine this computer hasn't connected to, ssh asks about the host
+# before it asks for the password.
+_PASSWORD_HINT = ("One-time password — run the command, answer yes if ssh asks whether to trust the host, then paste the "
+                  "password.")
+
 # A pod in these states has no running container: neither the key nor a password can log in, so `meshive ssh` says
 # what has to happen first instead of issuing a password.
 _NO_LOGIN = {
@@ -619,6 +628,14 @@ def _no_login_reason(client: Meshive, args: argparse.Namespace) -> str | None:
     return reason.format(ws=shlex.quote(args.workspace), pod=shlex.quote(args.pod_name)) if reason else None
 
 
+def _refuse_changed_paths(words: list[str]) -> None:
+    """Git Bash on Windows replaces paths such as /workspace before a command line gets here."""
+    changed = ssh_cli.changed_by_git_bash(words)
+    if changed:
+        raise ValueError(f"Git Bash changed a path before it got here: {changed}. Put MSYS_NO_PATHCONV=1 in front of the "
+                         "command; nothing was run.")
+
+
 def _ssh_with_key(client: Meshive, args: argparse.Namespace) -> tuple[int | None, str | None]:
     """Connects with the account's key when the pod is ready for it: (ssh's exit code, None). Otherwise (None, why
     not). It never retries: repeated failed logins get this computer's address refused for a while."""
@@ -638,11 +655,22 @@ def _ssh_with_key(client: Meshive, args: argparse.Namespace) -> tuple[int | None
     ssh = ssh_cli.find_ssh()
     if ssh is None:
         return None, ssh_cli.NO_SSH
+    trust = ssh_cli.trust_host_keys(connection, target, Path.home(), _credentials.config_dir())
+    if trust.note:
+        print(fmt.clean(f"Note: {trust.note}"), file=sys.stderr)
     if sys.stderr.isatty():
         print(fmt.clean(f"Connecting as {target.handle}@{target.host} with your SSH key. If the key is refused, "
                         "`meshive ssh-key list` shows the registered keys; `meshive ssh --password` gives a one-time "
                         "password instead."), file=sys.stderr)
-    return ssh_cli.run(ssh_cli.ssh_argv(ssh, target, args.cmd)), None
+    return ssh_cli.run(ssh_cli.ssh_argv(ssh, target, args.cmd, trust.options)), None
+
+
+def _stdin_is_a_file() -> bool:
+    """`< file`, as opposed to a terminal, a pipe or /dev/null, which programs often leave there."""
+    try:
+        return stat.S_ISREG(os.fstat(sys.stdin.fileno()).st_mode)
+    except (AttributeError, OSError, ValueError):
+        return False
 
 
 def cmd_ssh(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
@@ -653,6 +681,11 @@ def cmd_ssh(client: Meshive, args: argparse.Namespace, output: str, color: bool)
     if args.password and args.cmd:
         print("Error: a command needs an SSH key; --password only prints a one-time password.", file=sys.stderr)
         return 2
+    _refuse_changed_paths(args.cmd)
+    if not args.cmd and not args.password and output == "table" and _stdin_is_a_file():
+        raise ValueError("a script on standard input needs a command that reads it: `meshive ssh "
+                         f"{shlex.quote(args.workspace)} {shlex.quote(args.pod_name)} -- bash -s < script.sh`. Nothing "
+                         "was run.")
     reason = _no_login_reason(client, args)
     if reason:
         print(fmt.clean(f"Error: {reason}"), file=sys.stderr)
@@ -671,7 +704,7 @@ def cmd_ssh(client: Meshive, args: argparse.Namespace, output: str, color: bool)
     def show() -> None:
         _kv([("command", access.command), ("password", access.password),
              ("expires", fmt.relative_time(access.expires_at) if access.expires_at else "-")])
-        print(fmt.paint("One-time password — run the command and paste it when asked.", "dim", color))
+        print(fmt.paint(_PASSWORD_HINT, "dim", color))
 
     _emit(output, access.raw, [access.command], show)
     return 0
@@ -693,7 +726,7 @@ def _read_public_key(source: str | None) -> tuple[str, str]:
                 raise ValueError(f"no public key found in {ssh_dir} ({', '.join(_DEFAULT_PUBLIC_KEYS)}); pass the "
                                  "file, or make a key with `ssh-keygen -t ed25519`")
         else:
-            path = Path(source).expanduser()
+            path = Path(ssh_cli.local_path(source))
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError as err:
@@ -768,7 +801,11 @@ def cmd_ssh_config(client: Meshive, args: argparse.Namespace, output: str, color
         print("Error: the server sent connection details this version of meshive doesn't accept; nothing was "
               "written.", file=sys.stderr)
         return 1
-    plan = ssh_cli.plan_config(Path.home())
+    try:
+        plan = ssh_cli.plan_config(Path.home())
+    except OSError as err:
+        print(fmt.clean(f"Error: couldn't read {err.filename}: {err.strerror or err}."), file=sys.stderr)
+        return 1
     add_include = plan.needs_include and not plan.config_is_link
     if add_include and plan.config_path.exists():
         print(f"{plan.config_path} gets one line at the top: `{ssh_cli.INCLUDE_LINE}`. Nothing else in it changes.",
@@ -776,21 +813,34 @@ def cmd_ssh_config(client: Meshive, args: argparse.Namespace, output: str, color
         if not _confirm(args, f"Add the line to {plan.config_path}?"):
             return 2
     proxy = ssh_cli.proxy_ssh(found=ssh_cli.find_ssh())
+    trust = ssh_cli.trust_host_keys(connection, target, Path.home(), _credentials.config_dir())
     try:
-        alias = ssh_cli.write_config(plan, target, proxy, add_include=add_include)
+        alias = ssh_cli.write_config(plan, target, proxy, add_include=add_include, known_hosts=trust.file_value)
+    except OSError as err:
+        print(fmt.clean(f"Error: couldn't write the SSH config files in {plan.ssh_dir}: {err.strerror or err}."),
+              file=sys.stderr)
+        return 1
     except ValueError as err:
-        print(fmt.clean(f"Error: {err}. Nothing was written."), file=sys.stderr)
+        print(fmt.clean(f"Error: {err}. The SSH config files were not changed."), file=sys.stderr)
         return 1
     raw = {**connection.raw, "hostAlias": alias, "configFile": str(plan.managed_path)}
+    if trust.path is not None:
+        raw["knownHostsFile"] = str(trust.path)
 
     def show() -> None:
-        _kv([("host", alias), ("vs code host", f"{alias}-vscode"), ("file", str(plan.managed_path))])
+        rows = [("host", alias), ("vs code host", f"{alias}-vscode"), ("address", target.host),
+                ("file", str(plan.managed_path))]
+        if trust.path is not None:
+            rows.append(("host keys", str(trust.path)))
+        _kv(rows)
+        if trust.note:
+            print(fmt.clean(f"Note: {trust.note}"))
         if plan.needs_include and plan.config_is_link:
             print(f"{plan.config_path} is a symbolic link, so it was left alone. Add `{ssh_cli.INCLUDE_LINE}` at its "
                   "top yourself.")
         print(fmt.paint(f"Connect with `ssh {alias}`; in VS Code, Remote-SSH: Connect to Host… {alias}-vscode. Run "
                         "this again if the pod moves to another machine.", "dim", color))
-        problem = _key_access_problem(connection)
+        problem = _no_login_reason(client, args) or _key_access_problem(connection)
         if problem:
             print(fmt.clean(f"Note: {problem}"))
         elif connection.tools is False:
@@ -799,6 +849,124 @@ def cmd_ssh_config(client: Meshive, args: argparse.Namespace, output: str, color
 
     _emit(output, raw, [alias], show)
     return 0
+
+
+_GLOB = re.compile(r"[*?]")
+
+
+def _cp_locations(paths: list[str]) -> tuple[list[str], list[ssh_cli.PodPath], bool]:
+    """(local paths, pod paths, whether it uploads) for `meshive cp SOURCE... DESTINATION`. One side is this computer
+    and the other is one pod: uploading, every source is local; downloading, every source is on the same pod."""
+    if len(paths) < 2:
+        raise ValueError("`cp` needs a source and a destination: meshive cp [-r] SOURCE... DESTINATION")
+    parsed = [(path, ssh_cli.parse_location(path)) for path in paths]
+    *sources, (dest_text, dest) = parsed
+    if dest is not None:
+        if any(pod is not None for _, pod in sources):
+            raise ValueError("copying from one pod to another isn't supported; copy to this computer first (a local "
+                             "path with a `:` is written ./name)")
+        return [text for text, _ in sources], [dest], True
+    pods = [pod for _, pod in sources]
+    if any(pod is None for pod in pods):
+        raise ValueError("one side must be a pod, written POD:PATH or WORKSPACE/POD:PATH (a local path with a `:` "
+                         "is written ./name)")
+    if len({(pod.workspace, pod.pod) for pod in pods}) > 1:
+        raise ValueError("every source must be on the same pod")
+    return [dest_text], pods, False
+
+
+def _cp_local_problem(sources: list[str], recursive: bool) -> str | None:
+    """A local source that scp would refuse, said before anything is read from the server. Paths with wildcards are
+    left to scp."""
+    for source in sources:
+        if _GLOB.search(source):
+            continue
+        path = Path(source)
+        if not path.exists():
+            return f"{source}: no such file or folder."
+        if path.is_dir() and not recursive:
+            return f"{source} is a folder. Add -r to copy it with everything in it."
+    return None
+
+
+def cmd_cp(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
+    """Copies files between this computer and a pod with scp (sftp when this computer's scp is older than OpenSSH 8.7)
+    over the account's SSH key, and exits with its exit code. It never asks for or issues a password."""
+    _refuse_changed_paths([path for path in args.paths if ";" in path])      # ws/pod:/x came as `ws\\pod;C:\\...\\x`
+    local, pods, upload = _cp_locations(args.paths)
+    local = [ssh_cli.local_path(path) for path in local]
+    if upload:
+        problem = _cp_local_problem(local, args.recursive)
+        if problem:
+            print(fmt.clean(f"Error: {problem} Nothing was copied."), file=sys.stderr)
+            return 1
+    pod = pods[0]
+    workspace = client._workspace_or_default(pod.workspace)
+    where = argparse.Namespace(pod_name=pod.pod, workspace=workspace)
+    reason = _no_login_reason(client, where)
+    if reason:
+        print(fmt.clean(f"Error: {reason}"), file=sys.stderr)
+        return 1
+    try:
+        connection = client.get_ssh_connection(pod.pod, workspace)
+    except NotFoundError as err:
+        if err.title is None:
+            print("Error: this server doesn't offer SSH key access yet, which `meshive cp` needs.", file=sys.stderr)
+            return 1
+        raise
+    problem = _key_access_problem(connection)
+    if problem:
+        if connection.key_access is not None and connection.key_access.enabled and not connection.key_access.node_ready:
+            problem += " Try again in a few minutes."
+        print(fmt.clean(f"Error: {problem} `meshive cp` copies with your SSH key; nothing was copied."),
+              file=sys.stderr)
+        return 1
+    if connection.tools is False:
+        print(fmt.clean("Error: this pod was started before scp and sftp were supported. Restart it once "
+                        f"(`meshive pod-restart {shlex.quote(workspace)} {shlex.quote(pod.pod)}`), then try again."),
+              file=sys.stderr)
+        return 1
+    try:
+        target = ssh_cli.check(connection)
+    except ValueError:
+        print("Error: the server sent connection details this version of meshive doesn't accept; nothing was copied.",
+              file=sys.stderr)
+        return 1
+    scp = ssh_cli.find_program("scp")
+    if scp is None:
+        print(ssh_cli.NO_SCP, file=sys.stderr)
+        return 1
+    method = ssh_cli.copy_method(ssh_cli.openssh_version(ssh_cli.sibling(scp, "ssh")))
+    remote = [p.path for p in pods]
+    batch = None
+    sftp = None
+    if method == "sftp":
+        sftp = ssh_cli.find_program("sftp")
+        if sftp is None:
+            print(ssh_cli.NO_SCP, file=sys.stderr)
+            return 1
+        batch = ssh_cli.sftp_batch(local, remote, upload=upload, recursive=args.recursive,
+                                   progress=sys.stdout.isatty() and not args.dry_run)
+    # Also with --dry-run: the printed command names the file, and works as printed.
+    trust = ssh_cli.trust_host_keys(connection, target, Path.home(), _credentials.config_dir())
+    if trust.note:
+        print(fmt.clean(f"Note: {trust.note}"), file=sys.stderr)
+    options = ssh_cli.typed_options(trust, Path.home()) if args.dry_run else trust.options
+    if sftp is not None:
+        argv = ssh_cli.sftp_argv(sftp, target, options)
+    else:
+        argv = ssh_cli.scp_argv(scp, target, local, remote, upload=upload, recursive=args.recursive, method=method,
+                                options=options)
+    if args.dry_run:
+        print(ssh_cli.shown(argv) if batch is None else ssh_cli.shown_with_input(argv, batch))
+        return 0
+    if sys.stderr.isatty():
+        links = "; links inside folders are skipped" if args.recursive else ""
+        note = f" with sftp (this computer's scp is older than OpenSSH 8.7{links})" if method == "sftp" else ""
+        print(fmt.clean(f"Copying as {target.handle}@{target.host} with your SSH key{note}."), file=sys.stderr)
+    if batch is not None:
+        return ssh_cli.run_with_input(argv, batch)
+    return ssh_cli.run(argv, sources=local if upload else ())
 
 
 def cmd_pod_watch(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
@@ -1251,7 +1419,7 @@ def _print_storage_estimate(est: StorageEstimate, color: bool) -> None:
     size = _flexible_size_cell(est.size_gb, est.flexible_max_size_gb) if flexible else f"{est.size_gb} GiB"
     _kv([("estimate", fmt.paint(f"{fmt.money_hourly(est.price_per_hour)}/hr" + (" to start" if flexible else ""),
                                 "green", color)),
-         ("per GiB·month", fmt.money(est.price_per_gb_month)), ("size", size),
+         ("per GiB·month", fmt.money_per_gib(est.price_per_gb_month)), ("size", size),
          ("type", f"{est.storage_type} / {est.disk_type}"), ("node space", f"{est.max_size_gb} GiB")])
     print(fmt.paint(est.note, "dim", color))
 
@@ -1406,7 +1574,7 @@ def cmd_storage_connect(client: Meshive, args: argparse.Namespace, output: str, 
                       ("expires", fmt.relative_time(access.expires_at) if access.expires_at else "-")]
         _kv(pairs)
         if access:
-            print(fmt.paint("One-time password — run the command and paste it when asked.", "dim", color))
+            print(fmt.paint(_PASSWORD_HINT, "dim", color))
         else:
             print(fmt.paint(f"Not ready yet. Run `meshive storage-connect {args.workspace} {args.storage_name}` "
                             "again for the SSH command.", "dim", color))
@@ -1997,6 +2165,7 @@ def _exec_options(args: argparse.Namespace) -> tuple[str, bool, int]:
                              "COMMAND); only --background and --max-seconds may follow the pod name")
         else:
             break
+    _refuse_changed_paths(parts)
     return _command_text(parts), background, seconds
 
 
@@ -2624,6 +2793,9 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
                    help="RAM in GiB (default: recommended; 4 GiB per vCPU for a CPU pod). Values the console offers.")
     p.add_argument("--cpu-line", default=None, metavar="LINE",
                    help="CPU pods only: the CPU line to run on, from `meshive cpus` (default: the cheapest that fits).")
+    p.add_argument("--min-cuda", default=None, metavar="VERSION",
+                   help="GPU pods only: run only on machines whose GPU driver supports this CUDA version or later, "
+                        "e.g. 12.8 (see the CUDA column of `meshive gpus`).")
     p.add_argument("--volume", action="append", metavar="STORAGE:/mount",
                    help="Attach an existing network storage (repeatable).")
     p.add_argument("--local-volume", action="append", metavar="NAME:/PATH:SIZE_GB[:encrypted]",
@@ -2805,7 +2977,9 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
                             "Otherwise, and with --password, prints a one-time SSH command and password "
                             "(read & write key).",
                        epilog="A command to run on the pod goes after -- (needs an SSH key): "
-                              "meshive ssh WS POD -- ls -la.")
+                              "meshive ssh WS POD -- ls -la. With your key, ssh trusts only the host keys Meshive "
+                              "reports for the pod (kept in ~/.ssh/meshive_known_hosts), so it doesn't ask whether to "
+                              "trust the host.")
     p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("pod_name", help="Pod name or ID.")
     # No COMMAND positional: main() takes the words after `--` as the command before parsing, so a stray word
     # without `--` stays a usage error instead of running on the pod.
@@ -2824,9 +2998,26 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     p = sub.add_parser("ssh-config", parents=[common],
                        help="Write SSH config Host blocks for a pod (for ssh, scp and VS Code Remote-SSH) into "
                             "~/.ssh/meshive_config, and add `Include meshive_config` at the top of ~/.ssh/config if "
-                            "it isn't there (asks first).")
+                            "it isn't there (asks first if you have that file). The pod's host keys go into "
+                            "~/.ssh/meshive_known_hosts, and the block trusts only those.")
     p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("pod_name", help="Pod name or ID.")
     _yes(p)
+    p = sub.add_parser("cp", parents=[common],
+                       help="Copy files between this computer and a pod with scp over your SSH key (sftp when this "
+                            "computer's scp is older than OpenSSH 8.7). The pod side is POD:PATH, or "
+                            "WORKSPACE/POD:PATH outside your Personal space. Exits with scp's exit code.",
+                       epilog="Examples: meshive cp ./data.tar research/train-1:/workspace/ ; "
+                              "meshive cp -r research/train-1:/workspace/out ./ ; "
+                              "meshive cp train-1:/workspace/model.safetensors . (Personal space). "
+                              "A local path with a `:` is written ./name. Needs an SSH key on your account "
+                              "(`meshive ssh-key add`). The host is checked against the keys Meshive reports "
+                              "(~/.ssh/meshive_known_hosts), so nothing asks whether to trust it.")
+    p.add_argument("paths", nargs="+", metavar="PATH",
+                   help="SOURCE... DESTINATION. One side is this computer, the other one pod.")
+    p.add_argument("-r", "--recursive", action="store_true", help="Copy folders with everything in them.")
+    p.add_argument("--dry-run", action="store_true",
+                   help="Print the scp (or sftp) command instead of running it. The pod's host keys are still "
+                        "written to ~/.ssh/meshive_known_hosts, so the command works as printed.")
     p = sub.add_parser("pod-exec", parents=[common],
                        help="Run a command in a running pod (read & write key). Exits with the command's exit code.")
     p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("pod_name", help="Pod name or ID.")
@@ -3166,6 +3357,7 @@ HANDLERS: dict[str, Handler] = {
     "ssh": cmd_ssh,
     "ssh-key": cmd_ssh_key,
     "ssh-config": cmd_ssh_config,
+    "cp": cmd_cp,
     "pod-exec": cmd_pod_exec,
     "pod-exec-status": cmd_pod_exec_status,
     "port-lock": cmd_port_lock,

@@ -167,6 +167,7 @@ except WaitTimeoutError:
 | SSH into a pod (with your SSH key once it is added; otherwise it prints a one-time password) | `meshive ssh <workspace> <pod>` |
 | Add, list or remove the SSH keys of your account | `meshive ssh-key add ~/.ssh/id_ed25519.pub`, `meshive ssh-key list`, `meshive ssh-key remove <id>` |
 | Run a command in a pod over SSH, with its exit code | `meshive ssh <workspace> <pod> -- nvidia-smi` |
+| Copy files or folders between your computer and a pod (with your SSH key) | `meshive cp ./data.tar <workspace>/<pod>:/workspace/`, `meshive cp -r <workspace>/<pod>:/workspace/out ./` |
 | Use `ssh <host>`, scp and VS Code Remote-SSH with a pod | `meshive ssh-config <workspace> <pod>` (writes `~/.ssh/meshive_config` and includes it from `~/.ssh/config`) |
 | Run a command in a running pod (add `--background` for long work) | `meshive pod-exec <workspace> <pod> -- nvidia-smi` |
 | Upload a file or folder from your computer as an asset | `meshive asset-upload <workspace> ./my-data` |
@@ -255,7 +256,7 @@ The API key is looked up in this order: the `--api-key` option (or `Meshive(api_
 | A pod stays `creating` for minutes | `meshive transactions <workspace>` shows the current step, such as an image download and its progress. |
 | A script stops with exit code `2` | A command needed confirmation. Add `--yes`, or check first with `--estimate` (`--check` for `workspace-delete`). |
 | "could not reach the Meshive API" | Check your network, and `MESHIVE_BASE_URL` if you set it. |
-| `CERTIFICATE_VERIFY_FAILED`, or another message about a certificate that isn't trusted | Something between you and the API (an antivirus, a company proxy) inspects HTTPS and signs with its own root. Upgrade with `pip install -U meshive`: the roots your operating system trusts are trusted from 1.10.1 on. If it still fails, see [Certificate errors](https://docs.meshive.ai/sdk-cli/cli/#certificate-errors). |
+| `CERTIFICATE_VERIFY_FAILED`, or another message about a certificate that isn't trusted | Something between you and the API (an antivirus, a company proxy) inspects HTTPS and signs with its own root. Upgrade with `pip install -U meshive`: the roots your operating system trusts are trusted from 1.10.1 on. If it still fails, see [Certificate errors](https://docs.meshive.ai/sdk-cli/cli/troubleshooting/#certificate-errors). |
 
 ### Exit codes
 
@@ -282,7 +283,7 @@ agents do all of this in plain language.
 
 - [CLI reference](https://docs.meshive.ai/sdk-cli/cli/): every command and option
 - [SDK reference](https://docs.meshive.ai/sdk-cli/sdk/): methods, data models, errors, retries
-- [Authentication](https://docs.meshive.ai/sdk-cli/#authentication): keys, environment variables, config location
+- [Authentication](https://docs.meshive.ai/sdk-cli/install-auth/#authentication): keys, environment variables, config location
 - [Changelog](https://github.com/meshive/meshive-python/blob/dev/CHANGELOG.md)
 - Contributing: [DEVELOPMENT.md](https://github.com/meshive/meshive-python/blob/dev/DEVELOPMENT.md)
 

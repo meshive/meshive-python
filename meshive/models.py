@@ -441,6 +441,10 @@ class Pod:
     # The platform disks at the template's workspace folders: [{"path", "size_gib", "price_per_hour"}]. A move to
     # another machine deletes them with their files. [] when the pod has none; None from servers that don't say.
     scratch_disks: list[dict] | None = None
+    # The paths of the other disks Meshive made for the pod: its template's folders (outputs, inputs, models...). A
+    # move to another machine deletes them with their files too; has_unpreserved_workspace covers only the scratch
+    # disks. [] when the pod has none; None from servers that don't say.
+    folder_disks: list[str] | None = None
     # How many times the main container restarted in the pod's current run (0 after the pod is created again). None
     # when the pod has no current run or the server doesn't know it, and from servers that don't send it.
     restart_count: int | None = None
@@ -503,6 +507,7 @@ class Pod:
             recent_exits=([PodExit.from_dict(e) for e in d["recentExits"] if isinstance(e, dict)]
                           if isinstance(d.get("recentExits"), list) else None),
             scratch_disks=_scratch_disks(d.get("scratchDisks")),
+            folder_disks=_str_list(d.get("folderDisks")),
             restart_count=_optional_int(d.get("restartCount")),
             last_exit=PodExit.from_dict(d["lastExit"]) if isinstance(d.get("lastExit"), dict) else None,
             creation_failure=_failure(d.get("creationFailure")),

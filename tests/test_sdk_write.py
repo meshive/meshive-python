@@ -1647,6 +1647,18 @@ def test_pod_scratch_disks():
     assert Pod.from_dict({"podName": "p-0"}).scratch_disks is None    # a server that doesn't say
 
 
+def test_pod_folder_disks():
+    from meshive import Pod
+
+    pod = Pod.from_dict({"podName": "p-0", "hasUnpreservedWorkspace": False, "scratchDisks": [],
+                         "folderDisks": ["/outputs", "/workspace/ComfyUI/models/vae"]})
+    assert pod.folder_disks == ["/outputs", "/workspace/ComfyUI/models/vae"]
+    assert pod.has_unpreserved_workspace is False and pod.scratch_disks == []
+    assert Pod.from_dict({"podName": "p-0", "folderDisks": []}).folder_disks == []
+    for d in ({}, {"folderDisks": None}, {"folderDisks": "/outputs"}):          # a server that doesn't say
+        assert Pod.from_dict({"podName": "p-0", **d}).folder_disks is None
+
+
 @pytest.mark.parametrize("kwargs", [
     dict(), dict(allow_node_migration=True, allow_data_loss=True), dict(drop_watched_folders=["/x"]),
     dict(max_price_per_hour=1), dict(name="p", allow_data_loss="false"), dict(name="p", allow_node_migration=1),

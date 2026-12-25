@@ -1168,39 +1168,80 @@ def _pod_create(client: Meshive, args: argparse.Namespace, output: str, color: b
     return 0
 
 
-# Placements that may start the pod on another node, which deletes its scratch disk.
+# Placements that may start the pod on another node, which deletes the disks Meshive made for it: its scratch disks
+# and its template's folders (outputs, inputs, models...).
 _MOVING_PLACEMENTS = ("any_node", "wait_any_node")
 _LOCAL_STAYS = "Attached local hostPath storage stays on the old node."
+_MOVING = "Moving this pod deletes"
+_IF_SERVER_MOVES = "If the server moves this pod, it deletes"
+_IF_MOVED = "If this pod moves to another machine, it deletes"
 
 
-def _move_warning(paths: Any, local_stays: bool) -> str:
-    """What a move to another node deletes: the scratch disk at `paths` (a pod's scratch_disks, or the 409's
-    scratchDiskPaths), or the scratch disk without a path when the server doesn't say where. `local_stays` adds the
+def _move_warning(scratch: Any, folders: list[str] | None = None, local_stays: bool = False, *, lead: str = _MOVING,
+                  unlisted: bool = False) -> str:
+    """What a move to another node deletes, naming every path: the scratch disks at `scratch` (a pod's scratch_disks,
+    or the 409's scratchDiskPaths) and the disks at `folders`. A scratch disk is named without a path when `unlisted`
+    (the pod has one, but the server doesn't say where) or when there is no path at all. `local_stays` adds the
     local-storage sentence, only for a pod that has local storage."""
-    names = [str(p.get("path") if isinstance(p, dict) else p) for p in paths or []]
-    where = f" at {', '.join(names)}" if names else ""
-    stays = f" {_LOCAL_STAYS}" if local_stays else ""
-    return fmt.clean(f"Moving this pod deletes its scratch disk{where} and its files.{stays}")
+    names = [str(p.get("path") if isinstance(p, dict) else p) for p in scratch or []]
+    said = [f"{lead} its scratch disk and its files."] if unlisted or not (names or folders) else []
+    if names and not folders and lead == _MOVING:
+        said.append(f"{lead} its scratch disk at {', '.join(names)} and its files.")
+    elif names or folders:
+        *first, last = dict.fromkeys([*names, *(folders or [])])
+        said.append(f"{'It also deletes' if said else lead} the files at "
+                    f"{', '.join(first)}{' and ' if first else ''}{last}.")
+    return fmt.clean(" ".join(said + ([_LOCAL_STAYS] if local_stays else [])))
+
+
+def _start_move_warning(pod: Pod, lead: str) -> str | None:
+    """What starting the pod on another node deletes. None when the pod has nothing to lose."""
+    at_risk = pod.has_unpreserved_workspace is not False
+    if not (at_risk or pod.folder_disks):
+        return None
+    return _move_warning(pod.scratch_disks, pod.folder_disks, _has_local_storage(pod), lead=lead,
+                         unlisted=at_risk and not pod.scratch_disks)
+
+
+def _update_move_warning(pod: Pod, est: PodUpdateEstimate) -> str | None:
+    """What a move that applies a change deletes, leaving out a scratch disk the estimate says the change itself
+    deletes. None when that is nothing, and for a stopped or waiting pod: its change is only saved."""
+    if pod.status in ("stopped", "waiting"):
+        return None
+    deleted = [str(w.get("message")) for w in est.warnings if w.get("code") == "deletes_scratch_disk"]
+    scratch = []
+    for path in (str(d.get("path")) for d in pod.scratch_disks or []):
+        shown = path if len(path) <= 28 else "…" + path[-27:]           # as the server's warnings write a long path
+        if f"Deletes the scratch disk at {shown} and its files." not in deleted:
+            scratch.append(path)
+    # An older server: the flag, no paths.
+    unlisted = pod.scratch_disks is None and bool(pod.has_unpreserved_workspace) and not deleted
+    if not (scratch or pod.folder_disks or unlisted):
+        return None
+    return _move_warning(scratch, pod.folder_disks, lead=_IF_MOVED, unlisted=unlisted)
 
 
 def _has_local_storage(pod: Pod) -> bool:
     return any(s.storage_type == "hostPath" for s in pod.linked_storages or [])
 
 
-def _reads_local_storage(client: Meshive | None, args: argparse.Namespace | None) -> bool:
-    """Whether the pod has attached local storage, for a 409 that names only its scratch disk. False when the pod
-    can't be read."""
+def _consent_warning(err: MeshiveAPIError, client: Meshive | None, args: argparse.Namespace | None) -> str:
+    """What the move deletes, for a 409 that lists scratch and folder disks together: the pod is read to tell whether
+    they are all scratch disks and whether it has local storage. When it can't be read, they are just files."""
+    paths = _consent_paths(err)
     if client is None or args is None:
-        return False
+        return _move_warning(None, paths)
     try:
-        return _has_local_storage(client.get_pod(args.pod_name, args.workspace))
+        pod = client.get_pod(args.pod_name, args.workspace)
     except MeshiveAPIError:
-        return False
+        return _move_warning(None, paths)
+    scratch, folders = (None, paths) if pod.folder_disks else (paths, None)
+    return _move_warning(scratch, folders, _has_local_storage(pod))
 
 
 def _migration_notes(client: Meshive | None, args: argparse.Namespace | None) -> list[str]:
     """What a move would cost this pod, for a 'Node Migration Required' refusal (whose 409 says nothing about it):
-    the scratch disk only when the pod has one, the local-storage sentence only when it has local storage.
+    the scratch and folder disks only when the pod has any, the local-storage sentence only when it has local storage.
     Nothing when the pod can't be read."""
     if client is None or args is None:
         return []
@@ -1209,10 +1250,9 @@ def _migration_notes(client: Meshive | None, args: argparse.Namespace | None) ->
     except MeshiveAPIError:
         return []
     local = _has_local_storage(pod)
-    if pod.scratch_disks:
-        return [_move_warning(pod.scratch_disks, local)]
-    if pod.scratch_disks is None and pod.has_unpreserved_workspace:     # older server: the flag, no paths
-        return [_move_warning(None, local)]
+    unlisted = pod.scratch_disks is None and bool(pod.has_unpreserved_workspace)     # older server: the flag, no paths
+    if pod.scratch_disks or pod.folder_disks or unlisted:
+        return [_move_warning(pod.scratch_disks, pod.folder_disks, local, unlisted=unlisted)]
     return [_LOCAL_STAYS] if local else []
 
 
@@ -1233,11 +1273,11 @@ def _start_placement(args: argparse.Namespace) -> str | None:
 
 
 def _start_refused_for_consent(err: ConflictError, given: str, client: Meshive, args: argparse.Namespace) -> int:
-    """The server refused a start that may move the pod because it has a scratch disk. Without
+    """The server refused a start that may move the pod because the move deletes files. Without
     --placement the CLI couldn't know in advance, so name the placement the server chose and how to consent to it."""
     detail = err.raw.get("detail") if isinstance(err.raw, dict) else None
     chosen = str((detail.get("placement") if isinstance(detail, dict) else None) or given or "PLACEMENT")
-    print(_move_warning(_consent_paths(err), _reads_local_storage(client, args)), file=sys.stderr)
+    print(_consent_warning(err, client, args), file=sys.stderr)
     if given:
         print("Error: separate data-loss consent is required: --allow-data-loss (in addition to --yes).", file=sys.stderr)
     else:
@@ -1252,26 +1292,41 @@ def _pod_action(method: str, needs_confirm: bool, question: str):
         placement = _start_placement(args) if method == "start_pod" else ""
         if placement is None:
             return 2
+        moving = placement.lower() in _MOVING_PLACEMENTS
+        consented = method == "start_pod" and bool(args.allow_data_loss)
+        if consented and (moving or not placement):
+            # The consent keeps the server from naming what a move deletes, so say it here, before the only question.
+            try:
+                warning = _start_move_warning(client.get_pod(args.pod_name, args.workspace),
+                                              _MOVING if moving else _IF_SERVER_MOVES)
+            except MeshiveAPIError:
+                if moving:
+                    raise
+                # The server may still start a pod it can't show, on its own machine; say it without the paths.
+                warning = f"{_IF_SERVER_MOVES} the files on the disks Meshive made for it (scratch disk, template folders)."
+            if warning:
+                print(warning, file=sys.stderr)
         if needs_confirm and not _confirm(args, question.format(pod=args.pod_name)):
             return 2
         extra: dict[str, Any] = {}
         if method == "start_pod":
             if placement:          # otherwise no placement is sent and the server picks what the console would
                 extra["placement"] = placement
-            extra["allow_data_loss"] = bool(getattr(args, "allow_data_loss", False))
-            if placement.lower() in _MOVING_PLACEMENTS:
+            extra["allow_data_loss"] = consented
+            if moving and not consented:
                 current = client.get_pod(args.pod_name, args.workspace)
-                if current.has_unpreserved_workspace is not False:
-                    print(_move_warning(current.scratch_disks, _has_local_storage(current)), file=sys.stderr)
-                    if not extra["allow_data_loss"]:
-                        if not sys.stdin.isatty():
-                            print("Error: separate data-loss consent is required: --allow-data-loss (in addition to --yes).",
-                                  file=sys.stderr)
-                            return 2
-                        if not _confirm(argparse.Namespace(yes=False),
-                                        f"Permanently lose the scratch disk of {args.workspace}/{args.pod_name} if it moves?"):
-                            return 2
-                        extra["allow_data_loss"] = True
+                warning = _start_move_warning(current, _MOVING)
+                if warning:
+                    print(warning, file=sys.stderr)
+                    if not sys.stdin.isatty():
+                        print("Error: separate data-loss consent is required: --allow-data-loss (in addition to --yes).",
+                              file=sys.stderr)
+                        return 2
+                    lost = "these files" if current.folder_disks else "the scratch disk"
+                    if not _confirm(argparse.Namespace(yes=False),
+                                    f"Permanently lose {lost} of {args.workspace}/{args.pod_name} if it moves?"):
+                        return 2
+                    extra["allow_data_loss"] = True
         if method == "delete_pod":
             extra["delete_local_storages"] = args.delete_local_storage or []
         try:
@@ -1654,7 +1709,7 @@ def _pod_update_refused(err: MeshiveAPIError, client: Meshive | None = None,
               "if it then asks, add --allow-data-loss.", file=sys.stderr)
         return 2
     if err.title == _CONSENT_REQUIRED:
-        print(_move_warning(_consent_paths(err), _reads_local_storage(client, args)), file=sys.stderr)
+        print(_consent_warning(err, client, args), file=sys.stderr)
         print("Error: separate data-loss consent is required: re-run with --allow-data-loss "
               "(in addition to --allow-node-migration and --yes).", file=sys.stderr)
         return 2
@@ -1673,13 +1728,20 @@ def cmd_pod_update(client: Meshive, args: argparse.Namespace, output: str, color
         return 2
     try:
         estimate = client.estimate_pod_update(args.pod_name, args.workspace, **kwargs)
+        move_warning = None
+        if args.allow_node_migration and args.allow_data_loss and set(kwargs) - _POD_UPDATE_QUALIFIERS != {"name"}:
+            # With both consents the server doesn't say what a move deletes. (A rename alone never moves the pod.)
+            move_warning = _update_move_warning(client.get_pod(args.pod_name, args.workspace), estimate)
         if args.estimate:
             _emit_estimate(output, estimate, lambda: _print_pod_update_estimate(estimate, color))
-            return 0
-        if output == "table":
+        elif output == "table":
             _print_pod_update_estimate(estimate, color)
         else:
             _print_warnings(estimate, color, sys.stderr)
+        if move_warning:
+            print(fmt.paint(f"warning: {move_warning}", "yellow", color), file=None if output == "table" else sys.stderr)
+        if args.estimate:
+            return 0
         price = f"{fmt.money_hourly(estimate.price_per_hour)}/hr"
         restart = " It restarts to apply the change." if estimate.restarts else ""
         _say_port_locks(estimate.port_locks)
@@ -2903,9 +2965,11 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
                    help="Create local storage on the pod's machine and attach it (repeatable); not for spot pods.")
     p.add_argument("--detach", action="append", metavar="STORAGE", help="Detach a storage (repeatable); its data stays.")
     p.add_argument("--allow-node-migration", action="store_true",
-                   help="Let the pod move to another machine when its machine can't fit the change.")
+                   help="Let the pod move to another machine when its machine can't fit the change. A move "
+                        "deletes files; see --allow-data-loss.")
     p.add_argument("--allow-data-loss", action="store_true",
-                   help="Separately consent to permanent loss of the pod's scratch disk if the pod moves.")
+                   help="Separately consent to permanent loss of the pod's scratch disk and its template's folders "
+                        "(outputs, models...) if the pod moves.")
     p.add_argument("--drop-watched-folder", action="append", metavar="PATH",
                    help="Agree that the change removes this watched folder (repeatable); the error names them.")
     p.add_argument("--enable-folder-saving", action="store_true",
@@ -2926,12 +2990,14 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
             p.add_argument("--placement", default=None, metavar="PLACEMENT",
                            help="same_node, any_node, wait_same_node or wait_any_node. wait_* keeps the pod waiting "
                                 "until capacity frees up; any_node and wait_any_node may move it to another node, which "
-                                "permanently deletes any scratch disk it has. Without it the server picks what the "
+                                "permanently deletes the pod's scratch disk and its template's folders (outputs, "
+                                "models...). Without it the server picks what the "
                                 "console would (same_node, or wait_same_node when its node has no room now; any_node or "
                                 "wait_any_node when its node can no longer run it) and the output shows which.")
             p.add_argument("--any-node", action="store_true", help="Short for --placement any_node.")
             p.add_argument("--allow-data-loss", action="store_true",
-                           help="Separately consent to permanent loss of the pod's scratch disk for this pod's migration.")
+                           help="Separately consent to permanent loss of the pod's scratch disk and its template's "
+                                "folders (outputs, models...) for this pod's migration.")
             _yes(p)
         if name == "pod-delete":
             p.add_argument("--delete-local-storage", action="append", metavar="STORAGE",

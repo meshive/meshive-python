@@ -1167,6 +1167,10 @@ def test_pod_update_consent_refusals_say_what_to_rerun_with(capsys, edit_client,
      ["Moving this pod deletes its scratch disk at /mnt and its files."], ["hostPath"]),
     ({"scratchDisks": [], "linkedStorages": [{"pvName": "pv-l", "mountPath": "/data", "storageType": "hostPath"}]},
      ["Attached local hostPath storage stays on the old node."], ["scratch disk"]),
+    ({"scratchDisks": [], "hasUnpreservedWorkspace": False, "folderDisks": ["/outputs", "/inputs", "/models"]},
+     ["Moving this pod deletes the files at /outputs, /inputs and /models."], ["scratch disk", "hostPath"]),
+    ({"scratchDisks": [{"path": "/workspace"}], "hasUnpreservedWorkspace": True, "folderDisks": ["/outputs"]},
+     ["Moving this pod deletes the files at /workspace and /outputs."], ["scratch disk", "hostPath"]),
 ])
 def test_pod_update_node_migration_names_only_what_the_pod_has(capsys, edit_client, monkeypatch, pod, said, not_said):
     """The 'Node Migration Required' 409 says nothing about the pod's disks: the CLI reads the pod and names the
@@ -1708,6 +1712,181 @@ def test_consent_refusals_mention_local_storage_only_when_the_pod_has_it(capsys,
         409, "Data Loss Consent Required", scratchDiskPaths=["/workspace"])))
     assert cli.main(["pod-update", "ws", "p-0", "--gpu", "RTX 4090", "--yes", "-o", "json"]) == 2
     assert ("hostPath" in capsys.readouterr().err) is says_local
+
+
+# A move deletes the pod's folder disks (outputs, inputs, models...) too. A ComfyUI pod has only those.
+COMFY_FOLDERS = ["/workspace/ComfyUI/output", "/workspace/ComfyUI/input",
+                 *(f"/workspace/ComfyUI/models/kind-{i}" for i in range(14))]
+COMFY_POD = {"status": "running", **NO_SCRATCH_POD, "folderDisks": COMFY_FOLDERS}
+MIXED_POD = {"status": "running", **SCRATCH_POD, "folderDisks": ["/outputs", "/inputs"]}
+UNLISTED_SCRATCH_POD = {"hasUnpreservedWorkspace": True, "scratchDisks": [], "folderDisks": ["/outputs"]}
+
+
+@pytest.mark.parametrize("pod, said", [
+    (MIXED_POD, "Moving this pod deletes the files at /workspace, /outputs and /inputs."),
+    ({**NO_SCRATCH_POD, "folderDisks": ["/outputs"]}, "Moving this pod deletes the files at /outputs."),
+    (COMFY_POD, f"Moving this pod deletes the files at {', '.join(COMFY_FOLDERS[:-1])} and {COMFY_FOLDERS[-1]}."),
+    (UNLISTED_SCRATCH_POD, "Moving this pod deletes its scratch disk and its files. "
+                           "It also deletes the files at /outputs."),
+])
+def test_pod_start_names_every_folder_a_move_deletes(capsys, monkeypatch, pod, said):
+    _pod_with(monkeypatch, pod)
+    monkeypatch.setattr("sys.stdin", _Tty("y\nn\n"))                  # yes to the billing, no to the loss
+    assert cli.main(["pod-start", "ws", "p-0", "--any-node"]) == 2
+    err = capsys.readouterr().err
+    assert said in err and "Permanently lose these files of ws/p-0 if it moves?" in err
+    assert all(c[0] != "pod_action" for c in FakeClient.instances[-1].calls)
+    monkeypatch.setattr("sys.stdin", _Tty("y\ny\n"))
+    assert cli.main(["pod-start", "ws", "p-0", "--any-node"]) == 0
+    assert _last("pod_action")[2] == {"placement": "any_node", "allow_data_loss": True}
+
+
+def test_pod_start_move_of_a_folder_only_pod_needs_consent_too(capsys, non_tty, monkeypatch):
+    _pod_with(monkeypatch, COMFY_POD)
+    assert cli.main(["pod-start", "ws", "p-0", "--placement", "wait_any_node", "--yes"]) == 2
+    err = capsys.readouterr().err
+    assert all(path in err for path in COMFY_FOLDERS) and "separate data-loss consent is required" in err
+    assert all(c[0] != "pod_action" for c in FakeClient.instances[-1].calls)
+    # With the consent it starts, and still says what the move deletes.
+    assert cli.main(["pod-start", "ws", "p-0", "--any-node", "--allow-data-loss", "--yes"]) == 0
+    err = capsys.readouterr().err
+    assert all(path in err for path in COMFY_FOLDERS) and "scratch disk" not in err
+
+
+def test_pod_start_with_the_consent_flag_names_the_loss_before_its_only_question(capsys, monkeypatch):
+    _pod_with(monkeypatch, MIXED_POD)
+    for placement in ([], ["--any-node"]):
+        monkeypatch.setattr("sys.stdin", _Tty("n\n"))
+        assert cli.main(["pod-start", "ws", "p-0", "--allow-data-loss", *placement]) == 2
+        err = capsys.readouterr().err
+        assert 0 <= err.find("/workspace, /outputs and /inputs") < err.find("[y/N]"), err
+
+
+@pytest.mark.parametrize("pod, said", [
+    (MIXED_POD, "If the server moves this pod, it deletes the files at /workspace, /outputs and /inputs."),
+    ({**NO_SCRATCH_POD, "folderDisks": ["/outputs"]}, "If the server moves this pod, it deletes the files at /outputs."),
+    (SCRATCH_POD, "If the server moves this pod, it deletes the files at /workspace."),
+    ({"hasUnpreservedWorkspace": True}, "If the server moves this pod, it deletes its scratch disk and its files."),
+    (NO_SCRATCH_POD, None),
+    ({**NO_SCRATCH_POD, "folderDisks": []}, None),
+])
+def test_pod_start_consent_without_a_placement_names_what_a_move_would_delete(capsys, non_tty, monkeypatch, pod, said):
+    _pod_with(monkeypatch, pod)
+    assert cli.main(["pod-start", "ws", "p-0", "--allow-data-loss", "--yes"]) == 0
+    assert _last("pod_action")[2] == {"allow_data_loss": True}
+    assert capsys.readouterr().err == (f"{said}\n" if said else "")
+
+
+def test_pod_start_consent_for_a_pod_the_server_cannot_show(capsys, non_tty, monkeypatch):
+    """The server can start a pod it can't show on its own machine, so without a placement the start is still sent."""
+    def get_pod(self, *args, **kwargs):
+        raise NotFoundError(404, "Pod Not Found")
+    monkeypatch.setattr(FakeClient, "get_pod", get_pod)
+    assert cli.main(["pod-start", "ws", "p-0", "--allow-data-loss", "--yes"]) == 0
+    assert _last("pod_action")[2] == {"allow_data_loss": True}
+    assert capsys.readouterr().err == ("If the server moves this pod, it deletes the files on the disks Meshive made for "
+                                       "it (scratch disk, template folders).\n")
+    # A move asked for by name still needs the paths first.
+    assert cli.main(["pod-start", "ws", "p-0", "--any-node", "--allow-data-loss", "--yes"]) != 0
+    assert not [call for call in FakeClient.instances[-1].calls if call[0] == "pod_action"]
+
+
+@pytest.mark.parametrize("placement", ["same_node", "wait_same_node"])
+def test_pod_start_on_its_own_node_says_nothing_about_a_move(capsys, non_tty, monkeypatch, placement):
+    _pod_with(monkeypatch, MIXED_POD)
+    assert cli.main(["pod-start", "ws", "p-0", "--placement", placement, "--allow-data-loss", "--yes"]) == 0
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("pod, paths, said", [
+    ({**NO_SCRATCH_POD, "folderDisks": ["/outputs", "/models"]}, ["/outputs", "/models"],
+     "Moving this pod deletes the files at /outputs and /models."),
+    (MIXED_POD, ["/workspace", "/outputs", "/inputs"],
+     "Moving this pod deletes the files at /workspace, /outputs and /inputs."),
+    ({**SCRATCH_POD, "folderDisks": []}, ["/workspace"],
+     "Moving this pod deletes its scratch disk at /workspace and its files."),
+    (None, ["/outputs"], "Moving this pod deletes the files at /outputs."),          # the pod can't be read
+])
+def test_consent_refusals_call_only_a_scratch_disk_a_scratch_disk(capsys, non_tty, edit_client, monkeypatch, pod, paths,
+                                                                  said):
+    """The 409 lists scratch and folder disks together in scratchDiskPaths."""
+    from meshive.exceptions import ConflictError
+    if pod is None:
+        monkeypatch.setattr(FakeClient, "get_pod", _fake("get_pod", _refusal(404, "Not Found")))
+    else:
+        _pod_with(monkeypatch, pod)
+    _start_returns(monkeypatch, error=ConflictError(409, "consent required", title="Data Loss Consent Required",
+                                                    raw={"detail": {"placement": "any_node", "scratchDiskPaths": paths}}))
+    assert cli.main(["pod-start", "ws", "p-0", "--yes"]) == 2
+    assert capsys.readouterr().err.splitlines()[0] == said
+    monkeypatch.setattr(FakeClient, "estimate_pod_update", _fake("estimate_pod_update", _refusal(
+        409, "Data Loss Consent Required", scratchDiskPaths=paths)))
+    assert cli.main(["pod-update", "ws", "p-0", "--gpu", "RTX 4090", "--allow-node-migration", "--yes"]) == 2
+    assert capsys.readouterr().err.splitlines()[0] == said
+
+
+MOVE_FLAGS = ["--gpu", "RTX 4090", "--allow-node-migration", "--allow-data-loss"]
+
+
+def test_pod_update_with_both_consents_names_what_a_move_deletes(capsys, edit_client, monkeypatch):
+    """The consent skips the server's 409, and the estimate's warnings never say what a move deletes."""
+    _pod_with(monkeypatch, MIXED_POD)
+    said = "warning: If this pod moves to another machine, it deletes the files at /workspace, /outputs and /inputs."
+    assert cli.main(["pod-update", "ws", "p-0", *MOVE_FLAGS, "--estimate"]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == said
+    for output in ("json", "name"):                                  # stdout stays the payload
+        for extra in (["--estimate"], ["--yes"]):
+            assert cli.main(["pod-update", "ws", "p-0", *MOVE_FLAGS, *extra, "-o", output]) == 0
+            out = capsys.readouterr()
+            assert said in out.err.splitlines() and "If this pod moves" not in out.out
+    monkeypatch.setattr("sys.stdin", _Tty("n\n"))
+    assert cli.main(["pod-update", "ws", "p-0", *MOVE_FLAGS]) == 2                # said before the question
+    assert said in capsys.readouterr().out.splitlines()
+    assert all(c[0] != "update_pod" for c in FakeClient.instances[-1].calls)
+
+
+LONG_PATH = "/workspace/a-very-long-folder-name/cache"
+
+
+@pytest.mark.parametrize("pod, deletes, said", [
+    (COMFY_POD, [], f"the files at {', '.join(COMFY_FOLDERS[:-1])} and {COMFY_FOLDERS[-1]}."),
+    # The edit itself deletes the scratch disk, and the server already says so (it shortens a long path).
+    (MIXED_POD, ["/workspace"], "the files at /outputs and /inputs."),
+    ({**SCRATCH_POD, "status": "running"}, ["/workspace"], None),
+    ({**SCRATCH_POD, "status": "running", "scratchDisks": [{"path": LONG_PATH}]}, ["…" + LONG_PATH[-27:]], None),
+    ({"hasUnpreservedWorkspace": True, "status": "running"}, [], "its scratch disk and its files."),   # older server
+    ({**NO_SCRATCH_POD, "status": "running", "folderDisks": []}, [], None),
+    ({**MIXED_POD, "status": "stopped"}, [], None),                      # only saved: it doesn't move
+    ({**MIXED_POD, "status": "waiting"}, [], None),
+])
+def test_pod_update_move_warning_only_for_what_the_move_deletes(capsys, edit_client, monkeypatch, pod, deletes, said):
+    _pod_with(monkeypatch, pod)
+    warnings = [{"code": "deletes_scratch_disk", "message": f"Deletes the scratch disk at {path} and its files."}
+                for path in deletes]
+    monkeypatch.setattr(FakeClient, "estimate_pod_update", _fake("estimate_pod_update", lambda: PodUpdateEstimate.from_dict(
+        {**POD_UPDATE_ESTIMATE, "warnings": warnings})))
+    assert cli.main(["pod-update", "ws", "p-0", *MOVE_FLAGS, "--yes"]) == 0
+    moves = [line for line in capsys.readouterr().out.splitlines() if "If this pod moves" in line]
+    assert moves == ([f"warning: If this pod moves to another machine, it deletes {said}"] if said else [])
+
+
+@pytest.mark.parametrize("argv", [["--gpu", "RTX 4090"], ["--gpu", "RTX 4090", "--allow-node-migration"],
+                                  ["--gpu", "RTX 4090", "--allow-data-loss"],
+                                  ["--name", "new-name", "--allow-node-migration", "--allow-data-loss"]])
+def test_pod_update_that_cannot_move_unasked_does_not_read_the_pod(capsys, edit_client, monkeypatch, argv):
+    monkeypatch.setattr(FakeClient, "get_pod", _fake("get_pod", _refusal(404, "Not Found")))
+    assert cli.main(["pod-update", "ws", "p-0", *argv, "--yes"]) == 0
+    out = capsys.readouterr()
+    assert "If this pod moves" not in out.out + out.err
+
+
+def test_move_flags_help_mentions_the_template_folders(capsys):
+    for command, count in (("pod-start", 2), ("pod-update", 1)):
+        with pytest.raises(SystemExit):
+            cli.main([command, "--help"])
+        out = " ".join(capsys.readouterr().out.split())
+        assert out.count("its template's folders (outputs, models...)") == count, out
+    assert "A move deletes files; see --allow-data-loss." in out
 
 
 def test_pod_update_preview_names_a_new_local_volume(capsys, edit_client, monkeypatch):

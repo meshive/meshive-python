@@ -2459,9 +2459,12 @@ class Meshive(_BaseClient):
         console would: wait_any_node for a pod already waiting for any node; any_node, or wait_any_node if no node has
         room now, when its original node can no longer run its configuration; otherwise same_node, or wait_same_node
         if that node has no room now. The result's `placement` says which one was used.
-        Moving to another node (any_node, wait_any_node) permanently deletes any scratch disk the pod has;
+        Moving to another node (any_node, wait_any_node) permanently deletes the disks Meshive made for the pod: its
+        scratch disks and its template's folders (outputs, inputs, models...; see Pod.scratch_disks and
+        Pod.folder_disks). Storage you created is not deleted.
         allow_data_loss=True is a separate data-loss consent for this pod/move request. Without it such a start is
-        refused with ConflictError 'Data Loss Consent Required', whose raw["detail"]["placement"] names the placement."""
+        refused with ConflictError 'Data Loss Consent Required', whose raw["detail"]["placement"] names the placement
+        and raw["detail"]["scratchDiskPaths"] lists every path the move deletes."""
         workspace = self._workspace_or_default(workspace)
         data = self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/start",
                              params=_write.start_pod_params(_query_value(workspace, "workspace"), placement, allow_data_loss),
@@ -2498,7 +2501,9 @@ class Meshive(_BaseClient):
                             lock_public_ports: bool = True) -> PodUpdateEstimate:
         """What update_pod would change, whether a running pod restarts, and the new hourly price — changes nothing
         (read scope is enough). Same arguments as update_pod. `port_locks` lists the lock values the change would
-        send, and a lock the server can't give is refused here as it would be by update_pod."""
+        send, and a lock the server can't give is refused here as it would be by update_pod.
+        With allow_node_migration=True, leave allow_data_loss out to be told what a move deletes (ConflictError 'Data
+        Loss Consent Required'); with it the estimate does not say."""
         workspace = self._workspace_or_default(workspace)
         params = {"workspace": _query_value(workspace, "workspace")}
         body = _write.pod_update_body(
@@ -2557,7 +2562,8 @@ class Meshive(_BaseClient):
         Some changes are refused until consent is given — ask the user, then call again with it:
         ConflictError 'Node Migration Required' (the pod's machine can't fit the change; allow_node_migration=True
         lets it move to another machine), ConflictError 'Data Loss Consent Required' (the move deletes the pod's
-        scratch disk; allow_data_loss=True as well), and MeshiveAPIError 400 whose
+        scratch disks and its template's folders; raw["detail"]["scratchDiskPaths"] lists them; allow_data_loss=True
+        as well), and MeshiveAPIError 400 whose
         raw["detail"]["code"] is "harvest_roots_orphaned" (the change removes the watched folders in
         raw["detail"]["paths"]; pass them as drop_watched_folders). ConflictError 'Resource values need
         confirmation' (an older pod) asks for ram_gb to be passed explicitly. Other refusals ('Nothing To Change',
@@ -5690,9 +5696,12 @@ class AsyncMeshive(_BaseClient):
         console would: wait_any_node for a pod already waiting for any node; any_node, or wait_any_node if no node has
         room now, when its original node can no longer run its configuration; otherwise same_node, or wait_same_node
         if that node has no room now. The result's `placement` says which one was used.
-        Moving to another node (any_node, wait_any_node) permanently deletes any scratch disk the pod has;
+        Moving to another node (any_node, wait_any_node) permanently deletes the disks Meshive made for the pod: its
+        scratch disks and its template's folders (outputs, inputs, models...; see Pod.scratch_disks and
+        Pod.folder_disks). Storage you created is not deleted.
         allow_data_loss=True is a separate data-loss consent for this pod/move request. Without it such a start is
-        refused with ConflictError 'Data Loss Consent Required', whose raw["detail"]["placement"] names the placement."""
+        refused with ConflictError 'Data Loss Consent Required', whose raw["detail"]["placement"] names the placement
+        and raw["detail"]["scratchDiskPaths"] lists every path the move deletes."""
         workspace = await self._aworkspace_or_default(workspace)
         data = await self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/start",
                              params=_write.start_pod_params(_query_value(workspace, "workspace"), placement, allow_data_loss),

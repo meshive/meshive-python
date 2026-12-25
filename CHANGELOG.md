@@ -12,6 +12,28 @@ Upgrade with:
 pip install -U meshive
 ```
 
+## Unreleased
+
+### Added
+
+- **`Pod.folder_disks`** lists the paths of the disks Meshive made for the template's folders (outputs, inputs,
+  models...). Moving the pod to another machine deletes them, as it does the disks in `Pod.scratch_disks`;
+  `has_unpreserved_workspace` covers only the scratch disks. `[]` when the pod has none, None from a server that
+  doesn't say.
+
+### Fixed
+
+- **A move says every path it deletes.** The CLI named only the scratch disk, so you could agree to a move without
+  hearing that folders such as `/outputs` or ComfyUI's models go too. Storage you created is not deleted.
+  - `meshive pod-start` with `any_node` or `wait_any_node` lists the folders as well, and asks for the data-loss
+    consent (`--allow-data-loss`) before it moves a pod that has only folders.
+  - `meshive pod-start --allow-data-loss` without a placement, and `meshive pod-update` with both
+    `--allow-node-migration` and `--allow-data-loss`, now warn about what a move would delete. Before, they said
+    nothing.
+  - The messages after "Node Migration Required" and "Data Loss Consent Required" list the folders and no longer call
+    them a scratch disk.
+  - The help and docstrings of these commands and of `start_pod`, `update_pod` and `estimate_pod_update` say it too.
+
 ## v1.18.0
 
 ### Added

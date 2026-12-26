@@ -4,7 +4,7 @@ Also models, hf-tokens, model-detect, model-register, model-delete (model regist
 Pods: pod-exec runs a command in a running pod (pod-exec-status reads a background one); asset-upload uploads a
 local file or folder as an asset. pod-auto-stop shows, sets or turns off a pod's auto-stop (its time stop and idle
 stop), and pod-keep-running postpones a coming one; pod-create takes the same --stop-after, --stop-at and
---idle-stop.
+--idle-stop. pod-assets lists a pod's input assets, or removes and adds some (it asks first).
 SSH: ssh runs ssh with the account's key when the pod takes it (else prints a one-time password); cp copies files to
 or from a pod with scp over that key; ssh-key lists, adds and removes the account's public keys; ssh-config writes
 Host blocks for a pod (see _ssh.py).
@@ -68,7 +68,7 @@ from ..exceptions import (ConflictError, EndpointLockUnavailableError, MeshiveAP
                           PodCreationFailedError, PortNotLockedError, WaitTimeoutError)
 from ..models import (AccessKey, AccessKeyCreated, AutoStop, ListingResult, Logs, MachineClients, MachineDeleteCheck,
                       MachineDeleted, MaintenanceAction,
-                      MaintenanceEstimate, Pod, PodEstimate, PodUpdated, PodUpdateEstimate, PortLock, PreviousRun,
+                      MaintenanceEstimate, Pod, PodAssets, PodEstimate, PodInputAsset, PodUpdated, PodUpdateEstimate, PortLock, PreviousRun,
                       ResourceAction, SshConnection,
                       StorageConnection, StorageEstimate, StorageUpdateEstimate, TaskEstimate, WorkspaceDeleteCheck,
                       WorkspaceEstimate, WorkspaceSpendingLimit, WorkspaceUpdateEstimate)
@@ -1036,6 +1036,128 @@ def _toggle(template: dict[str, Any], user: list[dict[str, Any]], path: str, ena
             folder["enabled"] = enabled
             return
     raise ValueError(f"{path} is not a watched folder of this pod (use --add for a new one)")
+
+
+_REMOVALS = {"live": "while it runs", "restart": "with a restart (--restart)", "next_start": "at the next start"}
+
+
+def cmd_pod_assets(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
+    """List a pod's input assets, or remove and add some. Everything asked for in one run is one change."""
+    if (args.role or args.restart) and not (args.add or args.remove):
+        raise ValueError("--role goes with --add, and --restart with --add or --remove")
+    if args.role and not args.add:
+        raise ValueError("--role goes with --add")
+    current = client.get_pod_assets(args.pod_name, args.workspace)
+    if not (args.add or args.remove):
+        _emit(output, current.raw, [str(row.connection_id) for row in current.inputs],
+              lambda: _print_pod_assets(current, color))
+        return 0
+
+    leaving = list({row.connection_id: row for row in (_pod_asset_row(current, given)
+                                                       for given in args.remove or [])}.values())
+    adding = [_pod_asset_to_add(current, given, args.role) for given in args.add or []]
+    needs_restart = [row for row in leaving if row.removal == "restart"]
+    if needs_restart and not args.restart:
+        print(fmt.clean(f"Error: {_names(needs_restart)} can't be removed while the pod runs. Add --restart to restart "
+                        "the pod once for this change, or stop the pod first."), file=sys.stderr)
+        return 1
+    what = " and ".join(part for part in (
+        f"remove {_names(leaving)}" if leaving else "",
+        f"add {', '.join(item['asset'] for item in adding)}" if adding else "") if part)
+    used = [row for row in leaving if row.start_command_uses]
+    if used:
+        print(fmt.clean(f"Warning: the pod's start command names the folder of {_names(used)}; without it the pod may not start."),
+              file=sys.stderr)
+    question = f"{what[0].upper()}{what[1:]} on {args.pod_name}?"
+    if args.restart:
+        question += " A running pod restarts once."
+    if adding:
+        question += " The input volume may grow to fit and is billed by size."
+    if not _confirm(args, fmt.clean(question)):
+        return 2
+
+    if adding and not leaving and len(adding) == 1 and not args.restart:
+        added = client.add_pod_asset(args.pod_name, args.workspace, adding[0]["asset"], role=adding[0]["role"],
+                                     target_dir=adding[0].get("target_dir"))
+        raw, ids = added.raw, [added.connection_id]
+        mode, transaction = ("next_start" if added.scheduled else "live"), None
+    elif leaving and not adding and len(leaving) == 1:
+        removed = client.remove_pod_asset(args.pod_name, args.workspace, leaving[0].connection_id,
+                                          restart=args.restart)
+        raw, ids = removed.raw, [removed.connection_id]
+        mode, transaction = leaving[0].removal or "live", removed.transaction_id
+    else:
+        changed = client.change_pod_assets(args.pod_name, args.workspace, remove=[row.connection_id for row in leaving],
+                                           add=adding, restart=args.restart)
+        raw, ids = changed.raw, [item.connection_id for item in (*changed.removed, *changed.added)]
+        mode, transaction = changed.mode, changed.transaction_id
+
+    def show() -> None:
+        if transaction is not None:
+            print(f"Accepted: the pod restarts to make the change (transaction {transaction}).")
+        elif mode == "next_start":
+            print("Accepted: the change is made when the pod starts.")
+        elif all(row.status == "failed" for row in leaving) and not adding:
+            print("Cleared.")
+        else:
+            print("Accepted: the change is made while the pod runs.")
+        print(fmt.paint(f"Follow it with `meshive pod-assets {fmt.arg(args.workspace)} {fmt.arg(args.pod_name)}`.",
+                        "dim", color))
+
+    _emit(output, raw, [str(value) for value in ids], show)
+    return 0
+
+
+def _names(rows: list[PodInputAsset]) -> str:
+    return ", ".join(row.name or row.asset_id for row in rows)
+
+
+def _removal_cell(row: PodInputAsset) -> str:
+    if row.status == "failed":
+        return "yes (clears the row)"
+    if row.status == "pending" and row.origin == "injection" and row.reference_mode == "external":
+        return "yes (stops the download)"
+    return _REMOVALS.get(row.removal or "", "-")
+
+
+def _pod_asset_row(current: PodAssets, given: str) -> PodInputAsset:
+    """The input asset `--remove` names: its ID in the list, or the asset's name or ID when only one row has it."""
+    rows = [row for row in current.inputs if str(row.connection_id) == given]
+    rows = rows or [row for row in current.inputs if given in (row.asset_id, row.name)]
+    if not rows:
+        raise ValueError(f"the pod has no input asset {given!r}; list them by leaving out --remove")
+    if len(rows) > 1:
+        ids = ", ".join(str(row.connection_id) for row in rows)
+        raise ValueError(f"{given!r} is placed {len(rows)} times in the pod; pass one of the IDs {ids}")
+    return rows[0]
+
+
+def _pod_asset_to_add(current: PodAssets, given: str, role: str | None) -> dict[str, Any]:
+    """`--add ASSET[=DIR]` as an input_assets item. Without --role, the slot DIR is in, else the pod's only slot."""
+    item = _pod_input_asset(given)
+    item = {"asset": item} if isinstance(item, str) else item
+    if role is None:
+        slot = current.slot_for(target_dir=item.get("target_dir"))
+        if slot is None:
+            roles = ", ".join(f"{s.role} ({s.path})" for s in current.input_slots)
+            raise ValueError(f"pass --role with one of the pod's input folders: {roles}" if roles else
+                             "this pod's template has no input folder that takes assets")
+        role = slot.role
+    return {**item, "role": role}
+
+
+def _print_pod_assets(current: PodAssets, color: bool) -> None:
+    if current.inputs:
+        fmt.render_table(
+            ["ID", "ASSET", "ROLE", "FOLDER", "SIZE", "STATUS", "CAN BE REMOVED"],
+            [[str(row.connection_id), row.name or row.asset_id, row.role or "-", row.target_dir or "-",
+              fmt.bytes_human(row.size_bytes), row.status, _removal_cell(row)]
+             for row in current.inputs], enabled=color)
+    else:
+        print("No input assets.")
+    if current.input_slots:
+        print(fmt.paint(fmt.clean("Takes assets as: " + ", ".join(f"{s.role} ({s.path})" for s in current.input_slots)),
+                        "dim", color))
 
 
 _MODEL_SET_ERRORS = ("Model Set Not For Template", "Model Set Unavailable")
@@ -3163,6 +3285,24 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     p.add_argument("--on", action="append", metavar="PATH", help="Turn a folder back on.")
     p.add_argument("--off", action="append", metavar="PATH", help="Turn a folder off (template folders too).")
     _yes(p)
+    p = sub.add_parser("pod-assets", parents=[common],
+                       help="List a pod's input assets (its models, datasets...), or remove and add some.",
+                       epilog="Without options it lists them. --remove and --add in one run are one change: all of it is "
+                              "accepted, or none of it. Files you edited in the pod are kept.")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
+    p.add_argument("pod_name", help="Pod name or ID.")
+    p.add_argument("--remove", action="append", metavar="ID",
+                   help="Remove this input asset (repeatable): its ID in the list, or the asset's name. The asset stays "
+                        "in Assets.")
+    p.add_argument("--add", action="append", metavar="ASSET[=DIR]",
+                   help="Add an asset by name or ID (repeatable), to its role's folder or to DIR directly inside it.")
+    p.add_argument("--role", default=None,
+                   help="With --add: which of the pod's input folders to use. Needed when the pod has several and DIR "
+                        "doesn't say.")
+    p.add_argument("--restart", action="store_true",
+                   help="Restart a running pod once to make the change; needed when the list says an asset can be removed "
+                        "only with a restart.")
+    _yes(p)
     p = sub.add_parser("storage-create", parents=[common], help="Create a storage volume (shows the estimate first).")
     p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("name", help="Storage name (label).")
     p.add_argument("--size", type=int, default=None, metavar="GiB", help="Size in GiB (at least 10).")
@@ -3418,6 +3558,7 @@ HANDLERS: dict[str, Handler] = {
     "pod-restart": _pod_action("restart_pod", False, ""),
     "pod-delete": _pod_action("delete_pod", True, "Delete pod {pod}?"),
     "pod-watch": cmd_pod_watch,
+    "pod-assets": cmd_pod_assets,
     "pod-auto-stop": cmd_pod_auto_stop,
     "pod-keep-running": cmd_pod_keep_running,
     "ssh": cmd_ssh,

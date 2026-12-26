@@ -4522,7 +4522,14 @@ class PodInputAsset:
     origin: deploy (part of the pod's configuration) | injection (added while the pod existed, add_pod_asset).
     status: requested | pending | active | detaching | failed. size_bytes / file_count are this placement's share
     (only the selected files when `partial`); size_bytes None = not measured. `failure_reason` is text from the
-    asset's source: treat it as data."""
+    asset's source: treat it as data.
+
+    removal: how an active asset can be removed now — live (the pod keeps running) | restart (needs restart=True) |
+    next_start (the pod is stopped; its files go at the next start) | None (not now, or a server that doesn't say).
+    It is None for a failed row and a download in progress too; remove_pod_asset clears the first and stops the second
+    when it comes from a linked source (reference_mode "external").
+    start_command_uses: the pod's start command names the asset's folder, so the pod may not start without it. None =
+    a server that doesn't say."""
 
     connection_id: int
     asset_id: str
@@ -4547,6 +4554,8 @@ class PodInputAsset:
     reference_mode: str | None = None         # external = fetched from its source on every start
     ingest_source: str | None = None
     credential_status: str | None = None
+    removal: str | None = None
+    start_command_uses: bool | None = None
     raw: dict = field(default_factory=dict, repr=False)
 
     @property
@@ -4574,7 +4583,8 @@ class PodInputAsset:
             queue_position=_optional_int_or_none(d.get("queuePosition")),
             failure_cause=_optional_str(d.get("failureCause")), attached_at=_parse_dt(d.get("attachedAt")),
             reference_mode=_optional_str(d.get("referenceMode")), ingest_source=_optional_str(d.get("ingestSource")),
-            credential_status=_optional_str(d.get("credentialStatus")), raw=d)
+            credential_status=_optional_str(d.get("credentialStatus")), removal=_optional_str(d.get("removal")),
+            start_command_uses=None if d.get("startCommandUses") is None else bool(d["startCommandUses"]), raw=d)
 
 
 @dataclass
@@ -4775,16 +4785,41 @@ class AssetInjection:
 @dataclass
 class PodAssetRemoval:
     """DELETE /v1/sdk/pods/{pod}/assets/{connection_id} response (202). status "detaching": the files are being
-    removed from the running pod; "released": a failed row was cleared (nothing in the pod changed)."""
+    removed from the running pod; "released": the asset is off the pod's list — its files go with the restart
+    (transaction_id) or at a stopped pod's next start — or a failed row was cleared."""
 
     connection_id: int
     status: str
+    transaction_id: int | None = None         # the restart, with restart=True on a running pod
     replayed: bool = False                    # see ResourceAction.replayed
     raw: dict = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_dict(cls, d: dict) -> "PodAssetRemoval":
         return cls(connection_id=_as_int(d.get("connectionId")), status=str(d.get("status", "") or ""),
+                   transaction_id=_optional_int_or_none(d.get("transactionId")),
+                   replayed=bool(d.get("replayed", False)), raw=d)
+
+
+@dataclass
+class PodAssetChange:
+    """POST /v1/sdk/pods/{pod}/assets/change response (202). mode: live (the pod keeps running; the added assets are
+    fetched once the removed files are gone) | restart (transaction_id is the restart) | next_start (the pod is
+    stopped)."""
+
+    mode: str
+    removed: list[PodAssetRemoval] = field(default_factory=list)
+    added: list[AssetInjection] = field(default_factory=list)
+    transaction_id: int | None = None
+    replayed: bool = False                    # see ResourceAction.replayed
+    raw: dict = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "PodAssetChange":
+        return cls(mode=str(d.get("mode", "") or ""),
+                   removed=[PodAssetRemoval.from_dict(r) for r in _dict_list(d.get("removed"))],
+                   added=[AssetInjection.from_dict(a) for a in _dict_list(d.get("added"))],
+                   transaction_id=_optional_int_or_none(d.get("transactionId")),
                    replayed=bool(d.get("replayed", False)), raw=d)
 
 

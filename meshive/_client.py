@@ -100,6 +100,7 @@ from .models import (
     AssetInjection,
     AssetServeFacts,
     AttachPlan,
+    PodAssetChange,
     PodAssetRemoval,
     PodAssets,
     FileDownload,
@@ -553,6 +554,13 @@ def _reference_objects_params(sub_prefix: str, continuation_token: str | None) -
     params: dict[str, Any] = {"subPrefix": sub_prefix}
     if continuation_token is not None:
         params["continuationToken"] = _query_value(continuation_token, "continuation_token")
+    return params
+
+
+def _pod_asset_removal_params(workspace: str, restart: bool) -> dict[str, Any]:
+    params = {"workspace": _query_value(workspace, "workspace")}
+    if _write._flag(restart, "restart"):
+        params["restart"] = "true"
     return params
 
 
@@ -1107,7 +1115,11 @@ def _may_resend(only_if_not_started: bool, *, exc: BaseException | None = None,
                 response: httpx.Response | None = None) -> bool:
     """Whether a failed attempt may be resent at all (the retry budget and backoff are decided separately).
     only_if_not_started: the write may not be repeated once the server has started on it — a long-running request,
-    or one the server doesn't deduplicate (a new access key) — so it is resent only when it surely never started."""
+    or one the server doesn't deduplicate (a new access key) — so it is resent only when it surely never started.
+    Never resent: a change the server took back because the pod's restart didn't start. Its key is spent, so a resend
+    would hide that answer behind 'Operation Outcome Unknown'."""
+    if response is not None and response.status_code == 503 and b"restart_not_started" in response.content:
+        return False
     if not only_if_not_started:
         return True
     if exc is not None:
@@ -2551,7 +2563,7 @@ class Meshive(_BaseClient):
         watch folders on it (get_watched_folders says editable_reason "no_sidecar"); it needs storage on the pod.
         add_input_assets adds Asset Hub assets (create_pod's input_assets items) and remove_input_assets removes
         input assets by connection_id (get_pod_assets); the input volume is sized for the new set and billed by size.
-        This restarts the pod — add_pod_asset / remove_pod_asset change one without a restart. A connection_id that
+        This restarts the pod — add_pod_asset, remove_pod_asset and change_pod_assets change them without a restart where the pod can. A connection_id that
         isn't an active input asset of the pod is a MeshiveAPIError 400 ('Input Asset Not Found'); a ConflictError
         'Asset configuration changed' means something changed the pod's assets meanwhile: estimate again.
 
@@ -3610,24 +3622,52 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "pod assets") from None
         return AssetInjection.from_dict(data)
 
-    def remove_pod_asset(self, pod_name: str, workspace: str | None, connection_id: int, *,
+    def remove_pod_asset(self, pod_name: str, workspace: str | None, connection_id: int, *, restart: bool = False,
                          idempotency_key: str | None = None) -> PodAssetRemoval:
-        """Remove an asset placed in a pod without restarting it (DELETE /pods/{pod_name}/assets/{connection_id}?
-        workspace=, 202), like the console's Remove now and Cancel: an asset added while the pod runs has its files
-        deleted from the pod, a download in progress is stopped, a failed row is cleared (also on a deleted pod). The
-        asset stays in Asset Hub; freed space isn't billed back. Files of a pod that isn't running can't be deleted
-        (ConflictError 'Pod Not Running'). An asset that is part of the pod's configuration is refused
-        (ConflictError 'Part Of Pod Configuration'): use update_pod(remove_input_assets=...), which restarts it.
-        Admin or billing role."""
+        """Remove an asset from a pod (DELETE /pods/{pod_name}/assets/{connection_id}?workspace=, 202), like the
+        console's Remove and Cancel. It works for assets the pod was deployed with and for ones added later. The
+        asset's `removal` (get_pod_assets) says how: "live" deletes its files while the pod runs; "restart" needs
+        restart=True, which restarts the pod once (PodAssetRemoval.transaction_id), and is refused without it
+        (ConflictError 'Restart Required'); "next_start" is a stopped pod, whose files go when it starts. A download in
+        progress is stopped, and a failed row is cleared (also on a deleted pod).
+
+        The asset stays in Asset Hub, files you edited in the pod are kept, and freed space isn't billed back. The last
+        asset of a folder the template needs can't be removed, only replaced (ConflictError 'Folder Needs An Asset':
+        use change_pod_assets). A 503 'Restart Not Started' means nothing changed: call again in a moment. A server that can't remove an asset the pod was deployed with refuses it (ConflictError
+        'Part Of Pod Configuration'): use update_pod(remove_input_assets=...). Admin or billing role."""
         workspace = self._workspace_or_default(workspace)
         try:
             data = self._send("DELETE", f"/pods/{_path_segment(pod_name, 'pod_name')}/assets/"
                                         f"{_int_segment(connection_id, 'connection_id')}",
-                              params={"workspace": _query_value(workspace, "workspace")},
-                              idempotency_key=idempotency_key)
+                              params=_pod_asset_removal_params(workspace, restart), idempotency_key=idempotency_key)
         except MeshiveAPIError as err:
             raise _not_supported(err, "pod assets") from None
         return PodAssetRemoval.from_dict(data)
+
+    def change_pod_assets(self, pod_name: str, workspace: str | None = None, *,
+                          remove: int | Iterable[int] | None = None, add: Any = None, restart: bool = False,
+                          idempotency_key: str | None = None) -> PodAssetChange:
+        """Remove and add a pod's assets in one change (POST /pods/{pod_name}/assets/change?workspace=, 202), like the
+        console's Replace and its model set change: all of it is accepted, or none of it. `remove` takes connection_ids
+        (get_pod_assets), `add` create_pod's input_assets items — {"asset", "role", "target_dir"?, "paths"?,
+        "strip_prefix"?} — each with a role. A place an asset leaves counts as free, so this also replaces the only
+        asset of a folder.
+
+        On a running pod the removed files are deleted first and the added ones fetched after, without a restart. When
+        a removed asset's `removal` is "restart", pass restart=True: the pod restarts once for the whole change
+        (without it: ConflictError 'Restart Required'). A stopped pod gets the change at its next start
+        (PodAssetChange.mode "next_start"). Poll get_pod_assets until each added connection_id is active or failed.
+        A 503 'Restart Not Started' means nothing changed: call again in a moment.
+        Admin or billing role."""
+        workspace = self._workspace_or_default(workspace)
+        body = _write.pod_assets_change_body(remove, add, restart=restart)
+        try:
+            data = self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/assets/change",
+                              params={"workspace": _query_value(workspace, "workspace")}, json=body,
+                              idempotency_key=idempotency_key)
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "changing a pod's assets in one request") from None
+        return PodAssetChange.from_dict(data)
 
     def plan_asset_attach(self, asset_id: str, selections: Iterable[dict[str, Any]], *, workspace: str | None = None) -> AttachPlan:
         """What file selections of an asset would place, before adding it (POST /assets/{asset_id}/attach-plan):
@@ -6513,17 +6553,31 @@ class AsyncMeshive(_BaseClient):
         return AssetInjection.from_dict(data)
 
     async def remove_pod_asset(self, pod_name: str, workspace: str | None, connection_id: int, *,
-                               idempotency_key: str | None = None) -> PodAssetRemoval:
-        """Remove an asset placed in a pod without restarting it (see Meshive.remove_pod_asset)."""
+                               restart: bool = False, idempotency_key: str | None = None) -> PodAssetRemoval:
+        """Remove an asset from a pod (see Meshive.remove_pod_asset)."""
         workspace = await self._aworkspace_or_default(workspace)
         try:
             data = await self._send("DELETE", f"/pods/{_path_segment(pod_name, 'pod_name')}/assets/"
                                               f"{_int_segment(connection_id, 'connection_id')}",
-                                    params={"workspace": _query_value(workspace, "workspace")},
+                                    params=_pod_asset_removal_params(workspace, restart),
                                     idempotency_key=idempotency_key)
         except MeshiveAPIError as err:
             raise _not_supported(err, "pod assets") from None
         return PodAssetRemoval.from_dict(data)
+
+    async def change_pod_assets(self, pod_name: str, workspace: str | None = None, *,
+                                remove: int | Iterable[int] | None = None, add: Any = None, restart: bool = False,
+                                idempotency_key: str | None = None) -> PodAssetChange:
+        """Remove and add a pod's assets in one change (see Meshive.change_pod_assets)."""
+        workspace = await self._aworkspace_or_default(workspace)
+        body = _write.pod_assets_change_body(remove, add, restart=restart)
+        try:
+            data = await self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/assets/change",
+                                    params={"workspace": _query_value(workspace, "workspace")}, json=body,
+                                    idempotency_key=idempotency_key)
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "changing a pod's assets in one request") from None
+        return PodAssetChange.from_dict(data)
 
     async def plan_asset_attach(self, asset_id: str, selections: Iterable[dict[str, Any]], *, workspace: str | None = None) -> AttachPlan:
         """What file selections of an asset would place (see Meshive.plan_asset_attach)."""

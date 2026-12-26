@@ -16,6 +16,23 @@ pip install -U meshive
 
 ### Added
 
+- **Remove what a pod was deployed with, without editing the pod.** `remove_pod_asset` now takes any input asset, not
+  only the ones added later. Each `PodInputAsset` says how it can go in `removal`: `live` (the pod keeps running),
+  `restart`, `next_start` (a stopped pod) or None (not right now, or a server that doesn't say). Failed rows and
+  downloads in progress have None too; removing them clears the row or stops the download, as before.
+  - A removal that needs a restart is refused (`ConflictError` "Restart Required") until you pass `restart=True`; the
+    pod then restarts once and `PodAssetRemoval.transaction_id` is that restart.
+  - `PodInputAsset.start_command_uses` is True when the pod's start command names the asset's folder, so the pod may
+    not start without it.
+  - When the restart can't be started, the change is taken back and a 503 "Restart Not Started" is raised at once
+    instead of being sent again.
+- **`change_pod_assets` swaps assets in one change**: `change_pod_assets(pod, ws, remove=[41], add=[{"asset": ...,
+  "role": ...}])` returns a `PodAssetChange`. All of it is accepted, or none of it, with at most one restart. It is also
+  the way to replace the last asset of a folder the template needs, which can't just be removed ("Folder Needs An
+  Asset"). An older server answers with an error that says so.
+- **`meshive pod-assets`** lists a pod's input assets and how each can be removed. `--remove` (an ID from the list or
+  the asset's name) and `--add ASSET[=DIR]` with `--role` make one change; `--restart` allows the restart some removals
+  need. It asks first.
 - **`Pod.folder_disks`** lists the paths of the disks Meshive made for the template's folders (outputs, inputs,
   models...). Moving the pod to another machine deletes them, as it does the disks in `Pod.scratch_disks`;
   `has_unpreserved_workspace` covers only the scratch disks. `[]` when the pod has none, None from a server that

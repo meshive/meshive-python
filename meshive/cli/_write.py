@@ -3430,7 +3430,7 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     p.add_argument("--gpu", default=None, metavar="MODEL"); p.add_argument("--gpu-count", type=int, default=None, metavar="N")
     p.add_argument("--vram", type=int, default=None, metavar="GB")
     p.add_argument("--cpu-preset", default=None, metavar="PRESET", help="CPU task preset, e.g. micro-2c8g (instead of --gpu).")
-    p.add_argument("--max-duration", type=int, default=3600, metavar="SECONDS", help="Hard stop (3600..86400).")
+    p.add_argument("--max-duration", type=int, default=3600, metavar="SECONDS", help="Hard stop (900..172800).")
     p.add_argument("--webhook", default=None, metavar="URL")
     p.add_argument("--input-asset", action="append", metavar="ASSET_ID")
     p.add_argument("--max-price", default=None, metavar="USD", help="Final compute USD/hour cap; storage and Asset Hub charges are separate.")

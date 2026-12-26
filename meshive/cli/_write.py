@@ -70,7 +70,7 @@ from ..models import (AccessKey, AccessKeyCreated, AutoStop, ListingResult, Logs
                       MachineDeleted, MaintenanceAction,
                       MaintenanceEstimate, Pod, PodAssets, PodEstimate, PodInputAsset, PodUpdated, PodUpdateEstimate, PortLock, PreviousRun,
                       ResourceAction, SshConnection,
-                      StorageConnection, StorageEstimate, StorageUpdateEstimate, TaskEstimate, WorkspaceDeleteCheck,
+                      StorageConnection, StorageEstimate, StorageUpdateEstimate, TaskEstimate, WatchedFolders, WorkspaceDeleteCheck,
                       WorkspaceEstimate, WorkspaceSpendingLimit, WorkspaceUpdateEstimate)
 
 Handler = Callable[[Meshive, argparse.Namespace, str, bool], int]
@@ -973,6 +973,7 @@ def cmd_pod_watch(client: Meshive, args: argparse.Namespace, output: str, color:
     """Show or change watched folders — read the current settings, edit them, then replace everything at that version (409 if changed elsewhere)."""
     current = client.get_watched_folders(args.pod_name, args.workspace)
     changing = args.add or args.remove or args.on or args.off
+    stays = None
     if changing:
         if current.folders is None or current.revision is None:
             print(f"Error: this pod's watched folders can't be changed now ({current.editable_reason or 'unknown'}).",
@@ -995,9 +996,13 @@ def cmd_pod_watch(client: Meshive, args: argparse.Namespace, output: str, color:
         user = [u for u in user if u["path"] not in set(args.remove or [])]
         for path in args.add or []:
             user.append({"path": path, "include": args.include or None, "include_existing": args.existing})
+        cost = _new_folder_disk_note(current, (args.add or []) + [u["path"] for u in user if u["path"] in (args.on or [])])
+        if cost:                   # also with --yes, which skips the question
+            print(cost, file=sys.stderr)
         if (args.add or args.on) and not _confirm(args, f"Watch more folders on {args.pod_name}? "
                                                         "New files there are uploaded as assets (managed storage is billed)."):
             return 2
+        stays = _removed_folders_note(current, args.remove or [])
         current = client.set_watched_folders(args.pod_name, args.workspace, expected_version=current.revision,
                                              template=template, user=user)
 
@@ -1019,7 +1024,40 @@ def cmd_pod_watch(client: Meshive, args: argparse.Namespace, output: str, color:
             print(fmt.paint(f"Can't be changed now: {current.editable_reason.replace('_', ' ')}.", "dim", color))
 
     _emit(output, current.raw, [f.path for f in current.folders or []], show)
+    if stays:
+        print(stays, file=None if output == "table" else sys.stderr)
     return 0
+
+
+def _new_folder_disk_note(watched: WatchedFolders, paths: list[str]) -> str | None:
+    """The billed disk the pod gets when a folder in `paths` is outside its storage. None when saving them makes no
+    disk: the pod has one that keeps such folders, or its machine can't add one. The server doesn't say beforehand
+    whether a new folder is outside, hence the "if"."""
+    outside = watched.raw.get("outsideFolders") or {}
+    disk = outside.get("folderDisk")
+    on_storage = {r.get("path") for r in watched.raw.get("roots") or [] if r.get("outsideStorage") is False}
+    paths = [path for path in paths if path not in on_storage]
+    if not paths or not disk or disk.get("exists") is not False or outside.get("keptOnStop") is not False:
+        return None
+    return fmt.clean(f"If {' or '.join(paths)} is outside the pod's storage, the pod also gets a new scratch disk, which "
+                     f"keeps the folder's files when the pod stops. The disk starts at {disk['sizeGib']:g} GiB, grows "
+                     f"with the files and costs {fmt.money_per_gib(disk['pricePerGibMonth'])} per GiB per month, also "
+                     "while the pod is stopped.")
+
+
+def _removed_folders_note(watched: WatchedFolders, removed: list[str]) -> str | None:
+    """What stays, and stays billed, after folders outside the pod's storage are removed. None when `removed` has none
+    of those, or when the pod has no disk their files could have been copied to."""
+    outside = watched.raw.get("outsideFolders") or {}
+    paths = [r["path"] for r in watched.raw.get("roots") or [] if r.get("outsideStorage") and r["path"] in removed]
+    if not paths or not (outside.get("keptOnStop") or (outside.get("folderDisk") or {}).get("exists")):
+        return None
+    note = (f"Removing {' and '.join(paths)} only stopped uploads: files already copied to the pod's scratch disk stay "
+            "there, and the disk stays billed while it holds them.")
+    if outside.get("canErase"):
+        note += (" Only the console can delete them: add the folder again under Folders to save on the pod's Data flow "
+                 "tab and save, then remove it there and choose Remove and delete files.")
+    return fmt.clean(note)
 
 
 def _blocked_label(reason: str) -> str:
@@ -3278,10 +3316,13 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     p = sub.add_parser("pod-watch", parents=[common],
                        help="Show or change a running pod's watched folders (new files become assets; no restart).")
     p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("pod_name", help="Pod name or ID.")
-    p.add_argument("--add", action="append", metavar="PATH", help="Watch a new folder (repeatable).")
+    p.add_argument("--add", action="append", metavar="PATH",
+                   help="Watch a new folder (repeatable). One outside the pod's storage can add a billed scratch disk; "
+                        "the price is shown first.")
     p.add_argument("--include", action="append", metavar="GLOB", help="With --add: only matching files (repeatable).")
     p.add_argument("--existing", action="store_true", help="With --add: also upload files already there.")
-    p.add_argument("--remove", action="append", metavar="PATH", help="Stop watching a folder you added.")
+    p.add_argument("--remove", action="append", metavar="PATH",
+                   help="Stop watching a folder you added. Files already copied to the pod's scratch disk stay there.")
     p.add_argument("--on", action="append", metavar="PATH", help="Turn a folder back on.")
     p.add_argument("--off", action="append", metavar="PATH", help="Turn a folder off (template folders too).")
     _yes(p)

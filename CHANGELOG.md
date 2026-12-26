@@ -38,6 +38,11 @@ pip install -U meshive
   `has_unpreserved_workspace` covers only the scratch disks. `[]` when the pod has none, None from a server that
   doesn't say.
 
+### Changed
+
+- **A task can run for 15 minutes to 48 hours.** `max_duration` (CLI: `task-submit --max-duration`) takes 900 to 172800
+  seconds, where it took 3600 to 86400. The default is still 3600 (1 hour).
+
 ### Fixed
 
 - **A move says every path it deletes.** The CLI named only the scratch disk, so you could agree to a move without

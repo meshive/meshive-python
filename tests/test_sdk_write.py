@@ -292,6 +292,24 @@ def test_task_methods():
         c.estimate_task("t", "x" * (256 * 1024 + 1), workspace="ws", image="img", cpu_preset="micro-2c8g")
 
 
+@pytest.mark.parametrize("seconds,ok", [(899, False), (900, True), (172800, True), (172801, False)])
+def test_task_max_duration_limits(seconds, ok):
+    rec = Recorder((200, {"maxDurationS": seconds, "resources": {}}))
+    kwargs = dict(workspace="ws", image="img", cpu_preset="micro-2c8g", max_duration=seconds)
+
+    async def run_async():
+        await async_client(rec).estimate_task("t", "print(1)", **kwargs)
+
+    for call in (lambda: sync_client(rec).estimate_task("t", "print(1)", **kwargs), lambda: asyncio.run(run_async())):
+        if ok:
+            call()
+            assert rec.body()["maxDurationS"] == seconds
+        else:
+            with pytest.raises(ValueError, match=r"between 900 and 172800 seconds \(15 minutes to 48 hours\)"):
+                call()
+    assert len(rec.requests) == (2 if ok else 0)
+
+
 # --- Logs --------------------------------------------------------------------
 
 def test_logs():

@@ -22,7 +22,7 @@ PLACEMENTS = ("same_node", "any_node", "wait_same_node", "wait_any_node")
 # Known storage types, used only to send them in the server's spelling ("hostpath" → "hostPath").
 STORAGE_TYPES = ("nfs", "hostPath")
 MAX_SCRIPT_BYTES = 256 * 1024
-TASK_DURATION_RANGE = (3600, 86400)
+TASK_DURATION_RANGE = (900, 172800)
 
 
 class _Unset:
@@ -1195,7 +1195,7 @@ def task_body(name: str, script: str | None, *, image: str | None, template_id: 
         raise ValueError("registry_login_id is for a custom image; a template_id brings its own registry login")
     send_bucket, bucket = _task_output_bucket(output_bucket)
     if isinstance(max_duration, bool) or not isinstance(max_duration, int) or not TASK_DURATION_RANGE[0] <= max_duration <= TASK_DURATION_RANGE[1]:
-        raise ValueError("max_duration must be an integer between 3600 and 86400 seconds (1h..24h)")
+        raise ValueError("max_duration must be an integer between 900 and 172800 seconds (15 minutes to 48 hours)")
     if bool(gpu_model) == bool(cpu_preset):
         raise ValueError("pass exactly one of gpu_model (GPU task) or cpu_preset (CPU task)")
     env_out, secrets = _env(env, secret_keys)

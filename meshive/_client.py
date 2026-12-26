@@ -3222,7 +3222,8 @@ class Meshive(_BaseClient):
     # --- Watched folders (harvest folders of a running Pod) ------------------------------------
 
     def get_watched_folders(self, pod_name: str, workspace: str | None = None) -> WatchedFolders:
-        """A Pod's watched folders (GET /pods/{pod}/harvest?workspace=) — to change them, pass revision as expected_version."""
+        """A Pod's watched folders (GET /pods/{pod}/harvest?workspace=) — to change them, pass revision as expected_version.
+        raw["outsideFolders"] says what happens to folders outside the pod's storage; see set_watched_folders."""
         workspace = self._workspace_or_default(workspace)
         try:
             data = self._get(f"/pods/{_path_segment(pod_name, 'pod_name')}/harvest", params={"workspace": workspace})
@@ -3234,7 +3235,15 @@ class Meshive(_BaseClient):
                             template: dict[str, Any] | None = None, user: Any = None,
                             idempotency_key: str | None = None) -> WatchedFolders:
         """**Replace all** watched folders (applies without a restart). template = {template folder path: {"enabled", "include"}},
-        user = list of user folders ("path" or {"path", "include", "include_existing"}). 409 on a version mismatch — read again."""
+        user = list of user folders ("path" or {"path", "include", "include_existing"}). 409 on a version mismatch — read again.
+
+        A folder outside the pod's storage can give the pod a new scratch disk, which keeps the folder's files when the
+        pod stops and is billed by size, also while the pod is stopped. That happens only when get_watched_folders returns
+        raw["outsideFolders"] with keptOnStop False and a folderDisk whose exists is False; its sizeGib is the starting
+        size and pricePerGibMonth the price in USD.
+
+        Leaving a folder out only stops uploads. Files already copied to the pod's scratch disk stay there, and the disk
+        stays billed while it holds them; only the console can delete them."""
         workspace = self._workspace_or_default(workspace)
         body = _write.watched_folders_body(expected_version, template, user)
         try:
@@ -6261,7 +6270,8 @@ class AsyncMeshive(_BaseClient):
     async def set_watched_folders(self, pod_name: str, workspace: str | None = None, *, expected_version: int,
                                   template: dict[str, Any] | None = None, user: Any = None,
                                   idempotency_key: str | None = None) -> WatchedFolders:
-        """Replace all watched folders (applies without a restart). 409 on a version mismatch."""
+        """Replace all watched folders (applies without a restart). 409 on a version mismatch. Adding one can give the pod
+        a billed scratch disk, and removing one keeps the files on it; see Meshive.set_watched_folders."""
         workspace = await self._aworkspace_or_default(workspace)
         body = _write.watched_folders_body(expected_version, template, user)
         try:

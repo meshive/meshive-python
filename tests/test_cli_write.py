@@ -608,6 +608,79 @@ def test_pod_watch_shows_and_rewrites_with_the_version(capsys, non_tty):
     assert cli.main(["pod-watch", "ws", "p-0", "--off", "/nope"]) == 2     # unknown folder → usage error
 
 
+# What GET .../harvest says about a pod that would get a disk for a folder outside its storage.
+NEW_FOLDER_DISK = {"allowed": True, "reason": None, "keptOnStop": False, "canErase": True, "folderDisk": {
+    "exists": False, "sizeGib": 2.0, "pricePerGibMonth": "0.075", "removal": None, "otherFolders": []}}
+HAS_FOLDER_DISK = {**NEW_FOLDER_DISK, "keptOnStop": True,
+                   "folderDisk": {**NEW_FOLDER_DISK["folderDisk"], "exists": True, "sizeGib": 27.0, "removal": "at_stop"}}
+NEW_DISK_NOTE = ("If /data/results is outside the pod's storage, the pod also gets a new scratch disk, which keeps the "
+                 "folder's files when the pod stops. The disk starts at 2 GiB, grows with the files and costs $0.075 per "
+                 "GiB per month, also while the pod is stopped.\n")
+FILES_STAY_NOTE = ("Removing /data/results only stopped uploads: files already copied to the pod's scratch disk stay "
+                   "there, and the disk stays billed while it holds them.")
+DELETE_IN_CONSOLE = (" Only the console can delete them: add the folder again under Folders to save on the pod's Data "
+                     "flow tab and save, then remove it there and choose Remove and delete files.")
+
+
+def _saved_folders(monkeypatch, outside, *user_folders):
+    """The pod's watched folders, with what the server says about folders outside its storage (None = an older server)."""
+    roots = [{"role": "output", "path": "/workspace/outputs", "origin": "template", "enabled": True, "include": [],
+              "outsideStorage": False}]
+    roots += [{"role": "user", "origin": "user", "enabled": True, "include": [], **folder} for folder in user_folders]
+    monkeypatch.setattr(FakeClient, "WATCHED", {"version": "4:cd", "editable": True, "roots": roots,
+                                                **({} if outside is None else {"outsideFolders": outside})})
+
+
+def test_pod_watch_add_says_what_a_new_disk_costs(capsys, monkeypatch, non_tty):
+    _saved_folders(monkeypatch, NEW_FOLDER_DISK)
+    assert cli.main(["pod-watch", "ws", "p-0", "--add", "/data/results"]) == 2       # not confirmed
+    assert capsys.readouterr().err.startswith(NEW_DISK_NOTE)
+    assert cli.main(["pod-watch", "ws", "p-0", "--add", "/data/results", "--yes"]) == 0
+    assert capsys.readouterr().err == NEW_DISK_NOTE
+
+
+@pytest.mark.parametrize("outside", [
+    None, {**NEW_FOLDER_DISK, "folderDisk": None}, {**NEW_FOLDER_DISK, "keptOnStop": True}, HAS_FOLDER_DISK,
+], ids=["an older server", "no disk can be made", "another disk keeps it", "it has the disk"])
+def test_pod_watch_add_says_nothing_about_a_disk_it_does_not_make(capsys, monkeypatch, outside):
+    _saved_folders(monkeypatch, outside)
+    assert cli.main(["pod-watch", "ws", "p-0", "--add", "/data/results", "--yes"]) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_pod_watch_on_for_a_folder_on_the_pods_storage_makes_no_disk(capsys, monkeypatch):
+    _saved_folders(monkeypatch, NEW_FOLDER_DISK, {"path": "/workspace/logs", "enabled": False, "outsideStorage": False})
+    assert cli.main(["pod-watch", "ws", "p-0", "--on", "/workspace/logs", "--on", "/workspace/outputs", "--yes"]) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_pod_watch_remove_says_the_files_stay_on_the_disk(capsys, monkeypatch):
+    _saved_folders(monkeypatch, HAS_FOLDER_DISK, {"path": "/data/results", "outsideStorage": True})
+    assert cli.main(["pod-watch", "ws", "p-0", "--remove", "/data/results"]) == 0
+    assert capsys.readouterr().out.endswith(FILES_STAY_NOTE + DELETE_IN_CONSOLE + "\n")
+    assert cli.main(["pod-watch", "ws", "p-0", "--remove", "/data/results", "-o", "json"]) == 0
+    printed = capsys.readouterr()
+    assert json.loads(printed.out)["version"] == "4:cd" and printed.err == FILES_STAY_NOTE + DELETE_IN_CONSOLE + "\n"
+
+    # The console can't delete them on this machine yet
+    _saved_folders(monkeypatch, {**HAS_FOLDER_DISK, "canErase": False}, {"path": "/data/results", "outsideStorage": True})
+    assert cli.main(["pod-watch", "ws", "p-0", "--remove", "/data/results"]) == 0
+    assert capsys.readouterr().out.endswith(FILES_STAY_NOTE + "\n")
+
+
+@pytest.mark.parametrize("outside, folder, flag", [
+    (HAS_FOLDER_DISK, {"path": "/workspace/logs", "outsideStorage": False}, "--remove"),
+    (HAS_FOLDER_DISK, {"path": "/data/results", "outsideStorage": True}, "--off"),
+    ({**NEW_FOLDER_DISK, "folderDisk": None}, {"path": "/data/results", "outsideStorage": True}, "--remove"),
+    (None, {"path": "/data/results"}, "--remove"),
+], ids=["on the pod's storage", "turned off, not removed", "no disk", "an older server"])
+def test_pod_watch_says_nothing_when_no_disk_keeps_a_removed_folder(capsys, monkeypatch, outside, folder, flag):
+    _saved_folders(monkeypatch, outside, folder)
+    assert cli.main(["pod-watch", "ws", "p-0", flag, folder["path"]]) == 0
+    printed = capsys.readouterr()
+    assert "scratch disk" not in printed.out + printed.err
+
+
 def test_ssh_prints_the_command_and_password_only(capsys):
     assert cli.main(["ssh", "ws", "p-0"]) == 0
     out = capsys.readouterr().out

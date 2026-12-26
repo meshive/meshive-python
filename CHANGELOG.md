@@ -42,6 +42,12 @@ pip install -U meshive
 
 - **A task can run for 15 minutes to 48 hours.** `max_duration` (CLI: `task-submit --max-duration`) takes 900 to 172800
   seconds, where it took 3600 to 86400. The default is still 3600 (1 hour).
+- **`meshive pod-watch --add` says when saving a folder adds a billed disk.** A folder outside the pod's storage can give
+  the pod a new scratch disk that keeps the folder's files when the pod stops. The command prints its starting size and
+  its price per GiB per month before it asks, and with `--yes` too.
+- **`meshive pod-watch --remove` says what stays.** Removing a folder only stops uploads: files already copied to the
+  pod's scratch disk stay, and the disk stays billed while it holds them. It also says how to delete the files in the
+  console. The docstring of `set_watched_folders` covers both.
 
 ### Fixed
 

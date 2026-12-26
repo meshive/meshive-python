@@ -135,6 +135,7 @@ def build_parser() -> argparse.ArgumentParser:
             "    e.g. meshive pod-stop Personal my-pod, or just meshive pod-stop my-pod\n"
             "  meshive pod-auto-stop <ws> <pod> --stop-after 2h | --stop-at 01:00 | --idle-stop 30m | --off\n"
             "  meshive pod-keep-running <ws> <pod>  (postpone a coming auto-stop)\n"
+            "  meshive pod-assets <ws> <pod> [--remove ID] [--add ASSET --role ROLE] [--restart]  (its models and data)\n"
             "  meshive storage-create <ws> <name> --size GiB  meshive storage-delete <ws> <pv>\n"
             "  meshive storage-update <ws> <pv> --size GiB\n"
             "  meshive storage-connect <ws> <pv>  (SSH and SFTP access to a storage)\n"

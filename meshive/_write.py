@@ -1020,6 +1020,18 @@ def pod_asset_add_body(asset: str, *, role: str, target_dir: str | None = None,
     })
 
 
+def pod_assets_change_body(remove: int | Iterable[int] | None, add: Any, *, restart: bool) -> dict[str, Any]:
+    """Body for removing and adding a pod's assets in one change. `add` takes create_pod's input_assets items (a single
+    one counts as one), each with a role. At least one of the two is needed."""
+    items = _pod_input_assets([add] if isinstance(add, (str, Mapping)) else add)
+    if any(not item.get("role") for item in items):
+        raise ValueError("add items need a role: one of the pod's input slots (get_pod_assets().input_slots)")
+    ids = _connection_ids(remove, "remove")
+    if not ids and not items:
+        raise ValueError("pass at least one asset to remove or add")
+    return _drop_none({"remove": ids, "add": items or None, "restart": _flag(restart, "restart") or None})
+
+
 def attach_plan_body(selections: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     """Body for counting what file selections of an asset would place: [{"paths", "strip_prefix"?}], in order."""
     if isinstance(selections, Mapping):

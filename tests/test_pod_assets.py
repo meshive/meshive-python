@@ -17,6 +17,7 @@ from meshive import (
     ModelDetection,
     ModelFit,
     NotFoundError,
+    PodAssetChange,
     PodAssetRemoval,
     PodAssets,
     _write,
@@ -247,6 +248,97 @@ def test_remove_pod_asset():
     assert stopped.value.title == "Pod Not Running"
 
 
+def test_remove_pod_asset_with_a_restart():
+    rec = Recorder((202, {"connectionId": 41, "status": "released", "transactionId": 88}))
+    out = sync_client(rec).remove_pod_asset("comfy-0", "team-ns", 41, restart=True)
+    assert dict(rec.last.url.params) == {"workspace": "team-ns", "restart": "true"}
+    assert (out.status, out.transaction_id) == ("released", 88)
+    for bad in (1, "true"):
+        with pytest.raises(ValueError, match="restart must be an explicit boolean"):
+            sync_client(rec).remove_pod_asset("comfy-0", "team-ns", 41, restart=bad)
+    with pytest.raises(ConflictError) as err:
+        sync_client(Recorder((409, {"detail": {"title": "Restart Required", "message": "restart",
+                                               "code": "restart_required"}}))
+                    ).remove_pod_asset("comfy-0", "team-ns", 41)
+    assert err.value.title == "Restart Required"
+
+
+def test_a_change_the_server_took_back_is_not_sent_again():
+    """The key of that request is spent: a resend would answer 'Operation Outcome Unknown' and hide what happened."""
+    undone = (503, {"detail": {"title": "Restart Not Started", "message": "left as they were",
+                               "code": "restart_not_started"}})
+    for call in (lambda c: c.remove_pod_asset("comfy-0", "team-ns", 41, restart=True),
+                 lambda c: c.change_pod_assets("comfy-0", "team-ns", remove=41, restart=True)):
+        rec = Recorder(undone, (409, {"detail": {"title": "Operation Outcome Unknown", "message": "m"}}))
+        with pytest.raises(MeshiveAPIError) as err:
+            call(sync_client(rec))
+        assert (err.value.title, len(rec.requests)) == ("Restart Not Started", 1)
+    rec = Recorder((503, {"detail": "busy"}), (202, {"connectionId": 41, "status": "detaching"}))
+    assert sync_client(rec).remove_pod_asset("comfy-0", "team-ns", 41).status == "detaching"    # any other 503 is
+    assert len(rec.requests) == 2
+
+
+def test_a_row_says_how_it_can_be_removed():
+    rows = [{**ROW, "removal": "restart", "startCommandUses": True}, {**ROW, "removal": None}, ROW]
+    first, busy, older = PodAssets.from_dict({**POD_ASSETS, "inputs": rows}).inputs
+    assert (first.removal, first.start_command_uses) == ("restart", True)
+    assert (busy.removal, older.removal, older.start_command_uses) == (None, None, None)
+    assert PodAssets.from_dict({**POD_ASSETS, "inputs": [{**ROW, "startCommandUses": False}]}
+                               ).inputs[0].start_command_uses is False
+
+
+# --- change_pod_assets ---------------------------------------------------------------------------------
+
+CHANGED = {"mode": "live", "removed": [{"connectionId": 41, "status": "detaching"}], "added": [INJECTED],
+           "transactionId": None}
+
+
+def test_change_pod_assets_request_and_parse():
+    rec = Recorder((202, CHANGED))
+    out = sync_client(rec).change_pod_assets(
+        "comfy-0", "team-ns", remove=[41], idempotency_key="chg-1",
+        add=[{"asset": "asset_sdxl", "role": "checkpoint", "paths": "a.safetensors", "strip_prefix": ""}])
+    req = rec.last
+    assert req.method == "POST" and req.url.path == "/v1/sdk/pods/comfy-0/assets/change"
+    assert dict(req.url.params) == {"workspace": "team-ns"} and req.headers["Idempotency-Key"] == "chg-1"
+    assert rec.body() == {"remove": [41], "add": [{"asset": "asset_sdxl", "role": "checkpoint",
+                                                   "includePaths": ["a.safetensors"], "stripPrefix": ""}]}
+    assert isinstance(out, PodAssetChange) and (out.mode, out.transaction_id, out.replayed) == ("live", None, False)
+    assert [(r.connection_id, r.status) for r in out.removed] == [(41, "detaching")]
+    assert [(a.connection_id, a.asset_id) for a in out.added] == [(43, "asset_sdxl")]
+
+
+def test_change_pod_assets_one_of_each_and_a_restart():
+    rec = Recorder((202, {**CHANGED, "mode": "restart", "transactionId": 88}))
+    out = sync_client(rec).change_pod_assets("comfy-0", "team-ns", remove=41, restart=True,
+                                             add={"asset": "asset_sdxl", "role": "checkpoint",
+                                                  "target_dir": "/models/checkpoints"})
+    assert rec.body() == {"remove": [41], "restart": True, "add": [
+        {"asset": "asset_sdxl", "role": "checkpoint", "targetDir": "/models/checkpoints"}]}
+    assert (out.mode, out.transaction_id) == ("restart", 88)
+    sync_client(rec).change_pod_assets("comfy-0", "team-ns", remove=[41, 42])
+    assert rec.body() == {"remove": [41, 42]}
+
+
+def test_change_pod_assets_checks_arguments_and_old_servers():
+    rec = Recorder((202, CHANGED))
+    client = sync_client(rec)
+    for kwargs in ({}, {"remove": []}, {"remove": [True]}, {"remove": ["x"]}, {"add": "asset_x"},
+                   {"add": [{"asset": "asset_x"}]}, {"add": [{"asset": "asset_x", "role": "lora", "include_paths": ["a"]}]},
+                   {"remove": 41, "restart": "yes"}):
+        with pytest.raises(ValueError):
+            client.change_pod_assets("comfy-0", "team-ns", **kwargs)
+    assert not rec.requests
+    # An older server has the path only for DELETE.
+    with pytest.raises(NotFoundError, match="does not support changing a pod's assets in one request"):
+        sync_client(Recorder((405, {"detail": "Method Not Allowed"}))
+                    ).change_pod_assets("comfy-0", "team-ns", remove=41)
+    with pytest.raises(ConflictError) as err:
+        sync_client(Recorder((409, {"detail": {"title": "Folder Needs An Asset", "message": "replace it"}}))
+                    ).change_pod_assets("comfy-0", "team-ns", remove=41)
+    assert err.value.title == "Folder Needs An Asset"
+
+
 # --- plan_asset_attach ---------------------------------------------------------------------------------
 
 def test_plan_asset_attach():
@@ -351,10 +443,10 @@ def test_detection_types_the_fit():
 
 # --- parity and exports --------------------------------------------------------------------------------
 
-NEW_METHODS = ("get_pod_assets", "add_pod_asset", "remove_pod_asset", "plan_asset_attach", "asset_serve_facts",
+NEW_METHODS = ("get_pod_assets", "add_pod_asset", "remove_pod_asset", "change_pod_assets", "plan_asset_attach", "asset_serve_facts",
                "update_pod", "estimate_pod_update")
 NEW_MODELS = ("PodInputAsset", "PodInputSlot", "PodAssetFetchItem", "PodAssetFetch", "AssetVolumeUsage",
-              "PodAssetVolumes", "PodAssets", "AssetInjection", "PodAssetRemoval", "AttachPlanGroup", "AttachPlan",
+              "PodAssetVolumes", "PodAssets", "AssetInjection", "PodAssetRemoval", "PodAssetChange", "AttachPlanGroup", "AttachPlan",
               "ModelFit", "AssetServeFacts")
 
 
@@ -370,7 +462,7 @@ def test_async_mirrors_sync_and_exports():
 def test_async_calls():
     rec = Recorder((200, POD_ASSETS), (202, INJECTED), (202, {"connectionId": 41, "status": "detaching"}),
                    (200, {"selections": [{"wholeAsset": True}], "totalFileCount": 1, "totalBytes": 1}),
-                   (200, {"ready": False}), (202, UPDATED))
+                   (200, {"ready": False}), (202, UPDATED), (202, CHANGED), (202, {"connectionId": 41}))
 
     async def run():
         async with async_client(rec) as client:
@@ -382,9 +474,14 @@ def test_async_calls():
             plan = await client.plan_asset_attach("asset_sdxl", [{"paths": ["a"]}])
             facts = await client.asset_serve_facts("asset_sdxl")
             await client.update_pod("comfy-0", "team-ns", remove_input_assets=[41])
-            return assets, added, body, removed, plan, facts
-    assets, added, body, removed, plan, facts = asyncio.run(run())
+            updated = rec.last.method, rec.body()
+            changed = await client.change_pod_assets("comfy-0", "team-ns", remove=41, restart=True)
+            assert (changed.mode, rec.body()) == ("live", {"remove": [41], "restart": True})
+            await client.remove_pod_asset("comfy-0", "team-ns", 41, restart=True)
+            assert rec.last.url.params["restart"] == "true"
+            return assets, added, body, removed, plan, facts, updated
+    assets, added, body, removed, plan, facts, updated = asyncio.run(run())
     assert assets.config_version == 7 and added.connection_id == 43
     assert body == {"asset": "asset_sdxl", "role": "checkpoint", "stripPrefix": ""}
     assert removed.status == "detaching" and plan.selections[0].whole_asset and not facts.ready
-    assert rec.last.method == "PATCH" and rec.body() == {"removeInputAssets": [41]}
+    assert updated == ("PATCH", {"removeInputAssets": [41]})

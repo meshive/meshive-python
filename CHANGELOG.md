@@ -51,6 +51,9 @@ pip install -U meshive
 
 ### Fixed
 
+- **Docs: plain storage can be without an access pod until you connect.** The docstrings no longer say that plain storage
+  always has one running. `downloader_state` "missing" means there is no access pod right now, not that the volume is
+  broken; `connect_storage` starts one, for plain and encrypted storage alike.
 - **A move says every path it deletes.** The CLI named only the scratch disk, so you could agree to a move without
   hearing that folders such as `/outputs` or ComfyUI's models go too. Storage you created is not deleted.
   - `meshive pod-start` with `any_node` or `wait_any_node` lists the folders as well, and asks for the data-loss

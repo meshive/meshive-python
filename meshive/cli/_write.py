@@ -4,7 +4,7 @@ Also models, hf-tokens, model-detect, model-register, model-delete (model regist
 Pods: pod-exec runs a command in a running pod (pod-exec-status reads a background one); asset-upload uploads a
 local file or folder as an asset. pod-auto-stop shows, sets or turns off a pod's auto-stop (its time stop and idle
 stop), and pod-keep-running postpones a coming one; pod-create takes the same --stop-after, --stop-at and
---idle-stop.
+--idle-stop. pod-assets lists a pod's input assets, or removes and adds some (it asks first).
 SSH: ssh runs ssh with the account's key when the pod takes it (else prints a one-time password); cp copies files to
 or from a pod with scp over that key; ssh-key lists, adds and removes the account's public keys; ssh-config writes
 Host blocks for a pod (see _ssh.py).
@@ -68,9 +68,9 @@ from ..exceptions import (ConflictError, EndpointLockUnavailableError, MeshiveAP
                           PodCreationFailedError, PortNotLockedError, WaitTimeoutError)
 from ..models import (AccessKey, AccessKeyCreated, AutoStop, ListingResult, Logs, MachineClients, MachineDeleteCheck,
                       MachineDeleted, MaintenanceAction,
-                      MaintenanceEstimate, Pod, PodEstimate, PodUpdated, PodUpdateEstimate, PortLock, PreviousRun,
+                      MaintenanceEstimate, Pod, PodAssets, PodEstimate, PodInputAsset, PodUpdated, PodUpdateEstimate, PortLock, PreviousRun,
                       ResourceAction, SshConnection,
-                      StorageConnection, StorageEstimate, StorageUpdateEstimate, TaskEstimate, WorkspaceDeleteCheck,
+                      StorageConnection, StorageEstimate, StorageUpdateEstimate, TaskEstimate, WatchedFolders, WorkspaceDeleteCheck,
                       WorkspaceEstimate, WorkspaceSpendingLimit, WorkspaceUpdateEstimate)
 
 Handler = Callable[[Meshive, argparse.Namespace, str, bool], int]
@@ -973,6 +973,7 @@ def cmd_pod_watch(client: Meshive, args: argparse.Namespace, output: str, color:
     """Show or change watched folders — read the current settings, edit them, then replace everything at that version (409 if changed elsewhere)."""
     current = client.get_watched_folders(args.pod_name, args.workspace)
     changing = args.add or args.remove or args.on or args.off
+    stays = None
     if changing:
         if current.folders is None or current.revision is None:
             print(f"Error: this pod's watched folders can't be changed now ({current.editable_reason or 'unknown'}).",
@@ -995,9 +996,13 @@ def cmd_pod_watch(client: Meshive, args: argparse.Namespace, output: str, color:
         user = [u for u in user if u["path"] not in set(args.remove or [])]
         for path in args.add or []:
             user.append({"path": path, "include": args.include or None, "include_existing": args.existing})
+        cost = _new_folder_disk_note(current, (args.add or []) + [u["path"] for u in user if u["path"] in (args.on or [])])
+        if cost:                   # also with --yes, which skips the question
+            print(cost, file=sys.stderr)
         if (args.add or args.on) and not _confirm(args, f"Watch more folders on {args.pod_name}? "
                                                         "New files there are uploaded as assets (managed storage is billed)."):
             return 2
+        stays = _removed_folders_note(current, args.remove or [])
         current = client.set_watched_folders(args.pod_name, args.workspace, expected_version=current.revision,
                                              template=template, user=user)
 
@@ -1019,7 +1024,40 @@ def cmd_pod_watch(client: Meshive, args: argparse.Namespace, output: str, color:
             print(fmt.paint(f"Can't be changed now: {current.editable_reason.replace('_', ' ')}.", "dim", color))
 
     _emit(output, current.raw, [f.path for f in current.folders or []], show)
+    if stays:
+        print(stays, file=None if output == "table" else sys.stderr)
     return 0
+
+
+def _new_folder_disk_note(watched: WatchedFolders, paths: list[str]) -> str | None:
+    """The billed disk the pod gets when a folder in `paths` is outside its storage. None when saving them makes no
+    disk: the pod has one that keeps such folders, or its machine can't add one. The server doesn't say beforehand
+    whether a new folder is outside, hence the "if"."""
+    outside = watched.raw.get("outsideFolders") or {}
+    disk = outside.get("folderDisk")
+    on_storage = {r.get("path") for r in watched.raw.get("roots") or [] if r.get("outsideStorage") is False}
+    paths = [path for path in paths if path not in on_storage]
+    if not paths or not disk or disk.get("exists") is not False or outside.get("keptOnStop") is not False:
+        return None
+    return fmt.clean(f"If {' or '.join(paths)} is outside the pod's storage, the pod also gets a new scratch disk, which "
+                     f"keeps the folder's files when the pod stops. The disk starts at {disk['sizeGib']:g} GiB, grows "
+                     f"with the files and costs {fmt.money_per_gib(disk['pricePerGibMonth'])} per GiB per month, also "
+                     "while the pod is stopped.")
+
+
+def _removed_folders_note(watched: WatchedFolders, removed: list[str]) -> str | None:
+    """What stays, and stays billed, after folders outside the pod's storage are removed. None when `removed` has none
+    of those, or when the pod has no disk their files could have been copied to."""
+    outside = watched.raw.get("outsideFolders") or {}
+    paths = [r["path"] for r in watched.raw.get("roots") or [] if r.get("outsideStorage") and r["path"] in removed]
+    if not paths or not (outside.get("keptOnStop") or (outside.get("folderDisk") or {}).get("exists")):
+        return None
+    note = (f"Removing {' and '.join(paths)} only stopped uploads: files already copied to the pod's scratch disk stay "
+            "there, and the disk stays billed while it holds them.")
+    if outside.get("canErase"):
+        note += (" Only the console can delete them: add the folder again under Folders to save on the pod's Data flow "
+                 "tab and save, then remove it there and choose Remove and delete files.")
+    return fmt.clean(note)
 
 
 def _blocked_label(reason: str) -> str:
@@ -1036,6 +1074,128 @@ def _toggle(template: dict[str, Any], user: list[dict[str, Any]], path: str, ena
             folder["enabled"] = enabled
             return
     raise ValueError(f"{path} is not a watched folder of this pod (use --add for a new one)")
+
+
+_REMOVALS = {"live": "while it runs", "restart": "with a restart (--restart)", "next_start": "at the next start"}
+
+
+def cmd_pod_assets(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
+    """List a pod's input assets, or remove and add some. Everything asked for in one run is one change."""
+    if (args.role or args.restart) and not (args.add or args.remove):
+        raise ValueError("--role goes with --add, and --restart with --add or --remove")
+    if args.role and not args.add:
+        raise ValueError("--role goes with --add")
+    current = client.get_pod_assets(args.pod_name, args.workspace)
+    if not (args.add or args.remove):
+        _emit(output, current.raw, [str(row.connection_id) for row in current.inputs],
+              lambda: _print_pod_assets(current, color))
+        return 0
+
+    leaving = list({row.connection_id: row for row in (_pod_asset_row(current, given)
+                                                       for given in args.remove or [])}.values())
+    adding = [_pod_asset_to_add(current, given, args.role) for given in args.add or []]
+    needs_restart = [row for row in leaving if row.removal == "restart"]
+    if needs_restart and not args.restart:
+        print(fmt.clean(f"Error: {_names(needs_restart)} can't be removed while the pod runs. Add --restart to restart "
+                        "the pod once for this change, or stop the pod first."), file=sys.stderr)
+        return 1
+    what = " and ".join(part for part in (
+        f"remove {_names(leaving)}" if leaving else "",
+        f"add {', '.join(item['asset'] for item in adding)}" if adding else "") if part)
+    used = [row for row in leaving if row.start_command_uses]
+    if used:
+        print(fmt.clean(f"Warning: the pod's start command names the folder of {_names(used)}; without it the pod may not start."),
+              file=sys.stderr)
+    question = f"{what[0].upper()}{what[1:]} on {args.pod_name}?"
+    if args.restart:
+        question += " A running pod restarts once."
+    if adding:
+        question += " The input volume may grow to fit and is billed by size."
+    if not _confirm(args, fmt.clean(question)):
+        return 2
+
+    if adding and not leaving and len(adding) == 1 and not args.restart:
+        added = client.add_pod_asset(args.pod_name, args.workspace, adding[0]["asset"], role=adding[0]["role"],
+                                     target_dir=adding[0].get("target_dir"))
+        raw, ids = added.raw, [added.connection_id]
+        mode, transaction = ("next_start" if added.scheduled else "live"), None
+    elif leaving and not adding and len(leaving) == 1:
+        removed = client.remove_pod_asset(args.pod_name, args.workspace, leaving[0].connection_id,
+                                          restart=args.restart)
+        raw, ids = removed.raw, [removed.connection_id]
+        mode, transaction = leaving[0].removal or "live", removed.transaction_id
+    else:
+        changed = client.change_pod_assets(args.pod_name, args.workspace, remove=[row.connection_id for row in leaving],
+                                           add=adding, restart=args.restart)
+        raw, ids = changed.raw, [item.connection_id for item in (*changed.removed, *changed.added)]
+        mode, transaction = changed.mode, changed.transaction_id
+
+    def show() -> None:
+        if transaction is not None:
+            print(f"Accepted: the pod restarts to make the change (transaction {transaction}).")
+        elif mode == "next_start":
+            print("Accepted: the change is made when the pod starts.")
+        elif all(row.status == "failed" for row in leaving) and not adding:
+            print("Cleared.")
+        else:
+            print("Accepted: the change is made while the pod runs.")
+        print(fmt.paint(f"Follow it with `meshive pod-assets {fmt.arg(args.workspace)} {fmt.arg(args.pod_name)}`.",
+                        "dim", color))
+
+    _emit(output, raw, [str(value) for value in ids], show)
+    return 0
+
+
+def _names(rows: list[PodInputAsset]) -> str:
+    return ", ".join(row.name or row.asset_id for row in rows)
+
+
+def _removal_cell(row: PodInputAsset) -> str:
+    if row.status == "failed":
+        return "yes (clears the row)"
+    if row.status == "pending" and row.origin == "injection" and row.reference_mode == "external":
+        return "yes (stops the download)"
+    return _REMOVALS.get(row.removal or "", "-")
+
+
+def _pod_asset_row(current: PodAssets, given: str) -> PodInputAsset:
+    """The input asset `--remove` names: its ID in the list, or the asset's name or ID when only one row has it."""
+    rows = [row for row in current.inputs if str(row.connection_id) == given]
+    rows = rows or [row for row in current.inputs if given in (row.asset_id, row.name)]
+    if not rows:
+        raise ValueError(f"the pod has no input asset {given!r}; list them by leaving out --remove")
+    if len(rows) > 1:
+        ids = ", ".join(str(row.connection_id) for row in rows)
+        raise ValueError(f"{given!r} is placed {len(rows)} times in the pod; pass one of the IDs {ids}")
+    return rows[0]
+
+
+def _pod_asset_to_add(current: PodAssets, given: str, role: str | None) -> dict[str, Any]:
+    """`--add ASSET[=DIR]` as an input_assets item. Without --role, the slot DIR is in, else the pod's only slot."""
+    item = _pod_input_asset(given)
+    item = {"asset": item} if isinstance(item, str) else item
+    if role is None:
+        slot = current.slot_for(target_dir=item.get("target_dir"))
+        if slot is None:
+            roles = ", ".join(f"{s.role} ({s.path})" for s in current.input_slots)
+            raise ValueError(f"pass --role with one of the pod's input folders: {roles}" if roles else
+                             "this pod's template has no input folder that takes assets")
+        role = slot.role
+    return {**item, "role": role}
+
+
+def _print_pod_assets(current: PodAssets, color: bool) -> None:
+    if current.inputs:
+        fmt.render_table(
+            ["ID", "ASSET", "ROLE", "FOLDER", "SIZE", "STATUS", "CAN BE REMOVED"],
+            [[str(row.connection_id), row.name or row.asset_id, row.role or "-", row.target_dir or "-",
+              fmt.bytes_human(row.size_bytes), row.status, _removal_cell(row)]
+             for row in current.inputs], enabled=color)
+    else:
+        print("No input assets.")
+    if current.input_slots:
+        print(fmt.paint(fmt.clean("Takes assets as: " + ", ".join(f"{s.role} ({s.path})" for s in current.input_slots)),
+                        "dim", color))
 
 
 _MODEL_SET_ERRORS = ("Model Set Not For Template", "Model Set Unavailable")
@@ -1168,39 +1328,80 @@ def _pod_create(client: Meshive, args: argparse.Namespace, output: str, color: b
     return 0
 
 
-# Placements that may start the pod on another node, which deletes its scratch disk.
+# Placements that may start the pod on another node, which deletes the disks Meshive made for it: its scratch disks
+# and its template's folders (outputs, inputs, models...).
 _MOVING_PLACEMENTS = ("any_node", "wait_any_node")
 _LOCAL_STAYS = "Attached local hostPath storage stays on the old node."
+_MOVING = "Moving this pod deletes"
+_IF_SERVER_MOVES = "If the server moves this pod, it deletes"
+_IF_MOVED = "If this pod moves to another machine, it deletes"
 
 
-def _move_warning(paths: Any, local_stays: bool) -> str:
-    """What a move to another node deletes: the scratch disk at `paths` (a pod's scratch_disks, or the 409's
-    scratchDiskPaths), or the scratch disk without a path when the server doesn't say where. `local_stays` adds the
+def _move_warning(scratch: Any, folders: list[str] | None = None, local_stays: bool = False, *, lead: str = _MOVING,
+                  unlisted: bool = False) -> str:
+    """What a move to another node deletes, naming every path: the scratch disks at `scratch` (a pod's scratch_disks,
+    or the 409's scratchDiskPaths) and the disks at `folders`. A scratch disk is named without a path when `unlisted`
+    (the pod has one, but the server doesn't say where) or when there is no path at all. `local_stays` adds the
     local-storage sentence, only for a pod that has local storage."""
-    names = [str(p.get("path") if isinstance(p, dict) else p) for p in paths or []]
-    where = f" at {', '.join(names)}" if names else ""
-    stays = f" {_LOCAL_STAYS}" if local_stays else ""
-    return fmt.clean(f"Moving this pod deletes its scratch disk{where} and its files.{stays}")
+    names = [str(p.get("path") if isinstance(p, dict) else p) for p in scratch or []]
+    said = [f"{lead} its scratch disk and its files."] if unlisted or not (names or folders) else []
+    if names and not folders and lead == _MOVING:
+        said.append(f"{lead} its scratch disk at {', '.join(names)} and its files.")
+    elif names or folders:
+        *first, last = dict.fromkeys([*names, *(folders or [])])
+        said.append(f"{'It also deletes' if said else lead} the files at "
+                    f"{', '.join(first)}{' and ' if first else ''}{last}.")
+    return fmt.clean(" ".join(said + ([_LOCAL_STAYS] if local_stays else [])))
+
+
+def _start_move_warning(pod: Pod, lead: str) -> str | None:
+    """What starting the pod on another node deletes. None when the pod has nothing to lose."""
+    at_risk = pod.has_unpreserved_workspace is not False
+    if not (at_risk or pod.folder_disks):
+        return None
+    return _move_warning(pod.scratch_disks, pod.folder_disks, _has_local_storage(pod), lead=lead,
+                         unlisted=at_risk and not pod.scratch_disks)
+
+
+def _update_move_warning(pod: Pod, est: PodUpdateEstimate) -> str | None:
+    """What a move that applies a change deletes, leaving out a scratch disk the estimate says the change itself
+    deletes. None when that is nothing, and for a stopped or waiting pod: its change is only saved."""
+    if pod.status in ("stopped", "waiting"):
+        return None
+    deleted = [str(w.get("message")) for w in est.warnings if w.get("code") == "deletes_scratch_disk"]
+    scratch = []
+    for path in (str(d.get("path")) for d in pod.scratch_disks or []):
+        shown = path if len(path) <= 28 else "…" + path[-27:]           # as the server's warnings write a long path
+        if f"Deletes the scratch disk at {shown} and its files." not in deleted:
+            scratch.append(path)
+    # An older server: the flag, no paths.
+    unlisted = pod.scratch_disks is None and bool(pod.has_unpreserved_workspace) and not deleted
+    if not (scratch or pod.folder_disks or unlisted):
+        return None
+    return _move_warning(scratch, pod.folder_disks, lead=_IF_MOVED, unlisted=unlisted)
 
 
 def _has_local_storage(pod: Pod) -> bool:
     return any(s.storage_type == "hostPath" for s in pod.linked_storages or [])
 
 
-def _reads_local_storage(client: Meshive | None, args: argparse.Namespace | None) -> bool:
-    """Whether the pod has attached local storage, for a 409 that names only its scratch disk. False when the pod
-    can't be read."""
+def _consent_warning(err: MeshiveAPIError, client: Meshive | None, args: argparse.Namespace | None) -> str:
+    """What the move deletes, for a 409 that lists scratch and folder disks together: the pod is read to tell whether
+    they are all scratch disks and whether it has local storage. When it can't be read, they are just files."""
+    paths = _consent_paths(err)
     if client is None or args is None:
-        return False
+        return _move_warning(None, paths)
     try:
-        return _has_local_storage(client.get_pod(args.pod_name, args.workspace))
+        pod = client.get_pod(args.pod_name, args.workspace)
     except MeshiveAPIError:
-        return False
+        return _move_warning(None, paths)
+    scratch, folders = (None, paths) if pod.folder_disks else (paths, None)
+    return _move_warning(scratch, folders, _has_local_storage(pod))
 
 
 def _migration_notes(client: Meshive | None, args: argparse.Namespace | None) -> list[str]:
     """What a move would cost this pod, for a 'Node Migration Required' refusal (whose 409 says nothing about it):
-    the scratch disk only when the pod has one, the local-storage sentence only when it has local storage.
+    the scratch and folder disks only when the pod has any, the local-storage sentence only when it has local storage.
     Nothing when the pod can't be read."""
     if client is None or args is None:
         return []
@@ -1209,10 +1410,9 @@ def _migration_notes(client: Meshive | None, args: argparse.Namespace | None) ->
     except MeshiveAPIError:
         return []
     local = _has_local_storage(pod)
-    if pod.scratch_disks:
-        return [_move_warning(pod.scratch_disks, local)]
-    if pod.scratch_disks is None and pod.has_unpreserved_workspace:     # older server: the flag, no paths
-        return [_move_warning(None, local)]
+    unlisted = pod.scratch_disks is None and bool(pod.has_unpreserved_workspace)     # older server: the flag, no paths
+    if pod.scratch_disks or pod.folder_disks or unlisted:
+        return [_move_warning(pod.scratch_disks, pod.folder_disks, local, unlisted=unlisted)]
     return [_LOCAL_STAYS] if local else []
 
 
@@ -1233,11 +1433,11 @@ def _start_placement(args: argparse.Namespace) -> str | None:
 
 
 def _start_refused_for_consent(err: ConflictError, given: str, client: Meshive, args: argparse.Namespace) -> int:
-    """The server refused a start that may move the pod because it has a scratch disk. Without
+    """The server refused a start that may move the pod because the move deletes files. Without
     --placement the CLI couldn't know in advance, so name the placement the server chose and how to consent to it."""
     detail = err.raw.get("detail") if isinstance(err.raw, dict) else None
     chosen = str((detail.get("placement") if isinstance(detail, dict) else None) or given or "PLACEMENT")
-    print(_move_warning(_consent_paths(err), _reads_local_storage(client, args)), file=sys.stderr)
+    print(_consent_warning(err, client, args), file=sys.stderr)
     if given:
         print("Error: separate data-loss consent is required: --allow-data-loss (in addition to --yes).", file=sys.stderr)
     else:
@@ -1252,26 +1452,41 @@ def _pod_action(method: str, needs_confirm: bool, question: str):
         placement = _start_placement(args) if method == "start_pod" else ""
         if placement is None:
             return 2
+        moving = placement.lower() in _MOVING_PLACEMENTS
+        consented = method == "start_pod" and bool(args.allow_data_loss)
+        if consented and (moving or not placement):
+            # The consent keeps the server from naming what a move deletes, so say it here, before the only question.
+            try:
+                warning = _start_move_warning(client.get_pod(args.pod_name, args.workspace),
+                                              _MOVING if moving else _IF_SERVER_MOVES)
+            except MeshiveAPIError:
+                if moving:
+                    raise
+                # The server may still start a pod it can't show, on its own machine; say it without the paths.
+                warning = f"{_IF_SERVER_MOVES} the files on the disks Meshive made for it (scratch disk, template folders)."
+            if warning:
+                print(warning, file=sys.stderr)
         if needs_confirm and not _confirm(args, question.format(pod=args.pod_name)):
             return 2
         extra: dict[str, Any] = {}
         if method == "start_pod":
             if placement:          # otherwise no placement is sent and the server picks what the console would
                 extra["placement"] = placement
-            extra["allow_data_loss"] = bool(getattr(args, "allow_data_loss", False))
-            if placement.lower() in _MOVING_PLACEMENTS:
+            extra["allow_data_loss"] = consented
+            if moving and not consented:
                 current = client.get_pod(args.pod_name, args.workspace)
-                if current.has_unpreserved_workspace is not False:
-                    print(_move_warning(current.scratch_disks, _has_local_storage(current)), file=sys.stderr)
-                    if not extra["allow_data_loss"]:
-                        if not sys.stdin.isatty():
-                            print("Error: separate data-loss consent is required: --allow-data-loss (in addition to --yes).",
-                                  file=sys.stderr)
-                            return 2
-                        if not _confirm(argparse.Namespace(yes=False),
-                                        f"Permanently lose the scratch disk of {args.workspace}/{args.pod_name} if it moves?"):
-                            return 2
-                        extra["allow_data_loss"] = True
+                warning = _start_move_warning(current, _MOVING)
+                if warning:
+                    print(warning, file=sys.stderr)
+                    if not sys.stdin.isatty():
+                        print("Error: separate data-loss consent is required: --allow-data-loss (in addition to --yes).",
+                              file=sys.stderr)
+                        return 2
+                    lost = "these files" if current.folder_disks else "the scratch disk"
+                    if not _confirm(argparse.Namespace(yes=False),
+                                    f"Permanently lose {lost} of {args.workspace}/{args.pod_name} if it moves?"):
+                        return 2
+                    extra["allow_data_loss"] = True
         if method == "delete_pod":
             extra["delete_local_storages"] = args.delete_local_storage or []
         try:
@@ -1654,7 +1869,7 @@ def _pod_update_refused(err: MeshiveAPIError, client: Meshive | None = None,
               "if it then asks, add --allow-data-loss.", file=sys.stderr)
         return 2
     if err.title == _CONSENT_REQUIRED:
-        print(_move_warning(_consent_paths(err), _reads_local_storage(client, args)), file=sys.stderr)
+        print(_consent_warning(err, client, args), file=sys.stderr)
         print("Error: separate data-loss consent is required: re-run with --allow-data-loss "
               "(in addition to --allow-node-migration and --yes).", file=sys.stderr)
         return 2
@@ -1673,13 +1888,20 @@ def cmd_pod_update(client: Meshive, args: argparse.Namespace, output: str, color
         return 2
     try:
         estimate = client.estimate_pod_update(args.pod_name, args.workspace, **kwargs)
+        move_warning = None
+        if args.allow_node_migration and args.allow_data_loss and set(kwargs) - _POD_UPDATE_QUALIFIERS != {"name"}:
+            # With both consents the server doesn't say what a move deletes. (A rename alone never moves the pod.)
+            move_warning = _update_move_warning(client.get_pod(args.pod_name, args.workspace), estimate)
         if args.estimate:
             _emit_estimate(output, estimate, lambda: _print_pod_update_estimate(estimate, color))
-            return 0
-        if output == "table":
+        elif output == "table":
             _print_pod_update_estimate(estimate, color)
         else:
             _print_warnings(estimate, color, sys.stderr)
+        if move_warning:
+            print(fmt.paint(f"warning: {move_warning}", "yellow", color), file=None if output == "table" else sys.stderr)
+        if args.estimate:
+            return 0
         price = f"{fmt.money_hourly(estimate.price_per_hour)}/hr"
         restart = " It restarts to apply the change." if estimate.restarts else ""
         _say_port_locks(estimate.port_locks)
@@ -2903,9 +3125,11 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
                    help="Create local storage on the pod's machine and attach it (repeatable); not for spot pods.")
     p.add_argument("--detach", action="append", metavar="STORAGE", help="Detach a storage (repeatable); its data stays.")
     p.add_argument("--allow-node-migration", action="store_true",
-                   help="Let the pod move to another machine when its machine can't fit the change.")
+                   help="Let the pod move to another machine when its machine can't fit the change. A move "
+                        "deletes files; see --allow-data-loss.")
     p.add_argument("--allow-data-loss", action="store_true",
-                   help="Separately consent to permanent loss of the pod's scratch disk if the pod moves.")
+                   help="Separately consent to permanent loss of the pod's scratch disk and its template's folders "
+                        "(outputs, models...) if the pod moves.")
     p.add_argument("--drop-watched-folder", action="append", metavar="PATH",
                    help="Agree that the change removes this watched folder (repeatable); the error names them.")
     p.add_argument("--enable-folder-saving", action="store_true",
@@ -2926,12 +3150,14 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
             p.add_argument("--placement", default=None, metavar="PLACEMENT",
                            help="same_node, any_node, wait_same_node or wait_any_node. wait_* keeps the pod waiting "
                                 "until capacity frees up; any_node and wait_any_node may move it to another node, which "
-                                "permanently deletes any scratch disk it has. Without it the server picks what the "
+                                "permanently deletes the pod's scratch disk and its template's folders (outputs, "
+                                "models...). Without it the server picks what the "
                                 "console would (same_node, or wait_same_node when its node has no room now; any_node or "
                                 "wait_any_node when its node can no longer run it) and the output shows which.")
             p.add_argument("--any-node", action="store_true", help="Short for --placement any_node.")
             p.add_argument("--allow-data-loss", action="store_true",
-                           help="Separately consent to permanent loss of the pod's scratch disk for this pod's migration.")
+                           help="Separately consent to permanent loss of the pod's scratch disk and its template's "
+                                "folders (outputs, models...) for this pod's migration.")
             _yes(p)
         if name == "pod-delete":
             p.add_argument("--delete-local-storage", action="append", metavar="STORAGE",
@@ -3090,12 +3316,33 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     p = sub.add_parser("pod-watch", parents=[common],
                        help="Show or change a running pod's watched folders (new files become assets; no restart).")
     p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("pod_name", help="Pod name or ID.")
-    p.add_argument("--add", action="append", metavar="PATH", help="Watch a new folder (repeatable).")
+    p.add_argument("--add", action="append", metavar="PATH",
+                   help="Watch a new folder (repeatable). One outside the pod's storage can add a billed scratch disk; "
+                        "the price is shown first.")
     p.add_argument("--include", action="append", metavar="GLOB", help="With --add: only matching files (repeatable).")
     p.add_argument("--existing", action="store_true", help="With --add: also upload files already there.")
-    p.add_argument("--remove", action="append", metavar="PATH", help="Stop watching a folder you added.")
+    p.add_argument("--remove", action="append", metavar="PATH",
+                   help="Stop watching a folder you added. Files already copied to the pod's scratch disk stay there.")
     p.add_argument("--on", action="append", metavar="PATH", help="Turn a folder back on.")
     p.add_argument("--off", action="append", metavar="PATH", help="Turn a folder off (template folders too).")
+    _yes(p)
+    p = sub.add_parser("pod-assets", parents=[common],
+                       help="List a pod's input assets (its models, datasets...), or remove and add some.",
+                       epilog="Without options it lists them. --remove and --add in one run are one change: all of it is "
+                              "accepted, or none of it. Files you edited in the pod are kept.")
+    p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
+    p.add_argument("pod_name", help="Pod name or ID.")
+    p.add_argument("--remove", action="append", metavar="ID",
+                   help="Remove this input asset (repeatable): its ID in the list, or the asset's name. The asset stays "
+                        "in Assets.")
+    p.add_argument("--add", action="append", metavar="ASSET[=DIR]",
+                   help="Add an asset by name or ID (repeatable), to its role's folder or to DIR directly inside it.")
+    p.add_argument("--role", default=None,
+                   help="With --add: which of the pod's input folders to use. Needed when the pod has several and DIR "
+                        "doesn't say.")
+    p.add_argument("--restart", action="store_true",
+                   help="Restart a running pod once to make the change; needed when the list says an asset can be removed "
+                        "only with a restart.")
     _yes(p)
     p = sub.add_parser("storage-create", parents=[common], help="Create a storage volume (shows the estimate first).")
     p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space."); p.add_argument("name", help="Storage name (label).")
@@ -3224,7 +3471,7 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     p.add_argument("--gpu", default=None, metavar="MODEL"); p.add_argument("--gpu-count", type=int, default=None, metavar="N")
     p.add_argument("--vram", type=int, default=None, metavar="GB")
     p.add_argument("--cpu-preset", default=None, metavar="PRESET", help="CPU task preset, e.g. micro-2c8g (instead of --gpu).")
-    p.add_argument("--max-duration", type=int, default=3600, metavar="SECONDS", help="Hard stop (3600..86400).")
+    p.add_argument("--max-duration", type=int, default=3600, metavar="SECONDS", help="Hard stop (900..172800).")
     p.add_argument("--webhook", default=None, metavar="URL")
     p.add_argument("--input-asset", action="append", metavar="ASSET_ID")
     p.add_argument("--max-price", default=None, metavar="USD", help="Final compute USD/hour cap; storage and Asset Hub charges are separate.")
@@ -3352,6 +3599,7 @@ HANDLERS: dict[str, Handler] = {
     "pod-restart": _pod_action("restart_pod", False, ""),
     "pod-delete": _pod_action("delete_pod", True, "Delete pod {pod}?"),
     "pod-watch": cmd_pod_watch,
+    "pod-assets": cmd_pod_assets,
     "pod-auto-stop": cmd_pod_auto_stop,
     "pod-keep-running": cmd_pod_keep_running,
     "ssh": cmd_ssh,

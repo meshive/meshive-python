@@ -172,6 +172,7 @@ except WaitTimeoutError:
 | Run a command in a running pod (add `--background` for long work) | `meshive pod-exec <workspace> <pod> -- nvidia-smi` |
 | Upload a file or folder from your computer as an asset | `meshive asset-upload <workspace> ./my-data` |
 | Change a pod's GPU, ports, environment or storage | `meshive pod-update <workspace> <pod> --gpu "RTX 4090"` |
+| List a pod's models and data, or swap some (`--restart` when a removal needs one) | `meshive pod-assets <workspace> <pod>`, `--remove old-model --add new-model --role checkpoint` |
 | Stop a pod by itself after a while, at a time, or when it sits idle (`--off` turns it off) | `meshive pod-auto-stop <workspace> <pod> --stop-after 2h`, `--stop-at 01:00`, `--idle-stop 30m`; `meshive pod-keep-running <workspace> <pod>` postpones it |
 | Lock or unlock a pod's public port | `meshive port-lock <workspace> <pod> <port>`, `meshive port-unlock <workspace> <pod> <port>` |
 | Give a program access to a locked port | `meshive port-key-create <workspace> <pod> <port> --name ci`, then send `Authorization: Bearer <key>` |

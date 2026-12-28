@@ -12,6 +12,56 @@ Upgrade with:
 pip install -U meshive
 ```
 
+## v1.19.0
+
+### Added
+
+- **Remove what a pod was deployed with, without editing the pod.** `remove_pod_asset` now takes any input asset, not
+  only the ones added later. Each `PodInputAsset` says how it can go in `removal`: `live` (the pod keeps running),
+  `restart`, `next_start` (a stopped pod) or None (not right now, or a server that doesn't say). Failed rows and
+  downloads in progress have None too; removing them clears the row or stops the download, as before.
+  - A removal that needs a restart is refused (`ConflictError` "Restart Required") until you pass `restart=True`; the
+    pod then restarts once and `PodAssetRemoval.transaction_id` is that restart.
+  - `PodInputAsset.start_command_uses` is True when the pod's start command names the asset's folder, so the pod may
+    not start without it.
+  - When the restart can't be started, the change is taken back and a 503 "Restart Not Started" is raised at once
+    instead of being sent again.
+- **`change_pod_assets` swaps assets in one change**: `change_pod_assets(pod, ws, remove=[41], add=[{"asset": ...,
+  "role": ...}])` returns a `PodAssetChange`. All of it is accepted, or none of it, with at most one restart. It is also
+  the way to replace the last asset of a folder the template needs, which can't just be removed ("Folder Needs An
+  Asset"). An older server answers with an error that says so.
+- **`meshive pod-assets`** lists a pod's input assets and how each can be removed. `--remove` (an ID from the list or
+  the asset's name) and `--add ASSET[=DIR]` with `--role` make one change; `--restart` allows the restart some removals
+  need. It asks first.
+- **`Pod.folder_disks`** lists the paths of the disks Meshive made for the template's folders (outputs, inputs,
+  models...). Moving the pod to another machine deletes them, as it does the disks in `Pod.scratch_disks`;
+  `has_unpreserved_workspace` covers only the scratch disks. `[]` when the pod has none, None from a server that
+  doesn't say.
+
+### Changed
+
+- **A task can run for 15 minutes to 48 hours.** `max_duration` (CLI: `task-submit --max-duration`) takes 900 to 172800
+  seconds, where it took 3600 to 86400. The default is still 3600 (1 hour).
+- **`meshive pod-watch` says what a change to the saved folders does.** `--add` prints the starting size and price of a
+  new disk before it asks, when saving the folder adds one. `--remove` says that it only stops uploads, and what stays
+  on the pod. The docstring of `set_watched_folders` covers both.
+
+### Fixed
+
+- **Docs: plain storage can be without an access pod until you connect.** The docstrings no longer say that plain storage
+  always has one running. `downloader_state` "missing" means there is no access pod right now, not that the volume is
+  broken; `connect_storage` starts one, for plain and encrypted storage alike.
+- **A move says every path it deletes.** The CLI named only the scratch disk, so you could agree to a move without
+  hearing that folders such as `/outputs` or ComfyUI's models go too. Storage you created is not deleted.
+  - `meshive pod-start` with `any_node` or `wait_any_node` lists the folders as well, and asks for the data-loss
+    consent (`--allow-data-loss`) before it moves a pod that has only folders.
+  - `meshive pod-start --allow-data-loss` without a placement, and `meshive pod-update` with both
+    `--allow-node-migration` and `--allow-data-loss`, now warn about what a move would delete. Before, they said
+    nothing.
+  - The messages after "Node Migration Required" and "Data Loss Consent Required" list the folders and no longer call
+    them a scratch disk.
+  - The help and docstrings of these commands and of `start_pod`, `update_pod` and `estimate_pod_update` say it too.
+
 ## v1.18.0
 
 ### Added

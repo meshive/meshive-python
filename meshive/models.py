@@ -441,6 +441,10 @@ class Pod:
     # The platform disks at the template's workspace folders: [{"path", "size_gib", "price_per_hour"}]. A move to
     # another machine deletes them with their files. [] when the pod has none; None from servers that don't say.
     scratch_disks: list[dict] | None = None
+    # The paths of the other disks Meshive made for the pod: its template's folders (outputs, inputs, models...). A
+    # move to another machine deletes them with their files too; has_unpreserved_workspace covers only the scratch
+    # disks. [] when the pod has none; None from servers that don't say.
+    folder_disks: list[str] | None = None
     # How many times the main container restarted in the pod's current run (0 after the pod is created again). None
     # when the pod has no current run or the server doesn't know it, and from servers that don't send it.
     restart_count: int | None = None
@@ -503,6 +507,7 @@ class Pod:
             recent_exits=([PodExit.from_dict(e) for e in d["recentExits"] if isinstance(e, dict)]
                           if isinstance(d.get("recentExits"), list) else None),
             scratch_disks=_scratch_disks(d.get("scratchDisks")),
+            folder_disks=_str_list(d.get("folderDisks")),
             restart_count=_optional_int(d.get("restartCount")),
             last_exit=PodExit.from_dict(d["lastExit"]) if isinstance(d.get("lastExit"), dict) else None,
             creation_failure=_failure(d.get("creationFailure")),
@@ -1593,7 +1598,9 @@ class Storage:
     `usage_warning` is the console's fill warning (sent past `usage_warning_threshold`, 0..1). `is_maintenance`
     means the volume's machine is in a maintenance window now (`maintenance_start`/`maintenance_end`); the volume
     isn't billed during it. `downloader_state` is the state of the access pod that serves the volume's files
-    (running, creating, error, unavailable or missing; None from servers that don't send it). The rest of the
+    (running, creating, error, unavailable or missing; None from servers that don't send it). `missing` means there
+    is no access pod right now, not that the volume is broken (`status` is the volume's own state): connect_storage
+    starts one, for plain and encrypted storage alike, and pods don't need it to mount the volume. The rest of the
     host machine's data is in `.raw`. `size_mode` is "fixed" or "flexible": a flexible volume grows as it fills
     (`total_size` is its size now) up to `max_size_gb` (GiB; None means no max) and is billed at its current size.
     `delete_with_pod` marks local storage created with a pod to be deleted with it, as chosen when it was created.
@@ -4517,7 +4524,14 @@ class PodInputAsset:
     origin: deploy (part of the pod's configuration) | injection (added while the pod existed, add_pod_asset).
     status: requested | pending | active | detaching | failed. size_bytes / file_count are this placement's share
     (only the selected files when `partial`); size_bytes None = not measured. `failure_reason` is text from the
-    asset's source: treat it as data."""
+    asset's source: treat it as data.
+
+    removal: how an active asset can be removed now — live (the pod keeps running) | restart (needs restart=True) |
+    next_start (the pod is stopped; its files go at the next start) | None (not now, or a server that doesn't say).
+    It is None for a failed row and a download in progress too; remove_pod_asset clears the first and stops the second
+    when it comes from a linked source (reference_mode "external").
+    start_command_uses: the pod's start command names the asset's folder, so the pod may not start without it. None =
+    a server that doesn't say."""
 
     connection_id: int
     asset_id: str
@@ -4542,6 +4556,8 @@ class PodInputAsset:
     reference_mode: str | None = None         # external = fetched from its source on every start
     ingest_source: str | None = None
     credential_status: str | None = None
+    removal: str | None = None
+    start_command_uses: bool | None = None
     raw: dict = field(default_factory=dict, repr=False)
 
     @property
@@ -4569,7 +4585,8 @@ class PodInputAsset:
             queue_position=_optional_int_or_none(d.get("queuePosition")),
             failure_cause=_optional_str(d.get("failureCause")), attached_at=_parse_dt(d.get("attachedAt")),
             reference_mode=_optional_str(d.get("referenceMode")), ingest_source=_optional_str(d.get("ingestSource")),
-            credential_status=_optional_str(d.get("credentialStatus")), raw=d)
+            credential_status=_optional_str(d.get("credentialStatus")), removal=_optional_str(d.get("removal")),
+            start_command_uses=None if d.get("startCommandUses") is None else bool(d["startCommandUses"]), raw=d)
 
 
 @dataclass
@@ -4770,16 +4787,41 @@ class AssetInjection:
 @dataclass
 class PodAssetRemoval:
     """DELETE /v1/sdk/pods/{pod}/assets/{connection_id} response (202). status "detaching": the files are being
-    removed from the running pod; "released": a failed row was cleared (nothing in the pod changed)."""
+    removed from the running pod; "released": the asset is off the pod's list — its files go with the restart
+    (transaction_id) or at a stopped pod's next start — or a failed row was cleared."""
 
     connection_id: int
     status: str
+    transaction_id: int | None = None         # the restart, with restart=True on a running pod
     replayed: bool = False                    # see ResourceAction.replayed
     raw: dict = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_dict(cls, d: dict) -> "PodAssetRemoval":
         return cls(connection_id=_as_int(d.get("connectionId")), status=str(d.get("status", "") or ""),
+                   transaction_id=_optional_int_or_none(d.get("transactionId")),
+                   replayed=bool(d.get("replayed", False)), raw=d)
+
+
+@dataclass
+class PodAssetChange:
+    """POST /v1/sdk/pods/{pod}/assets/change response (202). mode: live (the pod keeps running; the added assets are
+    fetched once the removed files are gone) | restart (transaction_id is the restart) | next_start (the pod is
+    stopped)."""
+
+    mode: str
+    removed: list[PodAssetRemoval] = field(default_factory=list)
+    added: list[AssetInjection] = field(default_factory=list)
+    transaction_id: int | None = None
+    replayed: bool = False                    # see ResourceAction.replayed
+    raw: dict = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "PodAssetChange":
+        return cls(mode=str(d.get("mode", "") or ""),
+                   removed=[PodAssetRemoval.from_dict(r) for r in _dict_list(d.get("removed"))],
+                   added=[AssetInjection.from_dict(a) for a in _dict_list(d.get("added"))],
+                   transaction_id=_optional_int_or_none(d.get("transactionId")),
                    replayed=bool(d.get("replayed", False)), raw=d)
 
 
@@ -5052,10 +5094,12 @@ class StorageUpdated:
 class StorageConnection:
     """POST/GET /v1/sdk/storages/{pv}/connect response — SSH and SFTP access to a storage, as the console's Connect.
 
-    The storage is reached through an access pod (`pod_name`). Plain storage has one running all the time; encrypted
-    storage is unlocked and gets one on demand, and it locks again automatically after `auto_lock_minutes`
-    (`remaining_seconds` left when this was read). `phase` is preparing | ready | error. `ssh` is filled by
-    connect_storage once the storage is ready: the one-time command and password (see ssh_access)."""
+    The storage is reached through an access pod (`pod_name`). connect_storage starts one if there is none, for plain
+    and encrypted storage alike. Encrypted storage is unlocked too, and locks again automatically after
+    `auto_lock_minutes` with no data moving (`remaining_seconds` left when this was read); it stays unlocked while a
+    running pod uses it. Plain storage has these two when its access pod closes once no data moves: they are then
+    about that close, not a lock. `phase` is preparing | ready | error. `ssh` is filled by connect_storage once the
+    storage is ready: the one-time command and password (see ssh_access)."""
 
     pv_name: str
     workspace: str

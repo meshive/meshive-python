@@ -100,6 +100,7 @@ from .models import (
     AssetInjection,
     AssetServeFacts,
     AttachPlan,
+    PodAssetChange,
     PodAssetRemoval,
     PodAssets,
     FileDownload,
@@ -553,6 +554,13 @@ def _reference_objects_params(sub_prefix: str, continuation_token: str | None) -
     params: dict[str, Any] = {"subPrefix": sub_prefix}
     if continuation_token is not None:
         params["continuationToken"] = _query_value(continuation_token, "continuation_token")
+    return params
+
+
+def _pod_asset_removal_params(workspace: str, restart: bool) -> dict[str, Any]:
+    params = {"workspace": _query_value(workspace, "workspace")}
+    if _write._flag(restart, "restart"):
+        params["restart"] = "true"
     return params
 
 
@@ -1107,7 +1115,11 @@ def _may_resend(only_if_not_started: bool, *, exc: BaseException | None = None,
                 response: httpx.Response | None = None) -> bool:
     """Whether a failed attempt may be resent at all (the retry budget and backoff are decided separately).
     only_if_not_started: the write may not be repeated once the server has started on it — a long-running request,
-    or one the server doesn't deduplicate (a new access key) — so it is resent only when it surely never started."""
+    or one the server doesn't deduplicate (a new access key) — so it is resent only when it surely never started.
+    Never resent: a change the server took back because the pod's restart didn't start. Its key is spent, so a resend
+    would hide that answer behind 'Operation Outcome Unknown'."""
+    if response is not None and response.status_code == 503 and b"restart_not_started" in response.content:
+        return False
     if not only_if_not_started:
         return True
     if exc is not None:
@@ -2459,9 +2471,12 @@ class Meshive(_BaseClient):
         console would: wait_any_node for a pod already waiting for any node; any_node, or wait_any_node if no node has
         room now, when its original node can no longer run its configuration; otherwise same_node, or wait_same_node
         if that node has no room now. The result's `placement` says which one was used.
-        Moving to another node (any_node, wait_any_node) permanently deletes any scratch disk the pod has;
+        Moving to another node (any_node, wait_any_node) permanently deletes the disks Meshive made for the pod: its
+        scratch disks and its template's folders (outputs, inputs, models...; see Pod.scratch_disks and
+        Pod.folder_disks). Storage you created is not deleted.
         allow_data_loss=True is a separate data-loss consent for this pod/move request. Without it such a start is
-        refused with ConflictError 'Data Loss Consent Required', whose raw["detail"]["placement"] names the placement."""
+        refused with ConflictError 'Data Loss Consent Required', whose raw["detail"]["placement"] names the placement
+        and raw["detail"]["scratchDiskPaths"] lists every path the move deletes."""
         workspace = self._workspace_or_default(workspace)
         data = self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/start",
                              params=_write.start_pod_params(_query_value(workspace, "workspace"), placement, allow_data_loss),
@@ -2498,7 +2513,9 @@ class Meshive(_BaseClient):
                             lock_public_ports: bool = True) -> PodUpdateEstimate:
         """What update_pod would change, whether a running pod restarts, and the new hourly price — changes nothing
         (read scope is enough). Same arguments as update_pod. `port_locks` lists the lock values the change would
-        send, and a lock the server can't give is refused here as it would be by update_pod."""
+        send, and a lock the server can't give is refused here as it would be by update_pod.
+        With allow_node_migration=True, leave allow_data_loss out to be told what a move deletes (ConflictError 'Data
+        Loss Consent Required'); with it the estimate does not say."""
         workspace = self._workspace_or_default(workspace)
         params = {"workspace": _query_value(workspace, "workspace")}
         body = _write.pod_update_body(
@@ -2546,7 +2563,7 @@ class Meshive(_BaseClient):
         watch folders on it (get_watched_folders says editable_reason "no_sidecar"); it needs storage on the pod.
         add_input_assets adds Asset Hub assets (create_pod's input_assets items) and remove_input_assets removes
         input assets by connection_id (get_pod_assets); the input volume is sized for the new set and billed by size.
-        This restarts the pod — add_pod_asset / remove_pod_asset change one without a restart. A connection_id that
+        This restarts the pod — add_pod_asset, remove_pod_asset and change_pod_assets change them without a restart where the pod can. A connection_id that
         isn't an active input asset of the pod is a MeshiveAPIError 400 ('Input Asset Not Found'); a ConflictError
         'Asset configuration changed' means something changed the pod's assets meanwhile: estimate again.
 
@@ -2557,7 +2574,8 @@ class Meshive(_BaseClient):
         Some changes are refused until consent is given — ask the user, then call again with it:
         ConflictError 'Node Migration Required' (the pod's machine can't fit the change; allow_node_migration=True
         lets it move to another machine), ConflictError 'Data Loss Consent Required' (the move deletes the pod's
-        scratch disk; allow_data_loss=True as well), and MeshiveAPIError 400 whose
+        scratch disks and its template's folders; raw["detail"]["scratchDiskPaths"] lists them; allow_data_loss=True
+        as well), and MeshiveAPIError 400 whose
         raw["detail"]["code"] is "harvest_roots_orphaned" (the change removes the watched folders in
         raw["detail"]["paths"]; pass them as drop_watched_folders). ConflictError 'Resource values need
         confirmation' (an older pod) asks for ram_gb to be passed explicitly. Other refusals ('Nothing To Change',
@@ -2869,7 +2887,8 @@ class Meshive(_BaseClient):
 
     def get_storage_connection(self, pv_name: str, workspace: str | None = None) -> StorageConnection:
         """Where a storage's SSH access stands (GET /storages/{pv}/connect): phase preparing | ready | error, the
-        access pod and, for encrypted storage, when it locks again. `ssh` is not filled here — see connect_storage."""
+        access pod and, for encrypted storage, when it locks again. This starts nothing, so `preparing` can also mean
+        that no access pod has been asked for. `ssh` is not filled here — see connect_storage."""
         workspace = self._workspace_or_default(workspace)
         try:
             data = self._get(f"/storages/{_path_segment(pv_name, 'pv_name')}/connect",
@@ -2882,12 +2901,14 @@ class Meshive(_BaseClient):
                         interval: float = 3.0, idempotency_key: str | None = None) -> StorageConnection:
         """Open a storage for SSH and SFTP, as the console's Connect does (write scope; safe to call again).
 
-        Plain storage is reached through its always-on access pod. Encrypted storage is unlocked and gets an access
-        pod, and it locks again automatically after `auto_lock_minutes`. With wait=True (the default) this polls every
-        `interval` seconds until the storage is ready and then fills `ssh` with a one-time SSH command and password
-        for the access pod (as ssh_access does — don't leave the password in logs). With wait=False it returns the
-        status as it is, with `ssh` filled only if the storage is ready already. Raises StorageConnectionError when
-        the server reports phase "error", and WaitTimeoutError when it isn't ready within `timeout` seconds."""
+        The storage is reached through an access pod, which this starts if there is none, for plain and encrypted
+        storage alike. Encrypted storage is unlocked too, and locks again automatically after `auto_lock_minutes` with
+        no data moving. Plain storage's access pod may close after a while with no data moving; call this again then. With wait=True
+        (the default) this polls every `interval` seconds until the storage is ready and then fills `ssh` with a
+        one-time SSH command and password for the access pod (as ssh_access does — don't leave the password in logs).
+        With wait=False it returns the status as it is, with `ssh` filled only if the storage is ready already.
+        Raises StorageConnectionError when the server reports phase "error", and WaitTimeoutError when it isn't ready
+        within `timeout` seconds."""
         workspace = self._workspace_or_default(workspace)
         deadline = time.monotonic() + timeout
         try:
@@ -3204,7 +3225,8 @@ class Meshive(_BaseClient):
     # --- Watched folders (harvest folders of a running Pod) ------------------------------------
 
     def get_watched_folders(self, pod_name: str, workspace: str | None = None) -> WatchedFolders:
-        """A Pod's watched folders (GET /pods/{pod}/harvest?workspace=) — to change them, pass revision as expected_version."""
+        """A Pod's watched folders (GET /pods/{pod}/harvest?workspace=) — to change them, pass revision as expected_version.
+        raw["outsideFolders"] says what happens to folders outside the pod's storage; see set_watched_folders."""
         workspace = self._workspace_or_default(workspace)
         try:
             data = self._get(f"/pods/{_path_segment(pod_name, 'pod_name')}/harvest", params={"workspace": workspace})
@@ -3216,7 +3238,15 @@ class Meshive(_BaseClient):
                             template: dict[str, Any] | None = None, user: Any = None,
                             idempotency_key: str | None = None) -> WatchedFolders:
         """**Replace all** watched folders (applies without a restart). template = {template folder path: {"enabled", "include"}},
-        user = list of user folders ("path" or {"path", "include", "include_existing"}). 409 on a version mismatch — read again."""
+        user = list of user folders ("path" or {"path", "include", "include_existing"}). 409 on a version mismatch — read again.
+
+        A folder outside the pod's storage can give the pod a new scratch disk, which keeps the folder's files when the
+        pod stops and is billed by size, also while the pod is stopped. That happens only when get_watched_folders returns
+        raw["outsideFolders"] with keptOnStop False and a folderDisk whose exists is False; its sizeGib is the starting
+        size and pricePerGibMonth the price in USD.
+
+        Leaving a folder out only stops uploads. Files already copied to the pod's scratch disk stay there, and the disk
+        stays billed while it holds them; only the console can delete them."""
         workspace = self._workspace_or_default(workspace)
         body = _write.watched_folders_body(expected_version, template, user)
         try:
@@ -3604,24 +3634,52 @@ class Meshive(_BaseClient):
             raise _not_supported(err, "pod assets") from None
         return AssetInjection.from_dict(data)
 
-    def remove_pod_asset(self, pod_name: str, workspace: str | None, connection_id: int, *,
+    def remove_pod_asset(self, pod_name: str, workspace: str | None, connection_id: int, *, restart: bool = False,
                          idempotency_key: str | None = None) -> PodAssetRemoval:
-        """Remove an asset placed in a pod without restarting it (DELETE /pods/{pod_name}/assets/{connection_id}?
-        workspace=, 202), like the console's Remove now and Cancel: an asset added while the pod runs has its files
-        deleted from the pod, a download in progress is stopped, a failed row is cleared (also on a deleted pod). The
-        asset stays in Asset Hub; freed space isn't billed back. Files of a pod that isn't running can't be deleted
-        (ConflictError 'Pod Not Running'). An asset that is part of the pod's configuration is refused
-        (ConflictError 'Part Of Pod Configuration'): use update_pod(remove_input_assets=...), which restarts it.
-        Admin or billing role."""
+        """Remove an asset from a pod (DELETE /pods/{pod_name}/assets/{connection_id}?workspace=, 202), like the
+        console's Remove and Cancel. It works for assets the pod was deployed with and for ones added later. The
+        asset's `removal` (get_pod_assets) says how: "live" deletes its files while the pod runs; "restart" needs
+        restart=True, which restarts the pod once (PodAssetRemoval.transaction_id), and is refused without it
+        (ConflictError 'Restart Required'); "next_start" is a stopped pod, whose files go when it starts. A download in
+        progress is stopped, and a failed row is cleared (also on a deleted pod).
+
+        The asset stays in Asset Hub, files you edited in the pod are kept, and freed space isn't billed back. The last
+        asset of a folder the template needs can't be removed, only replaced (ConflictError 'Folder Needs An Asset':
+        use change_pod_assets). A 503 'Restart Not Started' means nothing changed: call again in a moment. A server that can't remove an asset the pod was deployed with refuses it (ConflictError
+        'Part Of Pod Configuration'): use update_pod(remove_input_assets=...). Admin or billing role."""
         workspace = self._workspace_or_default(workspace)
         try:
             data = self._send("DELETE", f"/pods/{_path_segment(pod_name, 'pod_name')}/assets/"
                                         f"{_int_segment(connection_id, 'connection_id')}",
-                              params={"workspace": _query_value(workspace, "workspace")},
-                              idempotency_key=idempotency_key)
+                              params=_pod_asset_removal_params(workspace, restart), idempotency_key=idempotency_key)
         except MeshiveAPIError as err:
             raise _not_supported(err, "pod assets") from None
         return PodAssetRemoval.from_dict(data)
+
+    def change_pod_assets(self, pod_name: str, workspace: str | None = None, *,
+                          remove: int | Iterable[int] | None = None, add: Any = None, restart: bool = False,
+                          idempotency_key: str | None = None) -> PodAssetChange:
+        """Remove and add a pod's assets in one change (POST /pods/{pod_name}/assets/change?workspace=, 202), like the
+        console's Replace and its model set change: all of it is accepted, or none of it. `remove` takes connection_ids
+        (get_pod_assets), `add` create_pod's input_assets items — {"asset", "role", "target_dir"?, "paths"?,
+        "strip_prefix"?} — each with a role. A place an asset leaves counts as free, so this also replaces the only
+        asset of a folder.
+
+        On a running pod the removed files are deleted first and the added ones fetched after, without a restart. When
+        a removed asset's `removal` is "restart", pass restart=True: the pod restarts once for the whole change
+        (without it: ConflictError 'Restart Required'). A stopped pod gets the change at its next start
+        (PodAssetChange.mode "next_start"). Poll get_pod_assets until each added connection_id is active or failed.
+        A 503 'Restart Not Started' means nothing changed: call again in a moment.
+        Admin or billing role."""
+        workspace = self._workspace_or_default(workspace)
+        body = _write.pod_assets_change_body(remove, add, restart=restart)
+        try:
+            data = self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/assets/change",
+                              params={"workspace": _query_value(workspace, "workspace")}, json=body,
+                              idempotency_key=idempotency_key)
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "changing a pod's assets in one request") from None
+        return PodAssetChange.from_dict(data)
 
     def plan_asset_attach(self, asset_id: str, selections: Iterable[dict[str, Any]], *, workspace: str | None = None) -> AttachPlan:
         """What file selections of an asset would place, before adding it (POST /assets/{asset_id}/attach-plan):
@@ -5690,9 +5748,12 @@ class AsyncMeshive(_BaseClient):
         console would: wait_any_node for a pod already waiting for any node; any_node, or wait_any_node if no node has
         room now, when its original node can no longer run its configuration; otherwise same_node, or wait_same_node
         if that node has no room now. The result's `placement` says which one was used.
-        Moving to another node (any_node, wait_any_node) permanently deletes any scratch disk the pod has;
+        Moving to another node (any_node, wait_any_node) permanently deletes the disks Meshive made for the pod: its
+        scratch disks and its template's folders (outputs, inputs, models...; see Pod.scratch_disks and
+        Pod.folder_disks). Storage you created is not deleted.
         allow_data_loss=True is a separate data-loss consent for this pod/move request. Without it such a start is
-        refused with ConflictError 'Data Loss Consent Required', whose raw["detail"]["placement"] names the placement."""
+        refused with ConflictError 'Data Loss Consent Required', whose raw["detail"]["placement"] names the placement
+        and raw["detail"]["scratchDiskPaths"] lists every path the move deletes."""
         workspace = await self._aworkspace_or_default(workspace)
         data = await self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/start",
                              params=_write.start_pod_params(_query_value(workspace, "workspace"), placement, allow_data_loss),
@@ -6212,7 +6273,8 @@ class AsyncMeshive(_BaseClient):
     async def set_watched_folders(self, pod_name: str, workspace: str | None = None, *, expected_version: int,
                                   template: dict[str, Any] | None = None, user: Any = None,
                                   idempotency_key: str | None = None) -> WatchedFolders:
-        """Replace all watched folders (applies without a restart). 409 on a version mismatch."""
+        """Replace all watched folders (applies without a restart). 409 on a version mismatch. Adding one can give the pod
+        a billed scratch disk, and removing one keeps the files on it; see Meshive.set_watched_folders."""
         workspace = await self._aworkspace_or_default(workspace)
         body = _write.watched_folders_body(expected_version, template, user)
         try:
@@ -6504,17 +6566,31 @@ class AsyncMeshive(_BaseClient):
         return AssetInjection.from_dict(data)
 
     async def remove_pod_asset(self, pod_name: str, workspace: str | None, connection_id: int, *,
-                               idempotency_key: str | None = None) -> PodAssetRemoval:
-        """Remove an asset placed in a pod without restarting it (see Meshive.remove_pod_asset)."""
+                               restart: bool = False, idempotency_key: str | None = None) -> PodAssetRemoval:
+        """Remove an asset from a pod (see Meshive.remove_pod_asset)."""
         workspace = await self._aworkspace_or_default(workspace)
         try:
             data = await self._send("DELETE", f"/pods/{_path_segment(pod_name, 'pod_name')}/assets/"
                                               f"{_int_segment(connection_id, 'connection_id')}",
-                                    params={"workspace": _query_value(workspace, "workspace")},
+                                    params=_pod_asset_removal_params(workspace, restart),
                                     idempotency_key=idempotency_key)
         except MeshiveAPIError as err:
             raise _not_supported(err, "pod assets") from None
         return PodAssetRemoval.from_dict(data)
+
+    async def change_pod_assets(self, pod_name: str, workspace: str | None = None, *,
+                                remove: int | Iterable[int] | None = None, add: Any = None, restart: bool = False,
+                                idempotency_key: str | None = None) -> PodAssetChange:
+        """Remove and add a pod's assets in one change (see Meshive.change_pod_assets)."""
+        workspace = await self._aworkspace_or_default(workspace)
+        body = _write.pod_assets_change_body(remove, add, restart=restart)
+        try:
+            data = await self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/assets/change",
+                                    params={"workspace": _query_value(workspace, "workspace")}, json=body,
+                                    idempotency_key=idempotency_key)
+        except MeshiveAPIError as err:
+            raise _not_supported(err, "changing a pod's assets in one request") from None
+        return PodAssetChange.from_dict(data)
 
     async def plan_asset_attach(self, asset_id: str, selections: Iterable[dict[str, Any]], *, workspace: str | None = None) -> AttachPlan:
         """What file selections of an asset would place (see Meshive.plan_asset_attach)."""

@@ -1598,7 +1598,9 @@ class Storage:
     `usage_warning` is the console's fill warning (sent past `usage_warning_threshold`, 0..1). `is_maintenance`
     means the volume's machine is in a maintenance window now (`maintenance_start`/`maintenance_end`); the volume
     isn't billed during it. `downloader_state` is the state of the access pod that serves the volume's files
-    (running, creating, error, unavailable or missing; None from servers that don't send it). The rest of the
+    (running, creating, error, unavailable or missing; None from servers that don't send it). `missing` means there
+    is no access pod right now, not that the volume is broken (`status` is the volume's own state): connect_storage
+    starts one, for plain and encrypted storage alike, and pods don't need it to mount the volume. The rest of the
     host machine's data is in `.raw`. `size_mode` is "fixed" or "flexible": a flexible volume grows as it fills
     (`total_size` is its size now) up to `max_size_gb` (GiB; None means no max) and is billed at its current size.
     `delete_with_pod` marks local storage created with a pod to be deleted with it, as chosen when it was created.
@@ -5092,10 +5094,12 @@ class StorageUpdated:
 class StorageConnection:
     """POST/GET /v1/sdk/storages/{pv}/connect response — SSH and SFTP access to a storage, as the console's Connect.
 
-    The storage is reached through an access pod (`pod_name`). Plain storage has one running all the time; encrypted
-    storage is unlocked and gets one on demand, and it locks again automatically after `auto_lock_minutes`
-    (`remaining_seconds` left when this was read). `phase` is preparing | ready | error. `ssh` is filled by
-    connect_storage once the storage is ready: the one-time command and password (see ssh_access)."""
+    The storage is reached through an access pod (`pod_name`). connect_storage starts one if there is none, for plain
+    and encrypted storage alike. Encrypted storage is unlocked too, and locks again automatically after
+    `auto_lock_minutes` with no data moving (`remaining_seconds` left when this was read); it stays unlocked while a
+    running pod uses it. Plain storage has these two when its access pod closes once no data moves: they are then
+    about that close, not a lock. `phase` is preparing | ready | error. `ssh` is filled by connect_storage once the
+    storage is ready: the one-time command and password (see ssh_access)."""
 
     pv_name: str
     workspace: str

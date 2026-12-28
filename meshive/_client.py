@@ -2887,7 +2887,8 @@ class Meshive(_BaseClient):
 
     def get_storage_connection(self, pv_name: str, workspace: str | None = None) -> StorageConnection:
         """Where a storage's SSH access stands (GET /storages/{pv}/connect): phase preparing | ready | error, the
-        access pod and, for encrypted storage, when it locks again. `ssh` is not filled here — see connect_storage."""
+        access pod and, for encrypted storage, when it locks again. This starts nothing, so `preparing` can also mean
+        that no access pod has been asked for. `ssh` is not filled here — see connect_storage."""
         workspace = self._workspace_or_default(workspace)
         try:
             data = self._get(f"/storages/{_path_segment(pv_name, 'pv_name')}/connect",
@@ -2900,12 +2901,14 @@ class Meshive(_BaseClient):
                         interval: float = 3.0, idempotency_key: str | None = None) -> StorageConnection:
         """Open a storage for SSH and SFTP, as the console's Connect does (write scope; safe to call again).
 
-        Plain storage is reached through its always-on access pod. Encrypted storage is unlocked and gets an access
-        pod, and it locks again automatically after `auto_lock_minutes`. With wait=True (the default) this polls every
-        `interval` seconds until the storage is ready and then fills `ssh` with a one-time SSH command and password
-        for the access pod (as ssh_access does — don't leave the password in logs). With wait=False it returns the
-        status as it is, with `ssh` filled only if the storage is ready already. Raises StorageConnectionError when
-        the server reports phase "error", and WaitTimeoutError when it isn't ready within `timeout` seconds."""
+        The storage is reached through an access pod, which this starts if there is none, for plain and encrypted
+        storage alike. Encrypted storage is unlocked too, and locks again automatically after `auto_lock_minutes` with
+        no data moving. Plain storage's access pod may close after a while with no data moving; call this again then. With wait=True
+        (the default) this polls every `interval` seconds until the storage is ready and then fills `ssh` with a
+        one-time SSH command and password for the access pod (as ssh_access does — don't leave the password in logs).
+        With wait=False it returns the status as it is, with `ssh` filled only if the storage is ready already.
+        Raises StorageConnectionError when the server reports phase "error", and WaitTimeoutError when it isn't ready
+        within `timeout` seconds."""
         workspace = self._workspace_or_default(workspace)
         deadline = time.monotonic() + timeout
         try:

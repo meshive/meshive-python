@@ -2504,7 +2504,14 @@ def cmd_model_delete(client: Meshive, args: argparse.Namespace, output: str, col
 
 def cmd_task_submit(client: Meshive, args: argparse.Namespace, output: str, color: bool) -> int:
     script = args.script_text if args.script_text is not None else _read_text(args.script, "--script")
-    kwargs = dict(image=args.image, template_id=args.template, requirements=_read_text(args.requirements, "--requirements"),
+    if args.repo is not None and not args.entry:
+        raise ValueError("--repo needs --entry, the Python file in the repo to run")
+    if args.repo is None and (args.entry or args.repo_requirements):
+        raise ValueError("--entry and --repo-requirements go only with --repo")
+    project = None
+    if args.repo is not None:
+        project = {"repo": args.repo, "entrypoint": args.entry, "requirements_path": args.repo_requirements}
+    kwargs = dict(project=project, image=args.image, template_id=args.template, requirements=_read_text(args.requirements, "--requirements"),
                   env=_parse_env(args.env), secret_keys=args.secret or [], args=args.arg or [], gpu_model=args.gpu,
                   gpu_count=args.gpu_count, gpu_vram_gb=args.vram, cpu_preset=args.cpu_preset,
                   max_duration=args.max_duration, webhook_url=args.webhook, input_assets=_parse_input_assets(args.input_asset),
@@ -3463,9 +3470,15 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--script", default=None, metavar="FILE", help="Python script file.")
     g.add_argument("--script-text", default=None, metavar="CODE", help="Python source inline.")
+    g.add_argument("--repo", default=None, metavar="URL",
+                   help="Run a file from GitHub (needs --entry): a link to a repo, branch or commit. For a private repo, "
+                        "save a token as a workspace secret and add --env 'GITHUB_TOKEN={{secret:NAME}}'.")
+    p.add_argument("--entry", default=None, metavar="PATH", help="Python file to run, as its path in the --repo repo.")
+    p.add_argument("--repo-requirements", default=None, metavar="PATH",
+                   help="requirements.txt to install, as its path in the --repo repo.")
     p.add_argument("--image", default=None, help="Container image (or use --template).")
     p.add_argument("--template", type=fmt.ref, default=None, metavar="TEMPLATE", help="Template name, image or ID.")
-    p.add_argument("--requirements", default=None, metavar="FILE", help="requirements.txt file.")
+    p.add_argument("--requirements", default=None, metavar="FILE", help="requirements.txt file on this computer.")
     p.add_argument("--env", action="append", metavar="KEY=VALUE"); p.add_argument("--secret", action="append", metavar="KEY")
     p.add_argument("--arg", action="append", metavar="ARG", help="Command-line argument for the script (repeatable).")
     p.add_argument("--gpu", default=None, metavar="MODEL"); p.add_argument("--gpu-count", type=int, default=None, metavar="N")

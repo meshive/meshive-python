@@ -275,6 +275,33 @@ def test_task_submit_from_file(tmp_path, capsys):
     assert kw["args"] == ["--epochs", "3"] and kw["input_assets"] == [{"asset": "asset_a"}] and kw["max_duration"] == 7200
 
 
+def test_task_submit_from_a_github_repo(capsys):
+    url = "https://github.com/owner/name/tree/main"
+    base = ["task-submit", "ws", "train", "--image", "python:3.12-slim", "--cpu-preset", "micro-2c8g", "--yes"]
+    assert cli.main([*base, "--repo", url, "--entry", "src/train.py", "--repo-requirements", "requirements.txt",
+                     "--env", "GITHUB_TOKEN={{secret:GH}}"]) == 0
+    name, args, kw = _last("submit_task")
+    assert args == ("train", "") and kw["env"] == {"GITHUB_TOKEN": "{{secret:GH}}"}
+    assert kw["project"] == {"repo": url, "entrypoint": "src/train.py", "requirements_path": "requirements.txt"}
+    capsys.readouterr()
+    assert cli.main([*base, "--repo", url]) == 2
+    assert "--repo needs --entry" in capsys.readouterr().err
+    for extra in (["--entry", "x.py"], ["--repo-requirements", "requirements.txt"]):
+        assert cli.main([*base, "--script-text", "print(1)", *extra]) == 2
+        assert "only with --repo" in capsys.readouterr().err
+
+
+def test_task_shows_the_repo_it_ran(capsys):
+    from meshive.models import Task
+    link = "https://github.com/owner/name/tree/" + "a" * 40
+    project = {"assetExternalId": "", "name": "owner/name", "targetDir": "/x", "entrypoint": "src/train.py", "repo": link}
+    cli._print_task(Task.from_dict({**TASK, "project": {**project, "ref": "main"}}), False)
+    out = capsys.readouterr().out
+    assert f"{link} (main)" in out and "src/train.py" in out
+    cli._print_task(Task.from_dict({**TASK, "project": {**project, "assetExternalId": "asset_a", "repo": None}}), False)
+    assert "repo:" not in capsys.readouterr().out
+
+
 def test_task_submit_missing_script_file(capsys):
     assert cli.main(["task-submit", "ws", "t", "--script", "/nope/x.py", "--image", "i", "--cpu-preset", "micro-2c8g", "--yes"]) == 2
     assert "cannot read" in capsys.readouterr().err

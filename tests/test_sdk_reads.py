@@ -513,6 +513,17 @@ def test_serving_model_from_an_older_server_keeps_defaults():
 
 # --- parity and exports ------------------------------------------------------------------
 
+def test_repo_task_project_can_be_submitted_again():
+    commit = "a1b2c3d" + "0" * 33
+    pinned = f"https://github.com/owner/name/tree/{commit}"
+    project = Task.from_dict({**TASK_DETAIL, "project": {
+        "assetExternalId": "", "name": "owner/name", "targetDir": "/outputs/.meshive/project", "entrypoint": "train.py",
+        "requirementsPath": None, "module": None, "repo": pinned, "ref": "main", "commit": commit}}).project
+    assert (project.asset_id, project.repo, project.ref, project.commit) == ("", pinned, "main", commit)
+    from_asset = Task.from_dict(TASK_DETAIL).project
+    assert (from_asset.repo, from_asset.ref, from_asset.commit) == (None, None, None)
+
+
 def test_async_client_parses_the_same_fields():
     async def run():
         async with async_client(_capture(TASK_DETAIL, {})) as client:

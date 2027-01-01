@@ -2725,21 +2725,28 @@ class TaskInputAsset:
 
 @dataclass
 class TaskProject:
-    """A task run in project mode: the code is an asset, unpacked at `target_dir`, and the server runs `entrypoint`
-    (a file) or `module` (with `python -m`). In this mode `Task.script` is the server's launcher, not user code."""
+    """A task run in project mode: the code is an asset or a GitHub repo, unpacked at `target_dir`, and the server runs
+    `entrypoint` (a file) or `module` (with `python -m`). In this mode `Task.script` is the server's launcher, not user
+    code. To run the same code again, pass `repo` (or `asset_id` as "asset") with `entrypoint` and `requirements_path`
+    as submit_task's project."""
 
-    asset_id: str
+    asset_id: str       # "" when the code came from a GitHub repo
     name: str
     target_dir: str
     entrypoint: str
     requirements_path: str | None = None   # a requirements file inside the project, installed before the run
     module: str | None = None
+    repo: str | None = None     # GitHub link to the commit that ran; None when the code is an asset
+    ref: str | None = None      # the branch or tag it was submitted with; None when submitted with a commit link
+    commit: str | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "TaskProject":
         return cls(asset_id=str(d.get("assetExternalId", "") or ""), name=str(d.get("name", "") or ""),
                    target_dir=str(d.get("targetDir", "") or ""), entrypoint=str(d.get("entrypoint", "") or ""),
-                   requirements_path=_optional_str(d.get("requirementsPath")), module=_optional_str(d.get("module")))
+                   requirements_path=_optional_str(d.get("requirementsPath")), module=_optional_str(d.get("module")),
+                   repo=_optional_str(d.get("repo")), ref=_optional_str(d.get("ref")),
+                   commit=_optional_str(d.get("commit")))
 
 
 @dataclass

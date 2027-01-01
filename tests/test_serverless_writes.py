@@ -250,6 +250,25 @@ def test_submit_task_with_project_and_registry():
     assert "registryLoginId" not in rec.body()
 
 
+REPO = "https://github.com/owner/name/tree/main"
+
+
+def test_submit_task_from_a_github_repo():
+    rec = Recorder((202, SUBMITTED))
+    sync_client(rec).submit_task("t", project={"repo": REPO, "entrypoint": "train.py", "requirements_path": "requirements.txt"},
+                                 env={"GITHUB_TOKEN": "{{secret:GH}}"}, **TASK_KW)
+    body = rec.body()
+    assert body["project"] == {"repo": REPO, "entrypoint": "train.py", "requirementsPath": "requirements.txt"}
+    assert body["env"] == {"GITHUB_TOKEN": "{{secret:GH}}"} and "script" not in body
+
+
+@pytest.mark.parametrize("project", [{"entrypoint": "x.py"}, {"asset": "a", "repo": REPO, "entrypoint": "x.py"},
+                                     {"asset": "", "entrypoint": "x.py"}])
+def test_project_takes_an_asset_or_a_repo(project):
+    with pytest.raises(ValueError, match="project needs exactly one of asset"):
+        sync_client(Recorder((202, SUBMITTED))).submit_task("t", project=project, **TASK_KW)
+
+
 def test_submit_task_script_or_project():
     client = sync_client(Recorder((202, SUBMITTED)))
     with pytest.raises(ValueError, match="exactly one of script"):

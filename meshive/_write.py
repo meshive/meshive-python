@@ -1102,7 +1102,7 @@ def _output_include(values: Any) -> list[str] | None:
 
 
 _TASK_INPUT_ASSET_KEYS = ("asset", "asset_id", "target_dir", "paths", "strip_prefix", "version")
-_TASK_PROJECT_KEYS = ("asset", "entrypoint", "requirements_path")
+_TASK_PROJECT_KEYS = ("asset", "repo", "entrypoint", "requirements_path")
 TASK_DELETE_MAX_IDS = 100   # the server's per-call limit on tasks to delete
 
 
@@ -1148,7 +1148,8 @@ def _input_asset_items(items: Any) -> list[Any]:
 
 
 def _task_project(project: Any) -> dict[str, Any] | None:
-    """{"asset", "entrypoint", "requirements_path"?} → the request's project. Which paths are valid is the server's rule."""
+    """{"asset" or "repo", "entrypoint", "requirements_path"?} → the request's project. Which paths and links are valid is
+    the server's rule."""
     if project is None:
         return None
     if not isinstance(project, Mapping):
@@ -1156,9 +1157,12 @@ def _task_project(project: Any) -> dict[str, Any] | None:
     unknown = sorted(str(key) for key in project if key not in _TASK_PROJECT_KEYS)
     if unknown:
         raise ValueError(f"project has unknown key(s) {', '.join(unknown)}; use {', '.join(_TASK_PROJECT_KEYS)}")
+    if bool(project.get("asset")) == bool(project.get("repo")):
+        raise ValueError("project needs exactly one of asset (an uploaded folder asset) or repo (a GitHub link)")
+    source = "asset" if project.get("asset") else "repo"
     requirements_path = project.get("requirements_path")
     return _drop_none({
-        "asset": _require_str(project.get("asset"), "project.asset"),
+        source: _require_str(project[source], f"project.{source}"),
         "entrypoint": _require_str(project.get("entrypoint"), "project.entrypoint"),
         "requirementsPath": None if requirements_path is None else _require_str(requirements_path,
                                                                                 "project.requirements_path"),
@@ -1186,7 +1190,7 @@ def task_body(name: str, script: str | None, *, image: str | None, template_id: 
         raise ValueError("script must be a string (Python source)")
     project_body = _task_project(project)
     if bool(script_text.strip()) == (project_body is not None):
-        raise ValueError("pass exactly one of script (Python source) or project (an uploaded folder asset)")
+        raise ValueError("pass exactly one of script (Python source) or project (an uploaded folder asset or a GitHub repo)")
     if len(script_text.encode("utf-8")) > MAX_SCRIPT_BYTES:
         raise ValueError(f"script exceeds {MAX_SCRIPT_BYTES // 1024} KiB; upload large code as an asset instead")
     if not image and template_id is None:

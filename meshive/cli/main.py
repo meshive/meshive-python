@@ -1540,6 +1540,10 @@ def _print_task(t: Task, color: bool) -> None:
     print(f"status:      {fmt.paint(fmt.clean(fmt.status_cell(t.status)), fmt.status_color(t.status), color)}")
     print(f"pod:         {fmt.clean(t.pod_name or '-')}")
     print(f"image:       {fmt.clean(t.image or '-')}")
+    if t.project is not None and t.project.repo:
+        ref = f" ({t.project.ref})" if t.project.ref else ""
+        print(f"repo:        {fmt.clean(t.project.repo + ref)}")
+        print(f"entry file:  {fmt.clean(t.project.entrypoint)}")
     print(f"gpu:         {fmt.clean(_task_gpu(t))}")
     print(f"cpu/ram:     {t.cpu_cores} cores / {t.ram_gb} GiB")
     print(f"price/hr:    {fmt.money_hourly(t.price_per_hour)}")

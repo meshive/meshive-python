@@ -12,6 +12,18 @@ Upgrade with:
 pip install -U meshive
 ```
 
+## Unreleased
+
+### Added
+
+- **Run a task from a GitHub repo.** `submit_task` and `estimate_task` take a link to a repo, branch or commit:
+  `project={"repo": "https://github.com/owner/name/tree/main", "entrypoint": "train.py"}`. The task runs the commit the
+  link points to when you submit. For a private repo, save a token that can read it as a workspace secret and pass
+  `env={"GITHUB_TOKEN": "{{secret:NAME}}"}`.
+  - `meshive task-submit --repo URL --entry PATH`, with `--repo-requirements PATH` for a requirements file in the repo.
+  - `TaskProject.repo`, `ref` and `commit` say what ran (None when the code is an asset). Pass `repo` back to run the
+    same commit again. `asset_id` is "" for such a task. `meshive task` shows the link and the file.
+
 ## v1.19.0
 
 ### Added

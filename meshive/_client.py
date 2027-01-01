@@ -4104,7 +4104,10 @@ class Meshive(_BaseClient):
 
         Pass exactly one of `script` or `project` ({"asset": an uploaded folder asset, "entrypoint": "train.py",
         "requirements_path": "requirements.txt"} runs that folder from its entry file; `requirements` then adds extra
-        packages). A private `image` needs `registry_login_id` (list_registry_logins); a `template_id` brings its own.
+        packages). To run code from GitHub, give `project` a "repo" instead of "asset": a link to a repo, a branch
+        (https://github.com/owner/name/tree/main) or a commit. The task runs the commit the link points to when you
+        submit. For a private repo, save a token that can read it as a workspace secret and pass
+        env={"GITHUB_TOKEN": "{{secret:NAME}}"}. A private `image` needs `registry_login_id` (list_registry_logins); a `template_id` brings its own.
         `output_bucket` sets where /outputs are saved: None for the workspace's default, "managed" for Meshive storage,
         or a bucket id from list_storage_credentials. An `input_assets` item can pick files with "paths" and
         "strip_prefix", as in create_pod.
@@ -6954,7 +6957,10 @@ class AsyncMeshive(_BaseClient):
 
         Pass exactly one of `script` or `project` ({"asset": an uploaded folder asset, "entrypoint": "train.py",
         "requirements_path": "requirements.txt"} runs that folder from its entry file; `requirements` then adds extra
-        packages). A private `image` needs `registry_login_id` (list_registry_logins); a `template_id` brings its own.
+        packages). To run code from GitHub, give `project` a "repo" instead of "asset": a link to a repo, a branch
+        (https://github.com/owner/name/tree/main) or a commit. The task runs the commit the link points to when you
+        submit. For a private repo, save a token that can read it as a workspace secret and pass
+        env={"GITHUB_TOKEN": "{{secret:NAME}}"}. A private `image` needs `registry_login_id` (list_registry_logins); a `template_id` brings its own.
         `output_bucket` sets where /outputs are saved: None for the workspace's default, "managed" for Meshive storage,
         or a bucket id from list_storage_credentials. An `input_assets` item can pick files with "paths" and
         "strip_prefix", as in create_pod.

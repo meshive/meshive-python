@@ -29,8 +29,9 @@ pip install -U meshive
 - **What a pod runs on and runs.** `Pod.gpu_model`, `gpu_count`, `gpu_vram_gb`, `vcpu`, `ram_gib`, `min_cuda`,
   `machine_id`, `image`, `command` and `args`, and `Pod.envs`: the names of its variables and what they refer to, never
   their values. `secret_ref.missing` marks one whose saved secret was deleted, which makes the next start fail.
-- **What a stop, restart, delete or move loses**, in sentences you can show: `pod_stop_notes`, `pod_deletion_notes`,
-  `pod_move_notes`, `saved_folders_note` and `removed_folders_note`. The CLI prints them: `pod-delete` before it asks,
+- **What is wrong with a pod, and what a stop, restart, delete or move loses**, in sentences you can show:
+  `pod_status_notes`, `pod_stop_notes`, `pod_deletion_notes`, `pod_move_notes`, `saved_folders_note` and
+  `removed_folders_note`. The CLI prints them: `pod-delete` before it asks,
   `pod-stop`, `pod-restart` and `task-stop` with the result, `pod-start` with a move.
 - **Whether saved folders are really saved.** `WatchedFolder` has `status`, `pending`, `failed`, `problems` (each with a
   sentence), `last_scan_at`, `outside_storage` and `kept_on_stop`; `WatchedFolders` has `pending_files`,

@@ -1,7 +1,7 @@
-"""What a pod loses, and what keeps being billed, when it is stopped, restarted, deleted or moved.
+"""What is wrong with a pod now, and what it loses or keeps costing when it is stopped, restarted, deleted or moved.
 
-The server does these things without a warning, so the CLI, the MCP server and your own tools say it from here, in the
-same words. Each function takes a `Pod` and returns sentences; [] or "" means there is nothing to say.
+The CLI, the MCP server and your own tools say these things from here, in the same words. Each function takes a `Pod` (or
+its saved folders) and returns sentences; [] or "" means there is nothing to say.
 """
 from __future__ import annotations
 
@@ -11,7 +11,8 @@ from datetime import datetime, timezone
 from .formatting import MISSING, _usd, format_hourly
 from .models import Pod, PodStorage, WatchedFolders
 
-__all__ = ["pod_deletion_notes", "pod_move_notes", "pod_stop_notes", "removed_folders_note", "saved_folders_note"]
+__all__ = ["pod_deletion_notes", "pod_move_notes", "pod_status_notes", "pod_stop_notes", "removed_folders_note",
+           "saved_folders_note"]
 
 _NAMED_PATHS = 3
 
@@ -48,12 +49,64 @@ def _label(storage: PodStorage) -> str:
     return f"'{storage.user_alias or storage.pv_name}'{size}"
 
 
+def _at(moment: datetime | None, word: str = "at") -> str:
+    """' at 2027-01-02 03:04 UTC', or "" when the moment isn't known."""
+    if moment is None:
+        return ""
+    moment = moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+    return f" {word} {moment.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC"
+
+
 def _uploads_stopped(pod: Pod) -> str:
     if pod.uploader is None or pod.uploader.state != "down":
         return ""
-    since = pod.uploader.since
-    at = f" at {since.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC" if isinstance(since, datetime) else ""
-    return f"File uploads on this pod stopped{at}: files saved since then may exist only on its disks."
+    return f"File uploads on this pod stopped{_at(pod.uploader.since)}: files saved since then may exist only on its disks."
+
+
+def _move_status(pod: Pod) -> str:
+    move = pod.disk_move
+    if move is None:
+        return ""
+    if move.active:
+        left = f", about {max(1, round(move.eta_seconds / 60))} min left" if move.eta_seconds else ""
+        return (f"It is moving to another machine with its disks ({move.percent or 0:.0f}% done{left}): it can't be started, "
+                "edited or deleted until that ends.")
+    return move.failure_message or ("The move to another machine didn't finish; its disks are still on the original one."
+                                    if move.state == "failed" else
+                                    "Its disks moved to another machine, but the pod didn't start.")
+
+
+def pod_status_notes(pod: Pod) -> list[str]:
+    """Why the pod can't be reached, started or relied on right now, as far as the server says, and what helps."""
+    notes = [_move_status(pod)]
+    if pod.machine_offline is not None and pod.status == "unreachable":
+        emailed = ", and its owner is emailed then" if pod.machine_offline.email_on_return else ""
+        notes.append(f"Its machine is disconnected{_at(pod.machine_offline.since, 'since')}. Restarting doesn't help: the pod "
+                     f"comes back when the machine does{emailed}.")
+    offline = [s for s in pod.linked_storages if s.offline_since is not None]
+    if offline:
+        names = _and([f"'{s.user_alias or s.pv_name}'" for s in offline])
+        notes.append(f"Its storage {names} is offline{_at(min(s.offline_since for s in offline), 'since')}: files there may not "
+                     "open until the storage's machine reconnects. Restarting doesn't help.")
+    sides = {e.connect_problem.side for e in pod.endpoints if e.connect_problem is not None}
+    if "platform" in sides:
+        notes.append("Connections to it are blocked by a problem on Meshive's side, not in the pod. Restarting doesn't help.")
+    if "app" in sides:
+        notes.append("Requests reach it, but the program in it doesn't answer: check its logs.")
+    if pod.uploader is not None and pod.uploader.notify and (stopped := _uploads_stopped(pod)):
+        notes.append(f"{stopped} Don't delete it or move it to another machine until uploads are back.")
+    if pod.original_node_removed_at is not None:
+        notes.append("The host is removing the machine it ran on. Disks left there are deleted"
+                     f"{_at(pod.original_node_removed_at)}: move the pod or copy its files before then; waiting for the machine "
+                     "loses them.")
+    if pod.stop_reason_code == "system_credit_depleted":
+        notes.append("It was stopped because the workspace's credit ran out. Unless credit is added, the pod and its storage are "
+                     "deleted for good 7 days after that.")
+    gone = [e.key for e in pod.envs or [] if e.secret_ref is not None and e.secret_ref.missing]
+    if gone:
+        notes.append(f"{_and(gone)} {'points' if len(gone) == 1 else 'point'} at a saved secret that was deleted: the next "
+                     "start fails until that variable is changed.")
+    return [note for note in notes if note]
 
 
 def pod_stop_notes(pod: Pod, *, restart: bool = False) -> list[str]:

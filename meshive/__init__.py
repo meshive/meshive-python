@@ -1,7 +1,7 @@
 from ._client import AsyncMeshive, Meshive
 from ._version import __version__
 from .formatting import format_hourly, format_usd
-from .pod_notes import (pod_deletion_notes, pod_move_notes, pod_stop_notes, removed_folders_note,
+from .pod_notes import (pod_deletion_notes, pod_move_notes, pod_status_notes, pod_stop_notes, removed_folders_note,
                         saved_folders_note)
 from .secret_refs import SecretRef, hf_token_ref, is_secret_ref, parse_secret_ref, secret_ref
 from .exceptions import (
@@ -302,6 +302,7 @@ __all__ = [
     "format_hourly",
     "pod_deletion_notes",
     "pod_move_notes",
+    "pod_status_notes",
     "pod_stop_notes",
     "removed_folders_note",
     "saved_folders_note",

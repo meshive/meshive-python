@@ -21,6 +21,7 @@ from .. import _config, _credentials
 from .._version import __version__
 from .._client import Meshive
 from ..exceptions import MeshiveError, MeshiveNotice, NotFoundError
+from ..pod_notes import pod_status_notes
 from ..models import (
     ACTIVITY_OUTCOMES,
     ActivityEvent,
@@ -737,42 +738,6 @@ def _scratch_disk_cell(disk: dict) -> str:
 _NO_LOG = {"empty": "it printed nothing", "unreadable": "its log couldn't be read"}
 
 
-def _print_pod_trouble(pod: Pod, color: bool) -> None:
-    """Why the pod can't be reached, started or relied on right now, when the server says so, and what helps."""
-    lines = []
-    move = pod.disk_move
-    if move is not None and move.active:
-        left = f", about {math.ceil(move.eta_seconds / 60)} min left" if move.eta_seconds else ""
-        lines.append(f"Moving to another machine with its disks ({move.percent or 0:.0f}%{left}). It can't be started, "
-                     "edited or deleted until that ends.")
-    elif move is not None:
-        lines.append(move.failure_message or ("The move didn't finish; the disks are still on the original machine."
-                                              if move.state == "failed" else
-                                              "The disks moved to another machine, but the pod didn't start."))
-    if pod.machine_offline is not None and pod.status == "unreachable":
-        since = f" since {fmt.utc_time(pod.machine_offline.since)}" if pod.machine_offline.since else ""
-        lines.append(f"Its machine is disconnected{since}. Restarting won't help: the pod comes back when the machine does"
-                     + (", and you are emailed then." if pod.machine_offline.email_on_return else "."))
-    offline = [s for s in pod.linked_storages if s.offline_since is not None]
-    if offline:
-        lines.append(f"Storage {', '.join(s.user_alias or s.pv_name for s in offline)} is offline: files there may not open "
-                     "until its machine reconnects. Restarting won't help.")
-    sides = {e.connect_problem.side for e in pod.endpoints if e.connect_problem is not None}
-    if "platform" in sides:
-        lines.append("Connections are blocked by a problem on Meshive's side, not in the pod. Restarting won't help.")
-    if "app" in sides:
-        lines.append("The pod gets requests, but the program in it doesn't answer. Check its logs.")
-    if pod.uploader is not None and pod.uploader.state == "down" and pod.uploader.notify:
-        lines.append(f"File uploads stopped {fmt.relative_time(pod.uploader.since)}. Files saved since then may exist only on "
-                     "its disks: don't delete or move the pod until uploads are back.")
-    if pod.original_node_removed_at is not None:
-        lines.append(f"Its machine is being removed by the host. The disks left there are deleted at "
-                     f"{fmt.utc_time(pod.original_node_removed_at)}: start the pod on another machine or copy its files "
-                     "before then.")
-    for line in lines:
-        print(fmt.paint(fmt.clean(line), "yellow", color))
-
-
 def _pod_hardware(pod: Pod) -> str:
     """'2x RTX 5090 (32 GB), 12 vCPU, 48 GiB RAM, CUDA 12.8 or later'; "" from a server that doesn't say."""
     parts = []
@@ -822,7 +787,8 @@ def _print_pod(pod: Pod, color: bool, show_secrets: bool = False) -> None:
     print(f"workspace: {fmt.clean(pod.workspace_name or pod.namespace_name)}")
     status = _pod_status(pod)
     print(f"status:    {fmt.paint(fmt.clean(fmt.status_cell(status)), fmt.status_color(status), color)}")
-    _print_pod_trouble(pod, color)
+    for note in pod_status_notes(pod):
+        print(fmt.paint(fmt.clean(note), "yellow", color))
     _print_pod_failure(pod, color)
     if hardware := _pod_hardware(pod):
         print(f"hardware:  {fmt.clean(hardware)}")
@@ -837,10 +803,6 @@ def _print_pod(pod: Pod, color: bool, show_secrets: bool = False) -> None:
         print(f"image:     {fmt.clean(pod.image)}")
     if pod.command or pod.args:
         print(fmt.clean(f"command:   {shlex.join([*(pod.command or []), *(pod.args or [])])}"))
-    gone = [e.key for e in pod.envs or [] if e.secret_ref is not None and e.secret_ref.missing]
-    if gone:
-        print(fmt.paint(fmt.clean(f"{', '.join(gone)} points at a saved secret that was deleted: the next start fails until "
-                                  "you change it."), "yellow", color))
     if pod.scratch_disks:
         print(fmt.clean("scratch:   " + "; ".join(_scratch_disk_cell(d) for d in pod.scratch_disks)))
     # The lines below are printed only when they apply (only when meaningful, not a list of booleans).

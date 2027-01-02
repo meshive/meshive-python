@@ -10,11 +10,9 @@ from meshive import (Credit, Pod, PodMetrics, SharedModel, Storage, TaskEstimate
                      pod_move_notes, pod_stop_notes)
 from meshive.models import DiskHealthIssue, PreviousRun, WorkspaceBilling
 
-NOW = datetime.now(timezone.utc)
-
 
 def ago(**kw) -> str:
-    return (NOW - timedelta(**kw)).isoformat()
+    return (datetime.now(timezone.utc) - timedelta(**kw)).isoformat()
 
 
 def pod(**over) -> Pod:
@@ -44,22 +42,24 @@ def test_cpu_pod_and_old_server_values_are_not_made_up():
                                       "machine_offline", "disk_move", "original_node_removed_at")] == [None] * 11
 
 
-@pytest.mark.parametrize("state, problem, started, shown", [
-    ("preparing", {"side": "platform", "since": ago(seconds=10)}, ago(hours=1), False),   # recovers by itself
-    ("preparing", {"side": "platform", "since": ago(minutes=2), "alerted": True}, ago(minutes=3), True),
-    ("preparing", {"side": "app", "since": ago(minutes=3)}, ago(minutes=4), False),       # still loading
-    ("preparing", {"side": "app", "since": ago(minutes=3)}, ago(minutes=9), True),
-    ("interrupted", {"side": "app", "since": ago(minutes=3)}, ago(hours=9), False),       # counts from the break
-    ("interrupted", {"side": "app", "since": ago(minutes=6)}, ago(hours=9), True),
-    ("ready", {"side": "app", "since": ago(hours=1)}, ago(hours=9), False),
+@pytest.mark.parametrize("state, side, seen, started, shown", [           # seen, started: seconds ago
+    ("preparing", "platform", 10, 3600, False),          # recovers by itself
+    ("preparing", "platform", 120, 180, True),
+    ("preparing", "app", 180, 240, False),               # still loading
+    ("preparing", "app", 180, 540, True),
+    ("interrupted", "app", 180, 9 * 3600, False),        # counts from the break
+    ("interrupted", "app", 360, 9 * 3600, True),
+    ("ready", "app", 3600, 9 * 3600, False),
 ])
-def test_connect_problem_waits_as_long_as_the_console(state, problem, started, shown):
-    p = pod(containerRunningAt=started, template={"endpoints": [
-        {"userAlias": "ui", "containerPort": 8188, "isExternal": True, "readinessState": state, "connectProblem": problem}]})
+def test_connect_problem_waits_as_long_as_the_console(state, side, seen, started, shown):
+    # The times are taken when the test runs: taken on import, a slow suite would age them past the limits.
+    p = pod(containerRunningAt=ago(seconds=started), template={"endpoints": [
+        {"userAlias": "ui", "containerPort": 8188, "isExternal": True, "readinessState": state,
+         "connectProblem": {"side": side, "since": ago(seconds=seen), "alerted": True}}]})
     found = p.endpoints[0].connect_problem
     assert (found is not None) is shown
     if shown:
-        assert found.side == problem["side"] and found.alerted is problem.get("alerted", False)
+        assert found.side == side and found.alerted is True
 
 
 def test_offline_machine_storage_and_node_removal():

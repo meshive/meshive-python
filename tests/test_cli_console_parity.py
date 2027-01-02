@@ -14,14 +14,13 @@ from meshive.exceptions import MeshiveAPIError
 from meshive.models import MachineDetail, PreviousRun, ResourceAction
 
 cli = importlib.import_module("meshive.cli.main")      # `meshive.cli.main` is also the name of its function
-NOW = datetime.now(timezone.utc)
 POD = {"podName": "p-0", "namespaceName": "ws", "userAlias": "trainer", "status": "running", "rentalType": "demand",
        "pricePerHour": "0.69", "storageRatePerHour": "0.012", "scratchDisks": [{"path": "/workspace", "sizeGib": 4}],
        "folderDisks": ["/outputs"]}
 
 
 def ago(**kw) -> str:
-    return (NOW - timedelta(**kw)).isoformat()
+    return (datetime.now(timezone.utc) - timedelta(**kw)).isoformat()
 
 
 class Client:
@@ -133,16 +132,18 @@ def test_pod_shows_hardware_disk_price_and_start_command(capsys):
 
 @pytest.mark.parametrize("fields, said", [
     ({"status": "unreachable", "machineOffline": {"since": None, "emailOnReturn": True}},
-     "Its machine is disconnected. Restarting won't help: the pod comes back when the machine does, and you are emailed then."),
-    ({"linkedStorages": [{"pvName": "pv", "userAlias": "data", "offlineSince": ago(hours=1)}]}, "Storage data is offline"),
-    ({"uploader": {"state": "down", "since": ago(hours=1), "notify": True}}, "File uploads stopped 1 hour ago."),
-    ({"originalNodeRemovedAt": "2027-01-03T04:00:00Z"}, "The disks left there are deleted at 2027-01-03 04:00 UTC"),
+     "Its machine is disconnected. Restarting doesn't help: the pod comes back when the machine does, and its owner is emailed then."),
+    ({"linkedStorages": [{"pvName": "pv", "userAlias": "data", "offlineSince": "2027-01-02T01:00:00Z"}]}, "Its storage 'data' is offline since 2027-01-02 01:00 UTC"),
+    ({"uploader": {"state": "down", "since": None, "notify": True}},
+     "Don't delete it or move it to another machine until uploads are back."),
+    ({"originalNodeRemovedAt": "2027-01-03T04:00:00Z"}, "Disks left there are deleted at 2027-01-03 04:00 UTC: move the pod or copy its files before then"),
     ({"status": "stopped", "diskMove": {"state": "copying", "percent": 41.5, "etaSeconds": 290}},
-     "Moving to another machine with its disks (42%, about 5 min left)."),
+     "It is moving to another machine with its disks (42% done, about 5 min left): it can't be started"),
     ({"status": "stopped", "diskMove": {"state": "failed", "failure": {"message": "No room there."}}}, "No room there."),
     ({"containerRunningAt": ago(hours=1), "template": {"endpoints": [
         {"containerPort": 1, "readinessState": "preparing", "connectProblem": {"side": "platform", "since": ago(hours=1)}}]}},
      "blocked by a problem on Meshive's side"),
+    ({"status": "stopped", "stopReasonCode": "system_credit_depleted"}, "deleted for good 7 days after that."),
     ({"lastExit": {"summary": "It ended (exit code 1).", "logState": "empty"}}, "it printed nothing"),
 ])
 def test_pod_says_what_is_wrong(capsys, fields, said):

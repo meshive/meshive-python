@@ -88,13 +88,16 @@ def pod_status_notes(pod: Pod) -> list[str]:
         names = _and([f"'{s.user_alias or s.pv_name}'" for s in offline])
         notes.append(f"Its storage {names} is offline{_at(min(s.offline_since for s in offline), 'since')}: files there may not "
                      "open until the storage's machine reconnects. Restarting doesn't help.")
-    sides = {e.connect_problem.side for e in pod.endpoints if e.connect_problem is not None}
-    if "platform" in sides:
-        notes.append("Connections to it are blocked by a problem on Meshive's side, not in the pod. Restarting doesn't help.")
-    if "app" in sides:
+    problems = [e.connect_problem for e in pod.endpoints if e.connect_problem is not None]
+    platform = [p for p in problems if p.side == "platform"]
+    if platform:
+        notes.append("Connections to it are blocked by a problem on Meshive's side, not in the pod. Restarting doesn't help."
+                     + (" The Meshive team has been alerted." if any(p.alerted for p in platform) else ""))
+    if len(platform) < len(problems):
         notes.append("Requests reach it, but the program in it doesn't answer: check its logs.")
     if pod.uploader is not None and pod.uploader.notify and (stopped := _uploads_stopped(pod)):
-        notes.append(f"{stopped} Don't delete it or move it to another machine until uploads are back.")
+        notes.append(f"{stopped} Meshive is restarting the uploader. Don't delete the pod or move it to another machine until "
+                     "uploads are back.")
     if pod.original_node_removed_at is not None:
         notes.append("The host is removing the machine it ran on. Disks left there are deleted"
                      f"{_at(pod.original_node_removed_at)}: move the pod or copy its files before then; waiting for the machine "

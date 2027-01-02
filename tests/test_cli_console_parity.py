@@ -137,14 +137,18 @@ def test_pod_shows_hardware_disk_price_and_start_command(capsys):
      "Its machine is disconnected. Restarting doesn't help: the pod comes back when the machine does, and its owner is emailed then."),
     ({"linkedStorages": [{"pvName": "pv", "userAlias": "data", "offlineSince": "2027-01-02T01:00:00Z"}]}, "Its storage 'data' is offline since 2027-01-02 01:00 UTC"),
     ({"uploader": {"state": "down", "since": None, "notify": True}},
-     "Don't delete it or move it to another machine until uploads are back."),
+     "Meshive is restarting the uploader. Don't delete the pod or move it to another machine until uploads are back."),
     ({"originalNodeRemovedAt": "2027-01-03T04:00:00Z"}, "Disks left there are deleted at 2027-01-03 04:00 UTC: move the pod or copy its files before then"),
     ({"status": "stopped", "diskMove": {"state": "copying", "percent": 41.5, "etaSeconds": 290}},
      "It is moving to another machine with its disks (42% done, about 5 min left): it can't be started"),
     ({"status": "stopped", "diskMove": {"state": "failed", "failure": {"message": "No room there."}}}, "No room there."),
     ({"containerRunningAt": ago(hours=1), "template": {"endpoints": [
         {"containerPort": 1, "readinessState": "preparing", "connectProblem": {"side": "platform", "since": ago(hours=1)}}]}},
-     "blocked by a problem on Meshive's side"),
+     "blocked by a problem on Meshive's side, not in the pod. Restarting doesn't help.\n"),
+    ({"containerRunningAt": ago(hours=1), "template": {"endpoints": [
+        {"containerPort": 1, "readinessState": "preparing",
+         "connectProblem": {"side": "platform", "since": ago(hours=1), "alerted": True}}]}},
+     "Restarting doesn't help. The Meshive team has been alerted."),
     ({"status": "stopped", "stopReasonCode": "system_credit_depleted"}, "deleted for good 7 days after that."),
     ({"lastExit": {"summary": "It ended (exit code 1).", "logState": "empty"}}, "it printed nothing"),
 ])

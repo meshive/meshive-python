@@ -2351,7 +2351,7 @@ class Meshive(_BaseClient):
         {"path", "include", "include_existing", "enabled"}); watched_template_folders sets the template's own watched
         folders from the start, as the console's create screen does: {"/outputs": {"enabled": False}} turns one off,
         {"/outputs": {"include": ["*.png"]}} changes its patterns and {"/outputs": {"path": "/workspace/results"}} moves
-        an output folder — $MESHIVE_OUTPUT_DIR and its storage follow (get_watched_folders lists them on a running pod).
+        an output folder — $MESHIVE_SYS_OUTPUT_DIR and its storage follow (get_watched_folders lists them on a running pod).
         Templates without an output folder (for example NIM or vLLM) take watched_folders too, as long as the pod has
         storage to hold them.
         Pass the result's transaction_id to wait_for_new_pod to learn right away if the creation fails. The result's
@@ -5700,7 +5700,7 @@ class AsyncMeshive(_BaseClient):
         {"path", "include", "include_existing", "enabled"}); watched_template_folders sets the template's own watched
         folders from the start, as the console's create screen does: {"/outputs": {"enabled": False}} turns one off,
         {"/outputs": {"include": ["*.png"]}} changes its patterns and {"/outputs": {"path": "/workspace/results"}} moves
-        an output folder — $MESHIVE_OUTPUT_DIR and its storage follow (get_watched_folders lists them on a running pod).
+        an output folder — $MESHIVE_SYS_OUTPUT_DIR and its storage follow (get_watched_folders lists them on a running pod).
         Templates without an output folder (for example NIM or vLLM) take watched_folders too, as long as the pod has
         storage to hold them.
         Pass the result's transaction_id to wait_for_new_pod to learn right away if the creation fails. The result's

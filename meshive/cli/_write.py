@@ -2353,7 +2353,9 @@ def _print_task_estimate(est: TaskEstimate, color: bool) -> None:
         full = ("full run", f"{fmt.money(est.runtime_cost)} of compute if it runs all {fmt.minutes(est.max_duration // 60)}")
     else:
         full = ("max cost", f"{fmt.money(est.max_cost) if est.max_cost is not None else '-'} (for {est.max_duration}s)")
-    _kv([("estimate", fmt.paint(price, "green", color)), full,
+    disks = ([("disks", f"{fmt.money_hourly(est.disk_price_per_hour)}/hr on top, more if they grow")]
+             if est.disk_price_per_hour is not None else [])
+    _kv([("estimate", fmt.paint(price, "green", color)), full, *disks,
          ("resources", json.dumps(est.resources))])
     print(fmt.paint(est.note, "dim", color))
 
@@ -2561,8 +2563,9 @@ def cmd_task_submit(client: Meshive, args: argparse.Namespace, output: str, colo
     if estimate.max_cost is not None:
         cost = f"up to {fmt.money(estimate.max_cost)}"
     elif estimate.runtime_cost is not None:
-        cost = (f"about {fmt.money(estimate.runtime_cost)} if it runs the full {fmt.minutes(estimate.max_duration // 60)}, storage "
-                "billed on top")
+        disks = (f"plus {fmt.money_hourly(estimate.disk_price_per_hour)}/hr for its disks"
+                 if estimate.disk_price_per_hour is not None else "storage billed on top")
+        cost = f"about {fmt.money(estimate.runtime_cost)} if it runs the full {fmt.minutes(estimate.max_duration // 60)}, {disks}"
     else:
         cost = "the price depends on the machine it lands on"
     if not _confirm(args, f"Submit task '{args.name}' ({cost})?"):
@@ -3111,7 +3114,7 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
                    help="Turn off one of the template's watched folders from the start (repeatable), as the console's "
                         "create screen does; `meshive pod-watch --on` turns it back on.")
     p.add_argument("--watch-move", action="append", metavar="PATH=NEW_PATH",
-                   help="Move one of the template's output folders to another path (repeatable); $MESHIVE_OUTPUT_DIR "
+                   help="Move one of the template's output folders to another path (repeatable); $MESHIVE_SYS_OUTPUT_DIR "
                         "and its storage follow.")
     p.add_argument("--model-set", default=None, metavar="SLUG",
                    help="Start the pod with this model set (see `meshive model-sets`). Its files are checked and linked "

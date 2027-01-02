@@ -5619,7 +5619,9 @@ class TaskEstimate:
     """POST /v1/sdk/tasks/estimate response. A CPU-preset task gets its cheapest fitting CPU line's price (None if none fits).
 
     `runtime_cost` is the compute cost of a run that lasts the whole `max_duration` (USD; None when the price isn't
-    known up front). Storage and the time spent fetching inputs are billed on top, so it is not a ceiling."""
+    known up front). Storage and the time spent fetching inputs are billed on top, so it is not a ceiling.
+    `disk_price_per_hour` is what the disks the task starts with cost (USD; more once they grow, None when the server
+    doesn't say)."""
 
     price_per_hour: str | None
     max_cost: str | None           # total bill ceiling, None when storage/fetch costs cannot be bounded
@@ -5628,15 +5630,18 @@ class TaskEstimate:
     note: str = ""
     raw: dict = field(default_factory=dict, repr=False)
     runtime_cost: str | None = None
+    disk_price_per_hour: str | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "TaskEstimate":
         price = d.get("pricePerHourUsd")
         cost = d.get("maxCostUsd")
+        disk = d.get("diskPricePerHourUsd")
         runtime = _dict(d.get("resources")).get("estimated_runtime_compute_cost_usd")
         return cls(price_per_hour=None if price is None else str(price), max_cost=None if cost is None else str(cost),
                    max_duration=_as_int(d.get("maxDurationS")), resources=d.get("resources") or {},
-                   note=d.get("note") or "", raw=d, runtime_cost=None if runtime is None else str(runtime))
+                   note=d.get("note") or "", raw=d, runtime_cost=None if runtime is None else str(runtime),
+                   disk_price_per_hour=None if disk is None else str(disk))
 
 
 @dataclass

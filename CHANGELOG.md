@@ -44,8 +44,8 @@ pip install -U meshive
   deleted. `meshive credit` prints the date.
 - `PodMetrics.system_disk_warning`, from 75% full: what happens when the system disk fills up.
 - `PodExit.log_state` and `PreviousRun.log_state`: whether a run printed nothing or its log couldn't be read.
-- `TaskEstimate.runtime_cost`: the compute cost of a run that lasts the whole `max_duration`. `meshive task-submit` asks
-  with it instead of "an unknown amount".
+- `TaskEstimate.runtime_cost`, the compute cost of a run that lasts the whole `max_duration`, and `disk_price_per_hour`,
+  what the disks it starts with cost. `meshive task-submit` asks with them instead of "an unknown amount".
 - `DiskHealthIssue.top_paths`: the largest folders of a machine's full system disk. `meshive machine` lists them and says
   which folders must never be deleted.
 - `meshive pods` and `meshive pod` show what a pod's disks cost per hour, also while it is stopped.

@@ -106,6 +106,8 @@ def test_task_stop_says_what_is_kept(run):
 @pytest.mark.parametrize("estimate, asked", [
     ({"maxDurationS": 7200, "resources": {"estimated_runtime_compute_cost_usd": "1.38"}},
      "(about $1.38 if it runs the full 2h, storage billed on top)?"),
+    ({"maxDurationS": 7200, "resources": {"estimated_runtime_compute_cost_usd": "1.38"}, "diskPricePerHourUsd": "0.00312"},
+     "(about $1.38 if it runs the full 2h, plus $0.003/hr for its disks)?"),
     ({"maxDurationS": 3600, "resources": {}}, "(the price depends on the machine it lands on)?")])
 def test_task_submit_asks_with_what_the_full_run_costs(run, estimate, asked):
     client = Client()

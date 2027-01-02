@@ -147,7 +147,8 @@ def test_small_fields():
     assert credit.depleted_at < credit.deletion_scheduled_at
     assert Credit.from_dict({}).deletion_scheduled_at is None
     assert TaskEstimate.from_dict({"resources": {"estimated_runtime_compute_cost_usd": "1.38"}}).runtime_cost == "1.38"
-    assert TaskEstimate.from_dict({}).runtime_cost is None
+    assert TaskEstimate.from_dict({}).runtime_cost is None and TaskEstimate.from_dict({}).disk_price_per_hour is None
+    assert TaskEstimate.from_dict({"diskPricePerHourUsd": "0.00312"}).disk_price_per_hour == "0.00312"
     assert SharedModel.from_dict({"apiModelId": "shared/org/m"}).model == "shared/org/m"
     assert SharedModel.from_dict({"apiModelId": "org/m"}).model == "shared/org/m"
     assert (Storage.from_dict({"isMoving": True}).is_moving, Storage.from_dict({}).is_moving) == (True, None)

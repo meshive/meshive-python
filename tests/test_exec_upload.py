@@ -320,9 +320,26 @@ def test_folder_upload_keeps_relative_paths_and_skips_links(tmp_path):
     except (OSError, NotImplementedError):
         pass                                             # Windows without the privilege: nothing to skip
     (folder / "shots" / ".gitkeep").write_bytes(b"")
-    plan, kind, name, empty = _client._upload_plan(folder)
-    assert kind == "collection" and name == "bundle" and empty == 1
+    plan, kind, name, empty, env = _client._upload_plan(folder)
+    assert kind == "collection" and name == "bundle" and (empty, env) == (1, 0)
     assert [rel for rel, _, _ in plan] == ["render_seq.py", "shots/s4.blend"]
+
+
+def test_folder_upload_leaves_out_env_files_and_names_tool_folders(tmp_path):
+    for rel in (".env", "conf/.env.local", ".ENV", ".env.example", ".envrc", "a.env", ".git/HEAD", "sub/.venv/x.py",
+                "myenv/pyvenv.cfg", "myenv/lib/y.py"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("x")
+    plan, *_, env = _client._upload_plan(tmp_path)
+    names = [rel for rel, _, _ in plan]
+    assert ".env.example" in names and ".envrc" in names and "a.env" in names
+    assert not {".env", "conf/.env.local", ".ENV"} & set(names) and env in (2, 3)        # .env and .ENV can be one file
+    assert _client._tool_folders(plan) == [".git", "myenv", "sub/.venv"]
+    (tmp_path / "only").mkdir()
+    (tmp_path / "only" / ".env").write_text("x")
+    with pytest.raises(ValueError, match=".env files are left out"):
+        _client._upload_plan(tmp_path / "only")
+    assert _client._upload_plan(tmp_path / "only" / ".env")[0][0][0] == ".env"            # named by the user
 
 
 def test_upload_plan_refuses_missing_and_empty(tmp_path):

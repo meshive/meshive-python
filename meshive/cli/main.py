@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import shlex
 import ssl
 import sys
 import warnings
@@ -589,6 +590,17 @@ def _pod_price(pod: Pod) -> str:
     return fmt.money_hourly(pod.price_per_hour) if billed else "-"
 
 
+def _pod_disk_price(pod: Pod) -> str:
+    """What the pod's disks cost per hour, billed while it is stopped too; '-' when nothing is charged."""
+    rate = _as_optional_float(pod.storage_rate_per_hour)
+    return fmt.money_hourly(pod.storage_rate_per_hour) if rate else "-"
+
+
+def _pod_status(pod: Pod) -> str:
+    """A pod that is moving to another machine with its disks is "stopped" to the server, and can't be started."""
+    return "moving" if pod.disk_move is not None and pod.disk_move.active else pod.status
+
+
 def _print_whoami(me: WhoAmI, color: bool) -> None:
     # Server-provided strings go through fmt.clean to strip control characters (defense against terminal escape injection).
     print(f"email:    {fmt.clean(me.email)}")
@@ -667,6 +679,11 @@ def _print_pods(pods: list[Pod], color: bool, show_workspace: bool = False) -> N
     if auto_stop:
         headers.append("AUTO-STOP")
         aligns.append("l")
+    # What the disks cost per hour, also while a pod is stopped ("-" under PRICE/HR). Last, so the others keep their place.
+    disks = any(_pod_disk_price(pod) != "-" for pod in pods)
+    if disks:
+        headers.append("DISKS/HR")
+        aligns.append("r")
 
     rows = []
     colors = []
@@ -676,11 +693,14 @@ def _print_pods(pods: list[Pod], color: bool, show_workspace: bool = False) -> N
         if show_workspace:
             row.append(pod.workspace_name or pod.namespace_name)
             color_row.append(None)
-        row += [fmt.status_cell(pod.status), pod.rental_type,
+        row += [fmt.status_cell(_pod_status(pod)), pod.rental_type,
                 _pod_price(pod), fmt.relative_time(pod.created_at)]
-        color_row += [fmt.status_color(pod.status), None, None, "dim"]
+        color_row += [fmt.status_color(_pod_status(pod)), None, None, "dim"]
         if auto_stop:
             row.append(fmt.auto_stop_cell(pod.auto_stop))
+            color_row.append(None)
+        if disks:
+            row.append(_pod_disk_price(pod))
             color_row.append(None)
         rows.append(row)
         colors.append(color_row)
@@ -714,6 +734,60 @@ def _scratch_disk_cell(disk: dict) -> str:
     return ", ".join(parts + [f"{fmt.money_hourly(disk.get('price_per_hour'))}/hr"])
 
 
+_NO_LOG = {"empty": "it printed nothing", "unreadable": "its log couldn't be read"}
+
+
+def _print_pod_trouble(pod: Pod, color: bool) -> None:
+    """Why the pod can't be reached, started or relied on right now, when the server says so, and what helps."""
+    lines = []
+    move = pod.disk_move
+    if move is not None and move.active:
+        left = f", about {math.ceil(move.eta_seconds / 60)} min left" if move.eta_seconds else ""
+        lines.append(f"Moving to another machine with its disks ({move.percent or 0:.0f}%{left}). It can't be started, "
+                     "edited or deleted until that ends.")
+    elif move is not None:
+        lines.append(move.failure_message or ("The move didn't finish; the disks are still on the original machine."
+                                              if move.state == "failed" else
+                                              "The disks moved to another machine, but the pod didn't start."))
+    if pod.machine_offline is not None and pod.status == "unreachable":
+        since = f" since {fmt.utc_time(pod.machine_offline.since)}" if pod.machine_offline.since else ""
+        lines.append(f"Its machine is disconnected{since}. Restarting won't help: the pod comes back when the machine does"
+                     + (", and you are emailed then." if pod.machine_offline.email_on_return else "."))
+    offline = [s for s in pod.linked_storages if s.offline_since is not None]
+    if offline:
+        lines.append(f"Storage {', '.join(s.user_alias or s.pv_name for s in offline)} is offline: files there may not open "
+                     "until its machine reconnects. Restarting won't help.")
+    sides = {e.connect_problem.side for e in pod.endpoints if e.connect_problem is not None}
+    if "platform" in sides:
+        lines.append("Connections are blocked by a problem on Meshive's side, not in the pod. Restarting won't help.")
+    if "app" in sides:
+        lines.append("The pod gets requests, but the program in it doesn't answer. Check its logs.")
+    if pod.uploader is not None and pod.uploader.state == "down" and pod.uploader.notify:
+        lines.append(f"File uploads stopped {fmt.relative_time(pod.uploader.since)}. Files saved since then may exist only on "
+                     "its disks: don't delete or move the pod until uploads are back.")
+    if pod.original_node_removed_at is not None:
+        lines.append(f"Its machine is being removed by the host. The disks left there are deleted at "
+                     f"{fmt.utc_time(pod.original_node_removed_at)}: start the pod on another machine or copy its files "
+                     "before then.")
+    for line in lines:
+        print(fmt.paint(fmt.clean(line), "yellow", color))
+
+
+def _pod_hardware(pod: Pod) -> str:
+    """'2x RTX 5090 (32 GB), 12 vCPU, 48 GiB RAM, CUDA 12.8 or later'; "" from a server that doesn't say."""
+    parts = []
+    if pod.gpu_model:
+        vram = f" ({pod.gpu_vram_gb} GB)" if pod.gpu_vram_gb else ""
+        parts.append(f"{pod.gpu_count or 1}x {pod.gpu_model}{vram}")
+    if pod.vcpu:
+        parts.append(f"{pod.vcpu:g} vCPU")
+    if pod.ram_gib:
+        parts.append(f"{pod.ram_gib:g} GiB RAM")
+    if pod.min_cuda:
+        parts.append(f"CUDA {pod.min_cuda} or later")
+    return ", ".join(parts)
+
+
 def _print_pod_failure(pod: Pod, color: bool) -> None:
     """One line under the status while the pod's failure matters (the server decides when), then the line the
     program printed, indented. A failed creation wins over the last exit."""
@@ -724,6 +798,8 @@ def _print_pod_failure(pod: Pod, color: bool) -> None:
         parts = [f"Restarted {pod.restart_count} time{'s' if pod.restart_count != 1 else ''}"] \
             if pod.restart_count else []
         parts += [e.summary or _exit_reason(e), fmt.relative_time(e.at)]
+        if not e.message and e.log_state in _NO_LOG:
+            parts.append(_NO_LOG[e.log_state])
         headline, output = " · ".join(parts), e.message
     else:
         return
@@ -744,13 +820,27 @@ def _print_pod(pod: Pod, color: bool, show_secrets: bool = False) -> None:
     print(f"name:      {fmt.clean(pod.user_alias or '-')}")  # user label
     print(f"id:        {fmt.clean(pod.pod_name)}")           # lookup key
     print(f"workspace: {fmt.clean(pod.workspace_name or pod.namespace_name)}")
-    print(f"status:    {fmt.paint(fmt.clean(fmt.status_cell(pod.status)), fmt.status_color(pod.status), color)}")
+    status = _pod_status(pod)
+    print(f"status:    {fmt.paint(fmt.clean(fmt.status_cell(status)), fmt.status_color(status), color)}")
+    _print_pod_trouble(pod, color)
     _print_pod_failure(pod, color)
+    if hardware := _pod_hardware(pod):
+        print(f"hardware:  {fmt.clean(hardware)}")
     print(f"rental:    {fmt.clean(pod.rental_type)}")
     print(f"price/hr:  {_pod_price(pod)}")
+    if _pod_disk_price(pod) != "-":
+        print(f"disks/hr:  {_pod_disk_price(pod)} (also while stopped)")
     print(f"created:   {created}")
     if pod.template_name:
         print(f"template:  {fmt.clean(pod.template_name)}")
+    if pod.image:
+        print(f"image:     {fmt.clean(pod.image)}")
+    if pod.command or pod.args:
+        print(fmt.clean(f"command:   {shlex.join([*(pod.command or []), *(pod.args or [])])}"))
+    gone = [e.key for e in pod.envs or [] if e.secret_ref is not None and e.secret_ref.missing]
+    if gone:
+        print(fmt.paint(fmt.clean(f"{', '.join(gone)} points at a saved secret that was deleted: the next start fails until "
+                                  "you change it."), "yellow", color))
     if pod.scratch_disks:
         print(fmt.clean("scratch:   " + "; ".join(_scratch_disk_cell(d) for d in pod.scratch_disks)))
     # The lines below are printed only when they apply (only when meaningful, not a list of booleans).
@@ -845,6 +935,8 @@ def _print_pod_metrics(m: PodMetrics, color: bool) -> None:
     print(f"ram:       {fmt.gib(m.ram_size)}, {fmt.usage(m.ram_usage_rate)} used")
     _print_gpu_usages(m.gpus, color)
     print(f"ephemeral: {fmt.gib(m.ephemeral_storage_usage)} used of {fmt.gib(m.ephemeral_storage_request)}")
+    if m.system_disk_warning:
+        print(fmt.paint(m.system_disk_warning, "yellow", color))
 
 
 def _print_machine_metrics(m: MachineMetrics, color: bool) -> None:
@@ -906,9 +998,25 @@ def _print_storage(s: Storage, color: bool) -> None:
     print(f"pods:      {fmt.clean(', '.join(pod_labels)) if pod_labels else '-'}")
     print(f"encrypted: {fmt.yes_no(s.encrypted)}")
     print(f"created:   {created}")
+    if s.is_moving:
+        print(fmt.paint("Moving to another machine with its pod: it can't be opened, edited or deleted until that ends.",
+                        "yellow", color))
     if s.is_maintenance:
         # The volume isn't billed during the window; price/hr above stays the list price (server value).
         print(fmt.paint("⚠ host maintenance: not billed while the window is open", "yellow", color))
+
+
+_KEEP_SYSTEM_FOLDERS = ("Never delete anything under /var/lib/containerd or /var/lib/kubelet, however large: customers' pods "
+                        "and volumes live there.")
+
+
+def _full_disk_lines(machine: MachineDetail) -> list[str]:
+    """What fills a system disk that is almost full, largest first, and what must not be deleted to free it."""
+    full = [i for i in (machine.disk_health.issues if machine.disk_health else []) if i.kind == "full" and i.active]
+    if not full and not any(w.get("kind") == "full" for w in machine.disk_warnings):
+        return []
+    largest = [f"{t['path']} {fmt.bytes_human(t['bytes'])}" for i in full for t in (i.top_paths or [])[:5]]
+    return ([f"Largest folders: {', '.join(largest)}"] if largest else []) + [_KEEP_SYSTEM_FOLDERS]
 
 
 def _gpu_cell(machine: Machine) -> str:
@@ -1062,6 +1170,8 @@ def _print_machine_diagnostics(machine: MachineDetail, color: bool) -> None:
     print()
     print(fmt.paint("Diagnostics", "dim", color))
     write_cli._kv(pairs)
+    for line in _full_disk_lines(machine):
+        print(fmt.paint(fmt.clean(line), "yellow", color))
     for error in errors:
         print(fmt.clean(f"  {error.get('step', '-')}: {error.get('message', '')}"))
     if str(stage_state or "").upper() == "FAILED":
@@ -1771,6 +1881,10 @@ def _print_credit(c: Credit, color: bool) -> None:
         recharge = "off"
     print(f"auto-recharge:   {recharge}")
     print(f"payment method:  {'on file' if c.has_default_payment_method else 'none'}")
+    if c.deletion_scheduled_at is not None:
+        ran_out = f" (the credit ran out {fmt.relative_time(c.depleted_at)})" if c.depleted_at else ""
+        print(fmt.paint(f"Pods and storage volumes in the workspaces you pay for are deleted for good at "
+                        f"{fmt.utc_time(c.deletion_scheduled_at)}{ran_out}. Add credit before then to keep them.", "red", color))
 
 
 def _print_credit_history(entries: list[CreditHistoryEntry], color: bool) -> None:

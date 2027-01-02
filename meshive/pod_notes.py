@@ -1,0 +1,175 @@
+"""What a pod loses, and what keeps being billed, when it is stopped, restarted, deleted or moved.
+
+The server does these things without a warning, so the CLI, the MCP server and your own tools say it from here, in the
+same words. Each function takes a `Pod` and returns sentences; [] or "" means there is nothing to say.
+"""
+from __future__ import annotations
+
+from collections.abc import Iterable
+from datetime import datetime, timezone
+
+from .formatting import MISSING, _usd, format_hourly
+from .models import Pod, PodStorage, WatchedFolders
+
+__all__ = ["pod_deletion_notes", "pod_move_notes", "pod_stop_notes", "removed_folders_note", "saved_folders_note"]
+
+_NAMED_PATHS = 3
+
+
+def _and(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+def _paths(paths: Iterable[str]) -> str:
+    """Up to three paths by name, output folders first because results are what people miss, and how many more."""
+    found = sorted(dict.fromkeys(p for p in paths if p), key=lambda p: not p.rstrip("/").endswith(("/output", "/outputs")))
+    more = len(found) - _NAMED_PATHS
+    return _and(found if more <= 0 else [*found[:_NAMED_PATHS], f"{more} other folder{'s' if more > 1 else ''}"])
+
+
+def _disk_paths(pod: Pod) -> list[str]:
+    """The paths of the disks Meshive made for the pod."""
+    return [*(d["path"] for d in pod.scratch_disks or []), *(pod.folder_disks or [])]
+
+
+def _unlisted_disk(pod: Pod) -> bool:
+    """An older server: it says the pod has a scratch disk, but not where."""
+    return pod.scratch_disks is None and bool(pod.has_unpreserved_workspace)
+
+
+def _local(pod: Pod, leave_out: Iterable[str] = ()) -> list[PodStorage]:
+    skip = set(leave_out)
+    return [s for s in pod.linked_storages if s.storage_type == "hostPath" and s.pv_name not in skip]
+
+
+def _label(storage: PodStorage) -> str:
+    """'name' (10 GiB); capacity is MiB."""
+    size = f" ({storage.capacity / 1024:g} GiB)" if storage.capacity else ""
+    return f"'{storage.user_alias or storage.pv_name}'{size}"
+
+
+def _uploads_stopped(pod: Pod) -> str:
+    if pod.uploader is None or pod.uploader.state != "down":
+        return ""
+    since = pod.uploader.since
+    at = f" at {since.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC" if isinstance(since, datetime) else ""
+    return f"File uploads on this pod stopped{at}: files saved since then may exist only on its disks."
+
+
+def pod_stop_notes(pod: Pod, *, restart: bool = False) -> list[str]:
+    """What stopping (or, with restart=True, restarting) this pod erases, what its disks cost meanwhile, and what it
+    can lose if its machine fills up before it is started again."""
+    disks = _disk_paths(pod)
+    kept = [*(s.mount_path for s in pod.linked_storages), *disks]
+    verb = "Restarting" if restart else "Stopping"
+    if _unlisted_disk(pod):
+        where = "outside its scratch disk and attached storage"
+    else:
+        where = f"outside {_paths(kept)}" if kept else "on its system disk, and it has no other"
+    notes = [f"{verb} erases the files {where}: installed packages, /root and so on."]
+    if restart:
+        return notes
+    try:
+        rate = float(pod.storage_rate_per_hour)
+    except (TypeError, ValueError):
+        rate = 0.0
+    if rate > 0:
+        notes.append(f"While it is stopped, its disks cost {format_hourly(pod.storage_rate_per_hour)}/hour.")
+    if disks or _unlisted_disk(pod):
+        files = f"the files at {_paths(disks)}" if disks else "the files on its scratch disk"
+        notes.append("If its machine has no room when you start it again, it has to start on another one, which deletes "
+                     f"{files}.")
+    return notes
+
+
+def pod_deletion_notes(pod: Pod, watched: WatchedFolders | None = None, *,
+                       delete_local_storages: Iterable[str] = ()) -> list[str]:
+    """What deleting this pod loses and what stays billed afterwards. Pass the running pod's get_watched_folders result
+    as `watched` to include the files that aren't uploaded yet, and the local storages (pv_names) you delete with it."""
+    disks = _disk_paths(pod)
+    including = f", the ones at {_paths(disks)} included" if disks else ""
+    notes = [f"This erases every file that isn't on attached storage{including}."]
+    if stopped := _uploads_stopped(pod):
+        notes.append(stopped)
+    elif watched is not None and watched.pending_files and pod.status == "running":
+        count = watched.pending_files
+        notes.append(f"{count} file{'s' if count > 1 else ''} in its saved folders "
+                     f"{'are' if count > 1 else 'is'} not uploaded to Assets yet.")
+    if disks or _unlisted_disk(pod):
+        notes.append(f"{'Leaving it stopped' if pod.status == 'stopped' else 'Stopping it instead'} keeps its disks, "
+                     "billed by size.")
+    kept = _local(pod, delete_local_storages)
+    if len(kept) == 1:
+        notes.append(f"Its local volume {_label(kept[0])} is kept and stays billed until it is deleted.")
+    elif kept:
+        notes.append(f"Its local volumes {_and([_label(s) for s in kept])} are kept and stay billed until they are deleted.")
+    chosen = [s for s in kept if s.delete_with_pod]
+    if chosen:
+        notes.append(f"{_and([_label(s) for s in chosen])} {'was' if len(chosen) == 1 else 'were'} set to be deleted with "
+                     "the pod when created, which happens only if you ask for it now.")
+    return notes
+
+
+def pod_move_notes(pod: Pod) -> list[str]:
+    """What to know, besides the deleted disks, before this pod starts on another machine without them: files that exist
+    only there, local storage left behind, and the way to take the disks along."""
+    notes = []
+    if stopped := _uploads_stopped(pod):
+        notes.append(stopped)
+    local = _local(pod)
+    if len(local) == 1:
+        notes.append(f"Its local volume {_label(local[0])} stays on the old machine: the pod can't use it from another one, "
+                     "and it stays billed until it is deleted.")
+    elif local:
+        notes.append(f"Its local volumes {_and([_label(s) for s in local])} stay on the old machine: the pod can't use them "
+                     "from another one, and they stay billed until they are deleted.")
+    if pod.status == "stopped" and pod.rental_type == "demand" and (_disk_paths(pod) or _unlisted_disk(pod) or local):
+        notes.append("To take its disks along instead, start it in the console and choose Move everything, offered when "
+                     "the pod can be moved.")
+    return notes
+
+
+def _per_gib(value: object) -> str:
+    """A storage price per GiB per month: '$0.015', 2 to 4 decimals like the console."""
+    text = _usd(value, 4)
+    return text if text == MISSING else text[:-2] + text[-2:].rstrip("0")
+
+
+def saved_folders_note(watched: WatchedFolders, paths: Iterable[str]) -> str:
+    """Before set_watched_folders saves new folders at `paths`: the billed disk the pod gets when one is outside its
+    storage, or that such a folder is emptied by a stop because its machine can't make one. "" when the pod has a disk
+    that keeps such folders. The server doesn't say beforehand whether a new folder is outside, hence the "if"."""
+    outside = watched.raw.get("outsideFolders")
+    outside = outside if isinstance(outside, dict) else {}
+    on_storage = {folder.path for folder in watched.folders or [] if folder.outside_storage is False}
+    new = [path for path in paths if path not in on_storage]
+    if not new or not outside.get("allowed") or outside.get("keptOnStop") is not False:
+        return ""
+    lead, disk = f"If {' or '.join(new)} is outside the pod's storage,", outside.get("folderDisk")
+    if not isinstance(disk, dict):
+        return f"{lead} a stop empties the folder: only the files already saved to Assets remain."
+    if disk.get("exists") is not False:
+        return ""
+    return (f"{lead} the pod also gets a new scratch disk, which keeps the folder's files when the pod stops. The disk "
+            f"starts at {disk['sizeGib']:g} GiB, grows with the files and costs {_per_gib(disk['pricePerGibMonth'])} per "
+            "GiB per month, also while the pod is stopped.")
+
+
+def removed_folders_note(watched: WatchedFolders, removed: Iterable[str]) -> str:
+    """What dropping `removed` from the saved folders does to the ones outside the pod's storage whose files a disk
+    keeps. "" when there is none."""
+    outside = watched.raw.get("outsideFolders")
+    outside = outside if isinstance(outside, dict) else {}
+    gone = set(removed)
+    paths = [folder.path for folder in watched.folders or [] if folder.outside_storage and folder.path in gone]
+    disk = outside.get("folderDisk")
+    if not paths or not (outside.get("keptOnStop") or isinstance(disk, dict) and disk.get("exists")):
+        return ""
+    it = "it" if len(paths) == 1 else "them"
+    note = (f"Without {_and(paths)} in the list, {'that folder opens' if len(paths) == 1 else 'those folders open'} empty from "
+            f"the pod's next start: files already copied to its scratch disk stay there, out of sight, until you add {it} again, "
+            f"and the disk stays billed while it holds them. To only stop uploads, turn {it} off instead.")
+    if outside.get("canErase"):
+        note += (" Only the console can delete them: add the folder again under Folders to save on the pod's Data flow tab "
+                 "and save, then remove it there and choose Remove and delete files.")
+    return note

@@ -1,6 +1,8 @@
 from ._client import AsyncMeshive, Meshive
 from ._version import __version__
 from .formatting import format_hourly, format_usd
+from .pod_notes import (pod_deletion_notes, pod_move_notes, pod_stop_notes, removed_folders_note,
+                        saved_folders_note)
 from .secret_refs import SecretRef, hf_token_ref, is_secret_ref, parse_secret_ref, secret_ref
 from .exceptions import (
     AuthenticationError,
@@ -163,7 +165,12 @@ from .models import (
     ModelSetLicense,
     ModelSetList,
     ModelSetWorkflow,
+    ConnectProblem,
+    DiskMove,
+    DiskMoveCharge,
+    MachineOffline,
     Pod,
+    PodEnv,
     PodExit,
     PodCreated,
     PreviousRun,
@@ -173,6 +180,7 @@ from .models import (
     PodStorage,
     PodUpdated,
     PodUpdateEstimate,
+    PodUploader,
     ResourceAction,
     ResourceCondition,
     Serving,
@@ -292,6 +300,11 @@ __all__ = [
     "version",
     # Display helpers (same amounts as the console)
     "format_hourly",
+    "pod_deletion_notes",
+    "pod_move_notes",
+    "pod_stop_notes",
+    "removed_folders_note",
+    "saved_folders_note",
     "format_usd",
     # References to saved values for an env value ("{{secret:NAME}}", "{{hf_token:ID}}")
     "SecretRef",
@@ -313,6 +326,12 @@ __all__ = [
     "Failure",
     "PodEndpoint",
     "PodStorage",
+    "ConnectProblem",
+    "DiskMove",
+    "DiskMoveCharge",
+    "MachineOffline",
+    "PodEnv",
+    "PodUploader",
     "ConnectCredential",
     "Machine",
     "WorkspaceDetail",

@@ -595,8 +595,9 @@ def test_asset_import_picks_the_source():
 
     assert _write.asset_import_body("Qwen/Qwen3-0.6B", paths="*.safetensors", hf_token_id=2) == {
         "source": "huggingface", "hfRepo": "Qwen/Qwen3-0.6B", "hfTokenId": 2, "pathFilters": ["*.safetensors"]}
-    assert _write.asset_import_body("https://huggingface.co/Qwen/Qwen3-0.6B/tree/main", revision="v1")["hfRepo"] == \
-        "Qwen/Qwen3-0.6B"
+    # The server reads the branch and the file out of the address; a cut one would link the whole repo.
+    for url in ("https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/model.safetensors", "https://hf.co/Qwen/Qwen3-0.6B/tree/v2/sub"):
+        assert _write.asset_import_body(url, revision="v1") == {"source": "huggingface", "hfRepo": url, "hfRevision": "v1"}
     assert _write.asset_import_body("https://civitai.com/models/4384", asset_type="Checkpoint") == {
         "source": "civitai", "sourceUrl": "https://civitai.com/models/4384", "assetType": "checkpoint"}
     assert _write.asset_import_body("https://example.com/w/a.bin")["source"] == "url"

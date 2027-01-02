@@ -869,11 +869,11 @@ def asset_import_body(target: str, *, name: str | None = None, asset_type: str |
     body: dict[str, Any] = {}
     if parsed.scheme in ("http", "https"):
         host = (parsed.hostname or "").lower()
-        if host in ("huggingface.co", "www.huggingface.co"):
-            parts = [p for p in parsed.path.split("/") if p]
-            if len(parts) < 2:
+        if host in ("huggingface.co", "www.huggingface.co", "hf.co"):
+            if len([p for p in parsed.path.split("/") if p]) < 2:
                 raise ValueError(f"not a Hugging Face repo URL: {target!r}")
-            body.update(source="huggingface", hfRepo="/".join(parts[:2]))
+            # The server reads the branch, folder or file out of the address; cutting it here would link the whole repo.
+            body.update(source="huggingface", hfRepo=target)
         elif host.endswith("civitai.com"):
             body.update(source="civitai", sourceUrl=target)
         else:

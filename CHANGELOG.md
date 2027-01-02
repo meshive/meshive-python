@@ -23,6 +23,49 @@ pip install -U meshive
   - `meshive task-submit --repo URL --entry PATH`, with `--repo-requirements PATH` for a requirements file in the repo.
   - `TaskProject.repo`, `ref` and `commit` say what ran (None when the code is an asset). Pass `repo` back to run the
     same commit again. `asset_id` is "" for such a task. `meshive task` shows the link and the file.
+- **Why a pod can't be reached.** `Pod.machine_offline`, `PodStorage.offline_since` and `PodEndpoint.connect_problem` say
+  whether the machine, a network storage, Meshive or the app in the pod is the cause, and since when. Restarting helps
+  with none of the first three. `meshive pod` prints it under the status.
+- **What a pod runs on and runs.** `Pod.gpu_model`, `gpu_count`, `gpu_vram_gb`, `vcpu`, `ram_gib`, `min_cuda`,
+  `machine_id`, `image`, `command` and `args`, and `Pod.envs`: the names of its variables and what they refer to, never
+  their values. `secret_ref.missing` marks one whose saved secret was deleted, which makes the next start fail.
+- **What a stop, restart, delete or move loses**, in sentences you can show: `pod_stop_notes`, `pod_deletion_notes`,
+  `pod_move_notes`, `saved_folders_note` and `removed_folders_note`. The CLI prints them: `pod-delete` before it asks,
+  `pod-stop`, `pod-restart` and `task-stop` with the result, `pod-start` with a move.
+- **Whether saved folders are really saved.** `WatchedFolder` has `status`, `pending`, `failed`, `problems` (each with a
+  sentence), `last_scan_at`, `outside_storage` and `kept_on_stop`; `WatchedFolders` has `pending_files`,
+  `cleared_on_stop` (folders a stop would empty), `paused`, `last_error` and `reported_at`. `Pod.uploader` says when
+  uploads broke. `meshive pod-watch` shows them.
+- **Moving a pod with its disks.** `Pod.disk_move`, `Storage.is_moving` and `WorkspaceBilling.disk_moves` report a move
+  started in the console. `meshive pods` shows such a pod as `moving`.
+- `Pod.original_node_removed_at`: when a stopped pod's machine, and the disks on it, go away for good.
+- `Credit.depleted_at` and `deletion_scheduled_at`: when the credit ran out, and when the pods and volumes it paid for are
+  deleted. `meshive credit` prints the date.
+- `PodMetrics.system_disk_warning`, from 75% full: what happens when the system disk fills up.
+- `PodExit.log_state` and `PreviousRun.log_state`: whether a run printed nothing or its log couldn't be read.
+- `TaskEstimate.runtime_cost`: the compute cost of a run that lasts the whole `max_duration`. `meshive task-submit` asks
+  with it instead of "an unknown amount".
+- `DiskHealthIssue.top_paths`: the largest folders of a machine's full system disk. `meshive machine` lists them and says
+  which folders must never be deleted.
+- `meshive pods` and `meshive pod` show what a pod's disks cost per hour, also while it is stopped.
+
+### Changed
+
+- **Uploading a folder leaves out its `.env` files** (`upload_asset`, `add_asset_files`, `meshive asset-upload`): assets
+  aren't encrypted and every member can read them. `.env.example` and a file you name yourself are still uploaded.
+  `skipped_env_files` counts them, and `UploadedAsset.tool_folders` lists the git history and virtual environments that
+  went along.
+
+### Fixed
+
+- **Importing a Hugging Face link to a file, folder or branch links only that.** The SDK cut the address to `owner/name`, so
+  one file became the whole repo. `hf.co` links work too.
+- **`SharedModel.model` no longer repeats `shared/`**, which made the name answer 404.
+- `WatchedFolders.restart_hint` is False for a pod that saves folders outside its storage: a restart would empty them, and
+  the uploader is replaced without one.
+- Docs: files of a model set or a linked asset are downloaded when the pod starts, at the pod's full rate, not "before
+  the pod is created". Leaving a folder out of the saved folders can empty it. A new token alone doesn't make assets of a
+  deleted one downloadable again. Collections in use refuse new files. A serving's price cap covers GPU time only.
 
 ## v1.19.0
 

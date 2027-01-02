@@ -643,8 +643,9 @@ HAS_FOLDER_DISK = {**NEW_FOLDER_DISK, "keptOnStop": True,
 NEW_DISK_NOTE = ("If /data/results is outside the pod's storage, the pod also gets a new scratch disk, which keeps the "
                  "folder's files when the pod stops. The disk starts at 2 GiB, grows with the files and costs $0.075 per "
                  "GiB per month, also while the pod is stopped.\n")
-FILES_STAY_NOTE = ("Removing /data/results only stopped uploads: files already copied to the pod's scratch disk stay "
-                   "there, and the disk stays billed while it holds them.")
+FILES_STAY_NOTE = ("Without /data/results in the list, that folder opens empty from the pod's next start: files already copied "
+                   "to its scratch disk stay there, out of sight, until you add it again, and the disk stays billed while it "
+                   "holds them. To only stop uploads, turn it off instead.")
 DELETE_IN_CONSOLE = (" Only the console can delete them: add the folder again under Folders to save on the pod's Data "
                      "flow tab and save, then remove it there and choose Remove and delete files.")
 
@@ -666,9 +667,16 @@ def test_pod_watch_add_says_what_a_new_disk_costs(capsys, monkeypatch, non_tty):
     assert capsys.readouterr().err == NEW_DISK_NOTE
 
 
+def test_pod_watch_add_says_when_a_stop_would_empty_the_folder(capsys, monkeypatch):
+    _saved_folders(monkeypatch, {**NEW_FOLDER_DISK, "folderDisk": None})               # the machine can't make a disk
+    assert cli.main(["pod-watch", "ws", "p-0", "--add", "/data/results", "--yes"]) == 0
+    assert capsys.readouterr().err == ("If /data/results is outside the pod's storage, a stop empties the folder: only the files "
+                                       "already saved to Assets remain.\n")
+
+
 @pytest.mark.parametrize("outside", [
-    None, {**NEW_FOLDER_DISK, "folderDisk": None}, {**NEW_FOLDER_DISK, "keptOnStop": True}, HAS_FOLDER_DISK,
-], ids=["an older server", "no disk can be made", "another disk keeps it", "it has the disk"])
+    None, {**NEW_FOLDER_DISK, "keptOnStop": True}, HAS_FOLDER_DISK,
+], ids=["an older server", "another disk keeps it", "it has the disk"])
 def test_pod_watch_add_says_nothing_about_a_disk_it_does_not_make(capsys, monkeypatch, outside):
     _saved_folders(monkeypatch, outside)
     assert cli.main(["pod-watch", "ws", "p-0", "--add", "/data/results", "--yes"]) == 0
@@ -1262,15 +1270,15 @@ def test_pod_update_consent_refusals_say_what_to_rerun_with(capsys, edit_client,
 
 
 @pytest.mark.parametrize("pod, said, not_said", [
-    ({"scratchDisks": [], "hasUnpreservedWorkspace": False}, [], ["scratch disk", "hostPath"]),
+    ({"scratchDisks": [], "hasUnpreservedWorkspace": False}, [], ["scratch disk", "local volume"]),
     ({"scratchDisks": [{"path": "/mnt", "sizeGib": 20.0, "pricePerHour": "0.002"}]},
-     ["Moving this pod deletes its scratch disk at /mnt and its files."], ["hostPath"]),
+     ["Moving this pod deletes its scratch disk at /mnt and its files."], ["local volume"]),
     ({"scratchDisks": [], "linkedStorages": [{"pvName": "pv-l", "mountPath": "/data", "storageType": "hostPath"}]},
-     ["Attached local hostPath storage stays on the old node."], ["scratch disk"]),
+     ["Its local volume 'pv-l' stays on the old machine", "it stays billed until it is deleted."], ["scratch disk"]),
     ({"scratchDisks": [], "hasUnpreservedWorkspace": False, "folderDisks": ["/outputs", "/inputs", "/models"]},
-     ["Moving this pod deletes the files at /outputs, /inputs and /models."], ["scratch disk", "hostPath"]),
+     ["Moving this pod deletes the files at /outputs, /inputs and /models."], ["scratch disk", "local volume"]),
     ({"scratchDisks": [{"path": "/workspace"}], "hasUnpreservedWorkspace": True, "folderDisks": ["/outputs"]},
-     ["Moving this pod deletes the files at /workspace and /outputs."], ["scratch disk", "hostPath"]),
+     ["Moving this pod deletes the files at /workspace and /outputs."], ["scratch disk", "local volume"]),
 ])
 def test_pod_update_node_migration_names_only_what_the_pod_has(capsys, edit_client, monkeypatch, pod, said, not_said):
     """The 'Node Migration Required' 409 says nothing about the pod's disks: the CLI reads the pod and names the
@@ -1794,7 +1802,7 @@ def test_pod_start_move_mentions_local_storage_only_when_the_pod_has_it(capsys, 
     assert cli.main(["pod-start", "ws", "p-0", "--any-node", "--yes"]) == 2
     err = capsys.readouterr().err
     assert "Moving this pod deletes its scratch disk at /workspace and its files." in err
-    assert ("hostPath" in err) is says_local, err
+    assert ("local volume" in err) is says_local, err
 
 
 @pytest.mark.parametrize("storages, says_local", [(NFS_STORAGE, False), (LOCAL_STORAGE, True)])
@@ -1807,11 +1815,11 @@ def test_consent_refusals_mention_local_storage_only_when_the_pod_has_it(capsys,
                                                     raw={"detail": {"placement": "wait_any_node",
                                                                     "scratchDiskPaths": ["/workspace"]}}))
     assert cli.main(["pod-start", "ws", "p-0", "--yes"]) == 2
-    assert ("hostPath" in capsys.readouterr().err) is says_local
+    assert ("local volume" in capsys.readouterr().err) is says_local
     monkeypatch.setattr(FakeClient, "update_pod", _fake("update_pod", _refusal(
         409, "Data Loss Consent Required", scratchDiskPaths=["/workspace"])))
     assert cli.main(["pod-update", "ws", "p-0", "--gpu", "RTX 4090", "--yes", "-o", "json"]) == 2
-    assert ("hostPath" in capsys.readouterr().err) is says_local
+    assert ("local volume" in capsys.readouterr().err) is says_local
 
 
 # A move deletes the pod's folder disks (outputs, inputs, models...) too. A ComfyUI pod has only those.

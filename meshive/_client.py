@@ -1004,23 +1004,43 @@ def _upload_start_body(files, name, asset_type, kind) -> dict[str, Any]:
     return body
 
 
-def _upload_plan(path: str | os.PathLike[str]) -> tuple[list[tuple[str, Path, int]], str, str, int]:
-    """(files as (relative path, local path, size), kind, default name, empty files skipped) for one file or one
-    folder. Symbolic links are skipped so a folder upload never reads outside the folder, and empty files are skipped
-    like the console does (the server takes no 0-byte files)."""
+# .env, .env.local, .env.prod ... but not .env.example: assets aren't encrypted, and every member can read them.
+_ENV_FILE = re.compile(r"\.env(\.(?!(?:example|sample|template|dist)$).+)?", re.IGNORECASE)
+
+
+def _tool_folders(files: list[tuple[str, Path, int]]) -> list[str]:
+    """The git history and virtual environments in an upload: they go up, but the caller is told."""
+    found = set()
+    for rel, _, _ in files:
+        *folders, name = rel.split("/")
+        at = next((i for i, folder in enumerate(folders) if folder in (".git", ".venv", "venv")), None)
+        if at is not None:
+            found.add("/".join(folders[:at + 1]))
+        elif name == "pyvenv.cfg" and folders:
+            found.add("/".join(folders))
+    return sorted(found)
+
+
+def _upload_plan(path: str | os.PathLike[str]) -> tuple[list[tuple[str, Path, int]], str, str, int, int]:
+    """(files as (relative path, local path, size), kind, default name, empty files skipped, .env files skipped) for one
+    file or one folder. Symbolic links are skipped so a folder upload never reads outside the folder, and empty and .env
+    files are skipped like the console does (the server takes no 0-byte files)."""
     root = Path(path)
     if root.is_file():
         if root.stat().st_size == 0:
             raise ValueError(f"{root} is empty; empty files can't be uploaded")
-        return [(root.name, root, root.stat().st_size)], "file", root.name, 0
+        return [(root.name, root, root.stat().st_size)], "file", root.name, 0, 0
     if not root.is_dir():
         raise FileNotFoundError(f"{root} is not a file or folder")
-    files, empty = [], 0
+    files, empty, env = [], 0, 0
     for item in sorted(root.rglob("*")):
         rel = item.relative_to(root)
         if item.is_symlink() or not item.is_file():
             continue
         if any((root / parent).is_symlink() for parent in rel.parents if str(parent) != "."):
+            continue
+        if _ENV_FILE.fullmatch(item.name):
+            env += 1
             continue
         size = item.stat().st_size
         if size == 0:
@@ -1028,10 +1048,10 @@ def _upload_plan(path: str | os.PathLike[str]) -> tuple[list[tuple[str, Path, in
             continue
         files.append((rel.as_posix(), item, size))
     if not files:
-        raise ValueError(f"{root} has no files that aren't empty")
+        raise ValueError(f"{root} has no files that aren't empty" + (" (.env files are left out)" if env else ""))
     if len(files) > _UPLOAD_MAX_FILES:
         raise ValueError(f"{root} has {len(files)} files; one upload takes at most {_UPLOAD_MAX_FILES}")
-    return files, "collection", root.name, empty
+    return files, "collection", root.name, empty, env
 
 
 def _sha256_file(path: Path) -> str:
@@ -2336,8 +2356,10 @@ class Meshive(_BaseClient):
         storage to hold them.
         Pass the result's transaction_id to wait_for_new_pod to learn right away if the creation fails. The result's
         pod_name (None from older servers) can be read with get_pod from the start, also while it is created.
+        Files of a model set or a linked asset are downloaded when the pod starts, not before, and the pod is billed at
+        its full rate while they download, also if a download fails.
         model_set starts the pod with one of the template's model sets (a slug from list_model_sets; one per pod). The
-        server fetches the set's files before it answers, which can take minutes, so this request waits up to
+        server checks and links the set's files before it answers, which can take minutes, so this request waits up to
         LONG_RUNNING_READ_TIMEOUT seconds for the answer and is not resent after a timeout: the first request may
         still be running, and a resend with the same idempotency_key is refused with ConflictError
         'Operation Outcome Unknown' until it ends. After a timeout the pod may still be created — check list_pods,
@@ -2395,7 +2417,10 @@ class Meshive(_BaseClient):
         return created
 
     def stop_pod(self, pod_name: str, workspace: str | None = None, *, idempotency_key: str | None = None) -> ResourceAction:
-        """Stop a pod (replicas=0). Pod billing stops; storage billing continues."""
+        """Stop a pod (replicas=0). Pod billing stops; its storage and disks stay billed. Files outside its attached
+        storage and its own disks (Pod.scratch_disks, Pod.folder_disks) are erased: installed packages, /root and so on
+        (pod_stop_notes). If its machine fills up meanwhile, the pod may have to start on another one, without the files on
+        its own disks, so first copy what matters to network storage or Assets."""
         workspace = self._workspace_or_default(workspace)
         data = self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/stop",
                              params={"workspace": _query_value(workspace, "workspace")}, idempotency_key=idempotency_key)
@@ -2484,6 +2509,9 @@ class Meshive(_BaseClient):
         return ResourceAction.from_dict(data, resource="pod")
 
     def restart_pod(self, pod_name: str, workspace: str | None = None, *, idempotency_key: str | None = None) -> ResourceAction:
+        """Restart a pod on the same machine. Files outside its attached storage and its own disks (Pod.scratch_disks,
+        Pod.folder_disks) are erased, and whatever runs in it ends. It doesn't help while the pod's machine or storage is
+        offline (Pod.machine_offline, PodStorage.offline_since) or a connect problem is on Meshive's side."""
         workspace = self._workspace_or_default(workspace)
         data = self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/restart",
                              params={"workspace": _query_value(workspace, "workspace")}, idempotency_key=idempotency_key)
@@ -2491,7 +2519,10 @@ class Meshive(_BaseClient):
 
     def delete_pod(self, pod_name: str, workspace: str | None = None, *, delete_local_storages: Iterable[str] | None = None,
                    idempotency_key: str | None = None) -> ResourceAction:
-        """Delete a pod. Local (hostPath) storage is deleted along with it only if its pv_name is listed in delete_local_storages."""
+        """Delete a pod and every file outside its attached storage, the disks Meshive made for it included
+        (Pod.scratch_disks, Pod.folder_disks). Local (hostPath) storage is deleted along with it only if its pv_name is
+        listed in delete_local_storages; otherwise it stays on its machine and stays billed. pod_deletion_notes(pod) says
+        what this pod loses; stopping it instead keeps its disks."""
         workspace = self._workspace_or_default(workspace)
         data = self._send("DELETE", f"/pods/{_path_segment(pod_name, 'pod_name')}",
                              params=_write.delete_pod_params(_query_value(workspace, "workspace"), delete_local_storages),
@@ -2934,10 +2965,14 @@ class Meshive(_BaseClient):
                        output_bucket_id: int | str | None = None,
                        idempotency_key: str | None = None) -> ResourceAction:
         """Deploy a registered model (registration id — list_models / register_model) as a serving (201).
-        Cost cap = price_cap_per_hour × max_replicas. With autoscale off a new serving starts at most 10 replicas
+        price_cap_per_hour × max_replicas caps the GPU time; model storage is billed on top, and so is host RAM above
+        the free share for image and video models. Billing starts when a replica begins downloading the model, also if it
+        then fails to start. When no free GPU is within the cap the deploy is refused; it doesn't wait for one.
+        With autoscale off a new serving starts at most 10 replicas
         (400 'Too Many Replicas'); raise the count with scale_serving once it is running. With autoscale on it starts
         from one replica. `output_bucket_id` (a connected bucket,
-        list_storage_credentials) is where an image or video serving stores its outputs; None = Meshive storage.
+        list_storage_credentials) is where an image or video serving stores its outputs; None = Meshive storage, which
+        deletes them about 10 days later.
         share_idle_capacity=True turns idle-capacity sharing on: get the user's agreement to `SHARING_CONSENT` first."""
         workspace = self._workspace_or_default(workspace)
         body = _write.serving_deploy_body(model_registration_id, price_cap_per_hour=price_cap_per_hour,
@@ -3102,12 +3137,13 @@ class Meshive(_BaseClient):
     def upload_asset(self, path: str | os.PathLike[str], *, workspace: str | None = None, name: str | None = None,
                      asset_type: str | None = None,
                      progress: Callable[[int, int], None] | None = None) -> UploadedAsset:
-        """Upload a local file, or a folder with everything in it, as a new Asset Hub asset (storage is billed).
-        Big files go up in parts. On failure the upload is cancelled. Pods and tasks then use it as an input asset.
+        """Upload a local file, or a folder with everything in it, as a new Asset Hub asset (storage is billed). A
+        folder's `.env` files are left out (UploadedAsset.skipped_env_files), because assets aren't encrypted and every
+        member can read them; a file you name yourself is uploaded whatever it is called. Big files go up in parts. On failure the upload is cancelled. Pods and tasks then use it as an input asset.
         `progress(sent, total)` is called each time a file or part has reached storage, with the bytes stored so far
         and the bytes to upload in all; a part that is sent again after an error counts once."""
         workspace = self._workspace_or_default(workspace)
-        plan, kind, default_name, empty = _upload_plan(path)
+        plan, kind, default_name, empty, env = _upload_plan(path)
         hashes = {rel: _sha256_file(local) for rel, local, _ in plan}
         session = self.start_asset_upload(
             workspace, [{"relative_path": rel, "size_bytes": size, "sha256": hashes[rel]} for rel, _, size in plan],
@@ -3134,7 +3170,8 @@ class Meshive(_BaseClient):
                     stored(size)
                     done.append({"file_id": target.file_id, "sha256": sha})
             asset = self.complete_asset_upload(session.upload_id, done)
-            asset.skipped_empty_files = empty
+            asset.skipped_empty_files, asset.skipped_env_files = empty, env
+            asset.tool_folders = _tool_folders(plan)
             return asset
         except BaseException:
             try:
@@ -3245,8 +3282,9 @@ class Meshive(_BaseClient):
         raw["outsideFolders"] with keptOnStop False and a folderDisk whose exists is False; its sizeGib is the starting
         size and pricePerGibMonth the price in USD.
 
-        Leaving a folder out only stops uploads. Files already copied to the pod's scratch disk stay there, and the disk
-        stays billed while it holds them; only the console can delete them."""
+        Turn a folder off ("enabled": False) to only stop uploads. Leaving out one outside the pod's storage also empties
+        it from the next start: files already copied to the pod's scratch disk stay there, out of sight, until you add the
+        folder again, and the disk stays billed while it holds them; only the console can delete them."""
         workspace = self._workspace_or_default(workspace)
         body = _write.watched_folders_body(expected_version, template, user)
         try:
@@ -3263,7 +3301,8 @@ class Meshive(_BaseClient):
                      revision: str | None = None, paths: str | Iterable[str] | None = None,
                      hf_token_id: int | str | None = None, civitai_key_id: int | str | None = None,
                      idempotency_key: str | None = None) -> AssetImported:
-        """Register an HF repo (`owner/name` or URL), CivitAI URL or direct link as a linked asset (201, ready immediately). Bytes aren't copied, so
+        """Register an HF repo (`owner/name` or URL), CivitAI URL or direct link as a linked asset (201, ready immediately). A Hugging Face URL
+        of a branch, folder or file (/tree/..., /blob/..., /resolve/...) links only that; `revision` and `paths` win over it. Bytes aren't copied, so
         there's no storage charge — Pods and tasks fetch from the source when they use it. For private/gated sources, pass the id of a token/key saved in the console."""
         workspace = self._workspace_or_default(workspace)
         body = _write.asset_import_body(target, name=name, asset_type=asset_type, revision=revision, paths=paths,
@@ -3467,7 +3506,9 @@ class Meshive(_BaseClient):
                            idempotency_key: str | None = None) -> AssetHfUpload:
         """Upload an asset kept in Meshive storage to a Hugging Face repo ("owner/name") with a saved token that can
         write to it (POST /assets/{asset_id}/upload-hf?workspace=). A repo that doesn't exist is created (private
-        unless private=False), so a typo makes a new repo. You are responsible for the model's license. It runs in
+        unless private=False), so a typo makes a new repo. `private` has no effect on a repo that exists: it keeps its
+        visibility, so files uploaded to a public repo are public. Files with the same name are overwritten, and an upload
+        that stops midway leaves what it had uploaded. You are responsible for the model's license. It runs in
         the background and nothing reports when it finishes: check `repo_url`. Admin or billing role."""
         workspace = self._workspace_or_default(workspace)
         body = _write.asset_hf_upload_body(hf_repo=hf_repo, hf_token_id=hf_token_id, private=private,
@@ -3508,7 +3549,8 @@ class Meshive(_BaseClient):
                                    files: Iterable[dict[str, Any]] = ()) -> FilesAdded:
         """Finish an add-files upload: [{"file_id", "sha256"?, "parts": [{"part_number", "etag"}] for multipart}];
         no files = every file of the upload. The server checks each file's size. Calling again after success returns
-        the same answer. Pods already using the collection get the files on their next start."""
+        the same answer. A collection in use by a pod (a stopped one too) or an unfinished task is refused ('Asset In
+        Use')."""
         return FilesAdded.from_dict(
             self._send("POST", _batch_path(asset_id, upload_batch_id, "complete"),
                        json=_write.file_batch_complete_body(files), headers=_upload_token_header(upload_token)))
@@ -3521,8 +3563,9 @@ class Meshive(_BaseClient):
     def add_asset_files(self, asset_id: str, path: str | os.PathLike[str], *, workspace: str | None = None) -> FilesAdded:
         """Add a local file, or everything in a local folder, to a collection kept in Meshive storage (storage is
         billed). A file keeps its name; a folder's files keep their paths inside the folder, at the collection's top
-        level. Big files go up in parts. On failure the upload is cancelled."""
-        plan, _kind, _name, _empty = _upload_plan(path)
+        level, without its `.env` files. Big files go up in parts. On failure the upload is cancelled. A collection that a
+        pod (a stopped one too) or an unfinished task uses is refused ('Asset In Use'): remove it from the pod first."""
+        plan, *_, env = _upload_plan(path)
         hashes = {rel: _sha256_file(local) for rel, local, _ in plan}
         batch = self.start_asset_file_upload(
             asset_id, [{"relative_path": rel, "size_bytes": size, "sha256": hashes[rel]} for rel, _, size in plan], workspace=workspace)
@@ -3540,7 +3583,9 @@ class Meshive(_BaseClient):
                 else:
                     self._put_single(part_urls, target, local, size)
                     done.append({"file_id": target.file_id, "sha256": sha})
-            return self.complete_asset_file_upload(asset_id, batch.upload_batch_id, batch.upload_token, done)
+            added = self.complete_asset_file_upload(asset_id, batch.upload_batch_id, batch.upload_token, done)
+            added.skipped_env_files = env
+            return added
         except BaseException:
             try:
                 self.abort_asset_file_upload(asset_id, batch.upload_batch_id, batch.upload_token)
@@ -3816,8 +3861,9 @@ class Meshive(_BaseClient):
     def delete_hf_token(self, token_id: int | str, workspace: str | None = None, *,
                         idempotency_key: str | None = None) -> ResourceAction:
         """Delete a saved Hugging Face token (DELETE /hf-tokens/{token_id}?workspace=). Assets linked with it stay
-        listed but can't be downloaded again until a new token is saved; get_hf_token_usage lists them. Can't be
-        undone. Admin or billing role."""
+        listed but can't be downloaded again until another token is chosen for them in the console, or they are imported
+        again with one; saving a new token alone doesn't do it. get_hf_token_usage lists them. Can't be undone. Admin or
+        billing role."""
         workspace = self._workspace_or_default(workspace)
         return self._delete_credential("/hf-tokens", token_id, "token_id", workspace,
                                        idempotency_key)
@@ -4124,6 +4170,8 @@ class Meshive(_BaseClient):
             idempotency_key=idempotency_key)))
 
     def stop_task(self, task_id: str, *, workspace: str | None = None, idempotency_key: str | None = None) -> ResourceAction:
+        """Stop a queued or running task; billing stops. It can't be resumed, and only what it has written to /outputs is
+        kept: new files in a project's own folder can be lost."""
         data = self._send("POST", f"/tasks/{_path_segment(task_id, 'task_id')}/stop", idempotency_key=idempotency_key, params=_in_workspace(workspace))
         return ResourceAction.from_dict(data, resource="task")
 
@@ -5657,8 +5705,10 @@ class AsyncMeshive(_BaseClient):
         storage to hold them.
         Pass the result's transaction_id to wait_for_new_pod to learn right away if the creation fails. The result's
         pod_name (None from older servers) can be read with get_pod from the start, also while it is created.
+        Files of a model set or a linked asset are downloaded when the pod starts, not before, and the pod is billed at
+        its full rate while they download, also if a download fails.
         model_set starts the pod with one of the template's model sets (a slug from list_model_sets; one per pod). The
-        server fetches the set's files before it answers, which can take minutes, so this request waits up to
+        server checks and links the set's files before it answers, which can take minutes, so this request waits up to
         LONG_RUNNING_READ_TIMEOUT seconds for the answer and is not resent after a timeout: the first request may
         still be running, and a resend with the same idempotency_key is refused with ConflictError
         'Operation Outcome Unknown' until it ends. After a timeout the pod may still be created — check list_pods,
@@ -5703,7 +5753,10 @@ class AsyncMeshive(_BaseClient):
         return created
 
     async def stop_pod(self, pod_name: str, workspace: str | None = None, *, idempotency_key: str | None = None) -> ResourceAction:
-        """Stop a pod (replicas=0). Pod billing stops; storage billing continues."""
+        """Stop a pod (replicas=0). Pod billing stops; its storage and disks stay billed. Files outside its attached
+        storage and its own disks (Pod.scratch_disks, Pod.folder_disks) are erased: installed packages, /root and so on
+        (pod_stop_notes). If its machine fills up meanwhile, the pod may have to start on another one, without the files on
+        its own disks, so first copy what matters to network storage or Assets."""
         workspace = await self._aworkspace_or_default(workspace)
         data = await self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/stop",
                              params={"workspace": _query_value(workspace, "workspace")}, idempotency_key=idempotency_key)
@@ -5764,6 +5817,9 @@ class AsyncMeshive(_BaseClient):
         return ResourceAction.from_dict(data, resource="pod")
 
     async def restart_pod(self, pod_name: str, workspace: str | None = None, *, idempotency_key: str | None = None) -> ResourceAction:
+        """Restart a pod on the same machine. Files outside its attached storage and its own disks (Pod.scratch_disks,
+        Pod.folder_disks) are erased, and whatever runs in it ends. It doesn't help while the pod's machine or storage is
+        offline (Pod.machine_offline, PodStorage.offline_since) or a connect problem is on Meshive's side."""
         workspace = await self._aworkspace_or_default(workspace)
         data = await self._send("POST", f"/pods/{_path_segment(pod_name, 'pod_name')}/restart",
                              params={"workspace": _query_value(workspace, "workspace")}, idempotency_key=idempotency_key)
@@ -5771,7 +5827,10 @@ class AsyncMeshive(_BaseClient):
 
     async def delete_pod(self, pod_name: str, workspace: str | None = None, *, delete_local_storages: Iterable[str] | None = None,
                    idempotency_key: str | None = None) -> ResourceAction:
-        """Delete a pod. Local (hostPath) storage is deleted along with it only if its pv_name is listed in delete_local_storages."""
+        """Delete a pod and every file outside its attached storage, the disks Meshive made for it included
+        (Pod.scratch_disks, Pod.folder_disks). Local (hostPath) storage is deleted along with it only if its pv_name is
+        listed in delete_local_storages; otherwise it stays on its machine and stays billed. pod_deletion_notes(pod) says
+        what this pod loses; stopping it instead keeps its disks."""
         workspace = await self._aworkspace_or_default(workspace)
         data = await self._send("DELETE", f"/pods/{_path_segment(pod_name, 'pod_name')}",
                              params=_write.delete_pod_params(_query_value(workspace, "workspace"), delete_local_storages),
@@ -6113,10 +6172,14 @@ class AsyncMeshive(_BaseClient):
                        output_bucket_id: int | str | None = None,
                        idempotency_key: str | None = None) -> ResourceAction:
         """Deploy a registered model (registration id — list_models / register_model) as a serving (201).
-        Cost cap = price_cap_per_hour × max_replicas. With autoscale off a new serving starts at most 10 replicas
+        price_cap_per_hour × max_replicas caps the GPU time; model storage is billed on top, and so is host RAM above
+        the free share for image and video models. Billing starts when a replica begins downloading the model, also if it
+        then fails to start. When no free GPU is within the cap the deploy is refused; it doesn't wait for one.
+        With autoscale off a new serving starts at most 10 replicas
         (400 'Too Many Replicas'); raise the count with scale_serving once it is running. With autoscale on it starts
         from one replica. `output_bucket_id` (a connected bucket,
-        list_storage_credentials) is where an image or video serving stores its outputs; None = Meshive storage.
+        list_storage_credentials) is where an image or video serving stores its outputs; None = Meshive storage, which
+        deletes them about 10 days later.
         share_idle_capacity=True turns idle-capacity sharing on: get the user's agreement to `SHARING_CONSENT` first."""
         workspace = await self._aworkspace_or_default(workspace)
         body = _write.serving_deploy_body(model_registration_id, price_cap_per_hour=price_cap_per_hour,
@@ -6277,7 +6340,7 @@ class AsyncMeshive(_BaseClient):
                                   template: dict[str, Any] | None = None, user: Any = None,
                                   idempotency_key: str | None = None) -> WatchedFolders:
         """Replace all watched folders (applies without a restart). 409 on a version mismatch. Adding one can give the pod
-        a billed scratch disk, and removing one keeps the files on it; see Meshive.set_watched_folders."""
+        a billed scratch disk, and leaving one out can empty it from the next start; see Meshive.set_watched_folders."""
         workspace = await self._aworkspace_or_default(workspace)
         body = _write.watched_folders_body(expected_version, template, user)
         try:
@@ -6977,6 +7040,8 @@ class AsyncMeshive(_BaseClient):
             idempotency_key=idempotency_key)))
 
     async def stop_task(self, task_id: str, *, workspace: str | None = None, idempotency_key: str | None = None) -> ResourceAction:
+        """Stop a queued or running task; billing stops. It can't be resumed, and only what it has written to /outputs is
+        kept: new files in a project's own folder can be lost."""
         data = await self._send("POST", f"/tasks/{_path_segment(task_id, 'task_id')}/stop", idempotency_key=idempotency_key, params=_in_workspace(workspace))
         return ResourceAction.from_dict(data, resource="task")
 

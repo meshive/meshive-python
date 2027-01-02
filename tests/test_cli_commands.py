@@ -12,7 +12,7 @@ import pytest
 # `meshive.cli.__init__` does `from .main import main`, which shadows the
 # `main` submodule attribute — import the module explicitly via importlib.
 cli = importlib.import_module("meshive.cli.main")
-from meshive.exceptions import AuthenticationError, MeshiveError, WaitTimeoutError
+from meshive.exceptions import AuthenticationError, MeshiveAPIError, MeshiveError, WaitTimeoutError
 from meshive.models import (
     ApiKey,
     Asset,
@@ -97,6 +97,9 @@ class FakeClient:
                    endpoints=[PodEndpoint("ComfyUI", 8188, "connect", "https://c.meshive.ai", None, True, "ready")],
                    connect_credentials=[ConnectCredential("ACCESS_PASSWORD", "s3cret-pw", True, True),
                                         ConnectCredential("USERNAME", "admin")])
+
+    def get_watched_folders(self, pod_name, workspace):
+        raise MeshiveAPIError(404, "no such route")
 
     def wait_for_pod(self, pod_name, workspace, *, until, timeout):
         FakeClient.last_wait = {"pod_name": pod_name, "workspace": workspace,
@@ -533,9 +536,10 @@ def test_a_change_says_which_workspace_was_left_out(monkeypatch, capsys):
     monkeypatch.setattr(FakeClient, "_default_workspace_name", "Personal", raising=False)
     monkeypatch.setattr(sys, "stdin", type("Tty", (), {"isatty": lambda self: True, "readline": lambda self: "n\n"})())
     assert cli.main(["pod-delete", "research"]) == 2
-    assert capsys.readouterr().err == "Using workspace Personal.\nDelete pod research? [y/N] "
+    loses = "This erases every file that isn't on attached storage.\n"
+    assert capsys.readouterr().err == f"Using workspace Personal.\n{loses}Delete pod research? [y/N] "
     assert cli.main(["pod-delete", "ns", "train-1"]) == 2
-    assert capsys.readouterr().err == "Delete pod train-1? [y/N] "
+    assert capsys.readouterr().err == f"{loses}Delete pod train-1? [y/N] "
     assert cli.main(["pod", "train-1"]) == 0
     assert "Using workspace" not in capsys.readouterr().err
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 import warnings
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
@@ -136,6 +136,52 @@ class Workspace:
         )
 
 
+# How long a connect problem has to last before it is one: an app is often still loading, and the lock check recovers
+# by itself. The console waits as long.
+_PLATFORM_PROBLEM_AFTER = timedelta(seconds=30)
+_APP_PROBLEM_AFTER = timedelta(minutes=5)
+
+
+@dataclass
+class ConnectProblem:
+    """Why a running pod's port can't be reached (`PodEndpoint.connect_problem`). `side` is "platform" (Meshive's lock
+    check is refusing requests: nothing in the pod is wrong, restarting doesn't help, and `alerted` says the Meshive
+    team has been told) or "app" (requests reach the pod but the program in it doesn't answer: look at its logs)."""
+
+    side: str
+    since: datetime | None = None
+    alerted: bool = False
+
+    @classmethod
+    def from_any(cls, value: object, *, readiness: str, running_since: datetime | None) -> "ConnectProblem | None":
+        """None when the port is ready, and while the problem is too young to be one."""
+        if not isinstance(value, dict) or readiness == "ready":
+            return None
+        side, since = value.get("side"), _parse_dt(value.get("since"))
+        if since is None or side not in ("platform", "app"):
+            return None
+        # A port that was open and broke counts from then; one that never opened counts from the container's start.
+        start = since if side == "platform" or readiness == "interrupted" else running_since or since
+        if not _is_past(start + (_PLATFORM_PROBLEM_AFTER if side == "platform" else _APP_PROBLEM_AFTER)):
+            return None
+        return cls(side=side, since=since, alerted=bool(value.get("alerted", False)))
+
+
+@dataclass
+class MachineOffline:
+    """The machine an `unreachable` pod runs on lost its connection (`Pod.machine_offline`). Restarting doesn't help:
+    the pod comes back when the machine does, and `email_on_return` says whether its owner is emailed then."""
+
+    since: datetime | None = None
+    email_on_return: bool = False
+
+    @classmethod
+    def from_any(cls, value: object) -> "MachineOffline | None":
+        if not isinstance(value, dict):
+            return None
+        return cls(since=_parse_dt(value.get("since")), email_on_return=bool(value.get("emailOnReturn", False)))
+
+
 @dataclass
 class PodEndpoint:
     """One open port of a Pod (template.endpoints[]) — a URL row in the console's Connect tab."""
@@ -161,6 +207,9 @@ class PodEndpoint:
     # Whether CORS preflight requests (OPTIONS) reach the app without a key while the port is locked
     # (set_port_preflight). None for an internal port and from servers that don't report it.
     allow_preflight: bool | None = None
+    # Why a port that isn't ready can't be reached. None when the server knows no reason, while the app may still be
+    # loading (the first 5 minutes), and from servers that don't report it.
+    connect_problem: ConnectProblem | None = None
 
     @property
     def access(self) -> str:
@@ -170,7 +219,7 @@ class PodEndpoint:
         return "locked" if self.locked else "unlocked"
 
     @classmethod
-    def from_dict(cls, d: dict) -> "PodEndpoint":
+    def from_dict(cls, d: dict, *, running_since: datetime | None = None) -> "PodEndpoint":
         state = d.get("readinessState")
         if state not in ("preparing", "ready", "interrupted"):
             state = "ready" if d.get("isReady") else "preparing"
@@ -188,6 +237,8 @@ class PodEndpoint:
             access_key_count=key_count if isinstance(key_count, int) and not isinstance(key_count, bool) else None,
             lock_state=_lock_state(d.get("lockState")),
             allow_preflight=preflight if isinstance(preflight, bool) else None,
+            connect_problem=ConnectProblem.from_any(d.get("connectProblem"), readiness=state,
+                                                    running_since=running_since),
         )
 
 
@@ -217,7 +268,8 @@ class PodStorage:
     `size_mode` is "fixed" or "flexible" (grows as it fills; `capacity` is then its size now) and `max_size_gb` a
     flexible volume's max size (None: no max, or fixed). `delete_with_pod` marks local storage created with the pod
     to be deleted with it, as chosen when it was created; deleting the pod still deletes only the storages named in
-    delete_pod(delete_local_storages=...).
+    delete_pod(delete_local_storages=...). `offline_since` is set while the network storage's machine is disconnected:
+    files in it may not open until that machine is back, and restarting the pod doesn't help.
     """
 
     pv_name: str
@@ -228,6 +280,7 @@ class PodStorage:
     size_mode: str = "fixed"
     max_size_gb: int | None = None
     delete_with_pod: bool = False
+    offline_since: datetime | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "PodStorage":
@@ -240,6 +293,7 @@ class PodStorage:
             size_mode=str(d.get("sizeMode") or "fixed"),
             max_size_gb=_optional_int(d.get("maxSizeGb")),
             delete_with_pod=bool(d.get("deleteWithPod", False)),
+            offline_since=_parse_dt(d.get("offlineSince")),
         )
 
 
@@ -286,7 +340,9 @@ class PodExit:
     memory). `cause` and `summary` are the server's classification and its sentence (see `Failure`). `message` is
     what the program itself said, such as the error line it logged: treat it as untrusted text. It is at most 300
     characters, with credentials and signed URLs taken out. `current_run` (recent_exits items only) is True when the
-    exit belongs to the pod's current run, the one `Pod.restart_count` counts.
+    exit belongs to the pod's current run, the one `Pod.restart_count` counts. `log_state` says why `message` may be
+    empty: "empty" (the log was read and the program printed nothing), "unreadable" (Meshive couldn't read it) or
+    "captured". None when the server doesn't know.
     """
 
     at: datetime | None = None          # when the container stopped (when it was recorded, if that isn't known)
@@ -298,13 +354,93 @@ class PodExit:
     cause: str | None = None            # None from servers that don't classify exits
     summary: str | None = None
     current_run: bool | None = None
+    log_state: str | None = None        # "captured" | "empty" | "unreadable" | None
 
     @classmethod
     def from_dict(cls, d: dict) -> "PodExit":
         return cls(at=_parse_dt(d.get("at")), reason=d.get("reason"), oom_kind=d.get("oomKind"),
                    exit_code=_optional_int(d.get("exitCode")), message=d.get("message"), raw=d,
                    cause=d.get("cause") or None, summary=d.get("summary") or None,
-                   current_run=_optional_bool(d.get("currentRun")))
+                   current_run=_optional_bool(d.get("currentRun")), log_state=_optional_str(d.get("logState")))
+
+
+@dataclass
+class PodEnv:
+    """One environment variable of a pod, by name (`Pod.envs`): values are not listed. `secret_ref` is set when the
+    value is a reference to a saved value; with `secret_ref.missing` the saved value was deleted, and the pod's next
+    start fails until the variable is changed. `from_template` marks a variable the template declares."""
+
+    key: str
+    secret: bool = False
+    from_template: bool = False
+    secret_ref: "EnvSecretRef | None" = None
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "PodEnv":
+        return cls(key=str(d.get("key", "") or ""), secret=bool(d.get("isSecret", False)),
+                   from_template=bool(d.get("isBase", False)), secret_ref=EnvSecretRef.from_any(d.get("secretRef")))
+
+
+@dataclass
+class PodUploader:
+    """The pod's file uploader when something is wrong with it (`Pod.uploader`). `state` is "down" (uploads stopped at
+    `since`: files saved after that may exist only on the pod's disk, so don't delete the pod or move it to another
+    machine until it is back; Meshive is restarting it) or "catching_up" (it is back and uploading what waited;
+    `pending_files` is how many are left, None when not known yet). `notify` is False while it has been down for less
+    than 10 minutes, and when the pod saves no folder."""
+
+    state: str
+    since: datetime | None = None
+    pending_files: int | None = None
+    notify: bool = True
+
+    @classmethod
+    def from_any(cls, value: object) -> "PodUploader | None":
+        if not isinstance(value, dict) or not value.get("state"):
+            return None
+        return cls(state=str(value["state"]), since=_parse_dt(value.get("since")),
+                   pending_files=_optional_int_or_none(value.get("pendingFiles")),
+                   notify=bool(value.get("notify", True)))
+
+
+@dataclass
+class DiskMove:
+    """A pod moving to another machine with its disks (`Pod.disk_move`), started in the console. While it runs the
+    pod's `status` is "stopped" and starting, editing or deleting it is refused. `state` is preparing, copying,
+    landing, starting or cleaning while it runs, "failed" (the disks are still on the original machine) or
+    "not_started" (the disks moved, but the pod didn't start); `failure_message` says why for the last two.
+    `percent` is how much is on the new disks and `eta_seconds` the time left (None when not known).
+    `disk_rate_per_hour` is what the disks cost now (USD; both machines' until the move ends) and
+    `hold_price_per_hour` what holding the new machine costs (None when nothing is charged for it)."""
+
+    state: str
+    started_at: datetime | None = None
+    percent: float | None = None
+    eta_seconds: int | None = None
+    stalled: bool = False               # nothing moved for 45 seconds
+    disk_rate_per_hour: str | None = None
+    hold_price_per_hour: str | None = None
+    failure_code: str | None = None
+    failure_message: str | None = None
+
+    @property
+    def active(self) -> bool:
+        return self.state not in ("failed", "not_started")
+
+    @classmethod
+    def from_any(cls, value: object, *, pod_status: str) -> "DiskMove | None":
+        if not isinstance(value, dict) or not value.get("state"):
+            return None
+        hold, failure = _dict(value.get("hold")), _dict(value.get("failure"))
+        move = cls(state=str(value["state"]), started_at=_parse_dt(value.get("startedAt")),
+                   percent=_as_optional_float(value.get("percent")),
+                   eta_seconds=_optional_int_or_none(value.get("etaSeconds")),
+                   stalled=bool(value.get("stalled", False)),
+                   disk_rate_per_hour=_optional_str(value.get("diskRatePerHour")),
+                   hold_price_per_hour=_optional_str(hold.get("pricePerHour")),
+                   failure_code=_optional_str(failure.get("code")), failure_message=_optional_str(failure.get("message")))
+        # The mark can outlive the move by a moment, when the pod is already starting on the new machine.
+        return None if move.active and pod_status in ("creating", "running") else move
 
 
 AUTO_STOP_SIGNALS = ("gpu", "cpu", "disk", "network")
@@ -462,11 +598,50 @@ class Pod:
     # When and why the pod stops itself (see AutoStop). None when neither the time stop nor the idle stop is on, and
     # from servers without auto-stop.
     auto_stop: AutoStop | None = None
+    # What the pod runs on, as requested. gpu_model is None and gpu_count 0 for a CPU pod; gpu_vram_gb is None when no
+    # VRAM size was chosen, and min_cuda when no lowest CUDA version was.
+    gpu_model: str | None = None
+    gpu_count: int | None = None
+    gpu_vram_gb: int | None = None
+    vcpu: float | None = None
+    ram_gib: float | None = None
+    min_cuda: str | None = None
+    machine_id: str | None = None                # compare two pods' to see whether they share a machine
+    # What the pod runs: the image, and the command and arguments it starts with ([] = the image's own).
+    image: str | None = None
+    command: list[str] | None = None
+    args: list[str] | None = None
+    envs: list[PodEnv] | None = None             # names and references only, no values
+    machine_offline: MachineOffline | None = None
+    uploader: PodUploader | None = None          # None when the uploader is fine or the server doesn't say
+    disk_move: DiskMove | None = None
+    # When the original machine of a stopped or waiting pod goes away for good with the disks on it, because its host is
+    # removing it: start the pod on another machine or copy its files before then. Waiting for the machine loses them.
+    original_node_removed_at: datetime | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "Pod":
-        template = d.get("template") or {}
+        template, request = d.get("template") or {}, _dict(d.get("request"))
+        gpu, cpu = _dict(request.get("gpu")), _dict(request.get("cpu"))
+        ram_mib = _as_optional_float(_dict(d.get("userRequested")).get("memoryMiB"))
+        running_since = _parse_dt(d.get("containerRunningAt"))
         return cls(
+            gpu_model=(_optional_str(gpu.get("model")) if gpu.get("number") else None),
+            gpu_count=_optional_int_or_none(gpu.get("number")),
+            gpu_vram_gb=_optional_int_or_none(gpu.get("vram")) or None,
+            vcpu=_as_optional_float(cpu.get("core")),
+            ram_gib=None if ram_mib is None else round(ram_mib / 1024, 2),
+            min_cuda=_optional_str(gpu.get("minCuda")),
+            machine_id=_optional_str(_dict(d.get("machine")).get("machineId")),
+            image=_optional_str(template.get("image")),
+            command=_str_list(template.get("command")),
+            args=_str_list(template.get("args")),
+            envs=([PodEnv.from_dict(e) for e in template["envs"] if isinstance(e, dict)]
+                  if isinstance(template.get("envs"), list) else None),
+            machine_offline=MachineOffline.from_any(d.get("machineOffline")),
+            uploader=PodUploader.from_any(d.get("uploader")),
+            disk_move=DiskMove.from_any(d.get("diskMove"), pod_status=str(d.get("status") or "")),
+            original_node_removed_at=_parse_dt(d.get("originalNodeRemovedAt")),
             pod_name=d.get("podName", ""),
             namespace_name=d.get("namespaceName", ""),
             user_alias=d.get("userAlias", ""),
@@ -477,7 +652,8 @@ class Pod:
             has_unpreserved_workspace=d.get("hasUnpreservedWorkspace"),
             storage_rate_per_hour=str(d.get("storageRatePerHour", "0")),
             created_at=_parse_dt(d.get("createdAt")),
-            endpoints=[PodEndpoint.from_dict(e) for e in template.get("endpoints") or [] if isinstance(e, dict)],
+            endpoints=[PodEndpoint.from_dict(e, running_since=running_since)
+                       for e in template.get("endpoints") or [] if isinstance(e, dict)],
             # Same selection as the console — only envs with showOnConnect.
             connect_credentials=[
                 ConnectCredential(key=str(e.get("key", "")), value=str(e.get("value") or ""),
@@ -498,7 +674,7 @@ class Pod:
             stop_reason_code=d.get("stopReasonCode"),
             stop_reason_detail=d.get("stopReasonDetail"),
             stop_reason_at=_parse_dt(d.get("stopReasonAt")),
-            container_running_at=_parse_dt(d.get("containerRunningAt")),
+            container_running_at=running_since,
             creation_failure_reason=(d.get("creationFailure") or {}).get("reason"),
             template_id=_as_int(template["id"]) if template.get("id") is not None else None,
             template_name=template.get("name"),
@@ -556,9 +732,38 @@ def _warnings(value: object) -> list[dict]:
             for w in value if isinstance(w, dict) and w.get("message")]
 
 
+# What the uploader's problem codes mean (WatchedFolder.problems), and what to do about them.
+_FOLDER_PROBLEMS = {
+    "missing": "The folder doesn't exist in the pod yet. It is saved as soon as it appears.",
+    "permission_denied": "The uploader isn't allowed to read this folder.",
+    "stale_mount": "The storage behind this folder stopped responding. Restarting the pod usually fixes it.",
+    "not_responding": "The network storage behind this folder isn't responding. Saving resumes when it recovers.",
+    "too_many_files": "Too many files to watch here. Narrow the include rules or pick a smaller folder.",
+    "entry_too_large": "An item directly inside this folder holds too many files, so it isn't uploaded. Each item "
+                       "directly inside a saved folder becomes one asset.",
+    "outside_data_mounts": "The uploader can't see this folder's storage yet. Restart the pod to apply.",
+    "overlaps_inputs": "The folder overlaps a path where input assets are placed, so it is skipped.",
+    "nested": "The folder is inside (or contains) another saved folder, so it is skipped.",
+    "rootfs": "The folder is on the container's own disk, not on attached storage, so it is skipped.",
+    "network_storage": "The folder is on network storage, so its files stay there and aren't uploaded to Assets.",
+    "waiting_for_machine": "Waiting for the machine to share this folder with the uploader. Don't restart the pod: that "
+                           "empties the folder.",
+    "outside_storage_off": "Files here aren't being saved right now. Pick a folder inside the pod's storage.",
+    "folder_is_link": "The folder is a link. Add the folder it points to instead.",
+    "folder_is_volume": "The folder is a volume of the container image and can't be saved. Pick another folder.",
+    "folder_too_large": "The folder has more than 100,000 files, so it isn't saved. Pick a smaller folder.",
+}
+# Older uploaders report files that are already saved as waiting, for up to 10 minutes.
+_COUNTS_PENDING_SINCE = (2, 2)
+
+
 @dataclass
 class WatchedFolder:
-    """One watched folder — new files in it are uploaded as assets."""
+    """One watched folder — new files in it are uploaded as assets.
+
+    `status`, `pending`, `failed`, `problems` and `last_scan_at` are the uploader's last report
+    (`WatchedFolders.reported_at`); they are None when there is none, and a stopped pod's are from before it stopped.
+    """
 
     path: str
     origin: str                    # template (folder defined by the template) | user (folder added by the user)
@@ -570,6 +775,36 @@ class WatchedFolder:
     # Why it is never watched (can't be turned on): network_storage = on network storage, nested_volume = contains or
     # sits on one of your volumes inside the scratch disk.
     blocked_reason: str | None = None
+    status: str | None = None      # ok | deferred (catching up) | unavailable | rejected (skipped) | disabled
+    # Files not in Assets yet, the ones still being written included: deleting the pod loses them. None when the
+    # uploader didn't report, and from an old uploader whose count can't be trusted.
+    pending: int | None = None
+    failed: int | None = None      # files that couldn't be uploaded
+    problems: list[dict] | None = None     # why the folder isn't (fully) saved: [{"code", "message"}]
+    last_scan_at: datetime | None = None
+    # Outside the pod's storage and disks. Whether such a folder is still there after a stop is `kept_on_stop`; a
+    # folder on storage always is. None from servers that don't say.
+    outside_storage: bool | None = None
+    kept_on_stop: bool | None = None
+
+
+def _folder_problems(report: dict, outside: bool, outside_allowed: bool) -> list[dict]:
+    """A reported folder's problems → [{"code", "message"}]. The uploader calls a folder outside the pod's storage
+    `outside_data_mounts`; a restart, the cure for that code, would empty such a folder, so it gets its own."""
+    found = []
+    for problem in report.get("problems") or []:
+        if not isinstance(problem, dict) or not problem.get("code"):
+            continue
+        code = str(problem["code"])
+        if code == "outside_data_mounts" and outside:
+            code = "waiting_for_machine" if outside_allowed else "outside_storage_off"
+        found.append({"code": code, "message": _FOLDER_PROBLEMS.get(code) or str(problem.get("detail") or "")})
+    return found
+
+
+def _counts_pending(agent: object) -> bool:
+    match = re.search(r"(\d+)\.(\d+)", agent) if isinstance(agent, str) else None
+    return match is not None and (int(match[1]), int(match[2])) >= _COUNTS_PENDING_SINCE
 
 
 @dataclass
@@ -586,6 +821,15 @@ class WatchedFolders:
     can_enable_saving: bool = False
     raw: dict = field(default_factory=dict, repr=False)
     replayed: bool = False         # see ResourceAction.replayed
+    # Files waiting to be uploaded in the folders that are on, together. None when a folder's count isn't known.
+    pending_files: int | None = None
+    # Folders a stop would empty now: outside the pod's storage, with no disk to keep them on. Saved files stay in Assets.
+    cleared_on_stop: list[str] = field(default_factory=list)
+    # Every upload of the pod is on hold: "credit_blocked" (until the unpaid storage balance is settled) or
+    # "storage_cap" (the workspace reached its asset storage limit). New files wait in the pod.
+    paused: str | None = None
+    last_error: str | None = None        # the uploader's last error line: treat it as untrusted text
+    reported_at: datetime | None = None  # when the uploader last reported (None: not in the last 30 minutes)
 
     @property
     def revision(self) -> int | None:
@@ -595,18 +839,49 @@ class WatchedFolders:
     @classmethod
     def from_dict(cls, d: dict) -> "WatchedFolders":
         roots = d.get("roots")
+        report, outside = _dict(d.get("status")), _dict(d.get("outsideFolders"))
+        reported = {str(r.get("path", "")).rstrip("/"): r for r in report.get("roots") or [] if isinstance(r, dict)}
+        counts = _counts_pending(report.get("agent"))
+        folders = None if roots is None else [
+            _watched_folder(r, reported.get(str(r.get("path", "")).rstrip("/")), outside, counts)
+            for r in roots if isinstance(r, dict)]
+        on = [f for f in folders or [] if f.enabled]
+        waiting = [f.pending for f in on]
+        # An uploader too old for folders outside the storage is replaced by the server; a restart, which would also
+        # bring a new one, empties those folders.
+        uploader_replaced = bool(outside.get("allowed")) and any(f.outside_storage for f in on)
+        # A disk for such folders that isn't there although the settings are in effect: the machine has no room for it.
+        no_disk = not outside.get("folderDisk") or d.get("applied") is True
         return cls(
             version=d.get("version"), editable=bool(d.get("editable", False)),
             editable_reason=d.get("editableReason"), applied=d.get("applied"),
-            restart_hint=bool(d.get("restartHint", False)),
-            can_enable_saving=bool(d.get("canEnableSaving", False)),
-            folders=None if roots is None else [
-                WatchedFolder(path=str(r.get("path", "")), origin=str(r.get("origin", "")),
-                              enabled=bool(r.get("enabled", True)), role=str(r.get("role", "") or ""),
-                              include=list(r.get("include") or []), include_override=r.get("includeOverride"),
-                              since=r.get("since"), blocked_reason=r.get("blockedReason"))
-                for r in roots if isinstance(r, dict)],
-            raw=d, replayed=bool(d.get("replayed", False)))
+            restart_hint=bool(d.get("restartHint", False)) and not uploader_replaced,
+            can_enable_saving=bool(d.get("canEnableSaving", False)), folders=folders,
+            raw=d, replayed=bool(d.get("replayed", False)),
+            pending_files=sum(waiting) if report and folders is not None and None not in waiting else None,
+            cleared_on_stop=[f.path for f in folders or [] if f.kept_on_stop is False and no_disk],
+            paused=_optional_str(report.get("paused")), last_error=_optional_str(report.get("lastError")),
+            reported_at=_parse_dt(report.get("receivedAt") or report.get("reportedAt")))
+
+
+def _watched_folder(r: dict, report: dict | None, outside: dict, counts_pending: bool) -> WatchedFolder:
+    """One `roots[]` item with the uploader's report on it (None: it said nothing about this folder)."""
+    is_outside = _optional_bool(r.get("outsideStorage"))
+    folder = WatchedFolder(
+        path=str(r.get("path", "")), origin=str(r.get("origin", "")), enabled=bool(r.get("enabled", True)),
+        role=str(r.get("role", "") or ""), include=list(r.get("include") or []),
+        include_override=r.get("includeOverride"), since=r.get("since"), blocked_reason=r.get("blockedReason"),
+        outside_storage=is_outside,
+        kept_on_stop=None if is_outside is None else not is_outside or _optional_bool(outside.get("keptOnStop")))
+    if report is not None:
+        folder.status = _optional_str(report.get("status"))
+        folder.pending = _optional_int_or_none(report.get("pending")) if counts_pending else None
+        folder.failed = _optional_int_or_none(report.get("failed"))
+        folder.problems = _folder_problems(report, bool(is_outside), bool(outside.get("allowed")))
+        folder.last_scan_at = _parse_dt(report.get("lastScanAt"))
+        if any(p["code"] == "waiting_for_machine" for p in folder.problems):
+            folder.status = "unavailable"
+    return folder
 
 
 @dataclass
@@ -949,6 +1224,8 @@ class UploadedAsset:
     content_hash: str | None = None
     skipped_empty_files: int = 0    # upload_asset of a folder: empty files left out (the server takes none)
     raw: dict = field(default_factory=dict, repr=False)
+    skipped_env_files: int = 0      # upload_asset of a folder: .env files left out (they usually hold secrets)
+    tool_folders: list[str] = field(default_factory=list)   # upload_asset: git history and virtual environments in it
 
     @classmethod
     def from_dict(cls, d: dict) -> "UploadedAsset":
@@ -1604,6 +1881,8 @@ class Storage:
     host machine's data is in `.raw`. `size_mode` is "fixed" or "flexible": a flexible volume grows as it fills
     (`total_size` is its size now) up to `max_size_gb` (GiB; None means no max) and is billed at its current size.
     `delete_with_pod` marks local storage created with a pod to be deleted with it, as chosen when it was created.
+    `is_moving` is True while the volume moves to another machine with its pod: until that ends it can't be connected
+    to, resized, deleted or attached elsewhere (None from servers that don't say).
     """
 
     pv_name: str               # lookup key
@@ -1632,6 +1911,7 @@ class Storage:
     size_mode: str = "fixed"
     max_size_gb: int | None = None
     delete_with_pod: bool = False
+    is_moving: bool | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "Storage":
@@ -1641,6 +1921,7 @@ class Storage:
             size_mode=str(d.get("sizeMode") or "fixed"),
             max_size_gb=_optional_int(d.get("maxSizeGb")),
             delete_with_pod=bool(d.get("deleteWithPod", False)),
+            is_moving=_optional_bool(d.get("isMoving")),
             usage_warning=bool(d.get("usageWarning", False)),
             usage_warning_threshold=0.9 if threshold is None else threshold,
             maintenance_start=_parse_dt(d.get("maintenanceStart")),
@@ -1710,6 +1991,16 @@ class PodMetrics:
     ephemeral_storage_request: int = 0
     ephemeral_storage_usage: int = 0
     raw: dict = field(default_factory=dict, repr=False)
+
+    @property
+    def system_disk_warning(self) -> str | None:
+        """What happens when the system disk fills up, once it is 75% full (as in the console); None below that and
+        when it isn't measured."""
+        used, limit = self.ephemeral_storage_usage, self.ephemeral_storage_request
+        if limit <= 0 or used / limit < 0.75:
+            return None
+        return (f"The system disk is {min(100, round(used / limit * 100))}% full. At {limit / 1024:g} GiB the pod restarts "
+                "and the files on that disk are erased.")
 
     @classmethod
     def from_dict(cls, d: dict) -> "PodMetrics":
@@ -1957,6 +2248,10 @@ class Credit:
     There is one kind of balance — pods, tasks and serverless all draw from it. paid_balance and bonus_balance are
     leftovers of the paid/bonus split from before free credits were retired (2026-10); the server sends
     paid_balance = balance and bonus_balance = 0 (the fields stay for backward compatibility).
+
+    `depleted_at` is when the balance ran out, which stops the account's pods, and `deletion_scheduled_at` when the
+    pods and storage volumes in the workspaces it pays for are deleted for good unless credit is added first. Both are
+    None while there is credit, and from servers that don't send them.
     """
 
     balance: float
@@ -1967,6 +2262,8 @@ class Credit:
     auto_recharge_amount: int
     has_default_payment_method: bool
     raw: dict = field(default_factory=dict, repr=False)
+    depleted_at: datetime | None = None
+    deletion_scheduled_at: datetime | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "Credit":
@@ -1979,6 +2276,8 @@ class Credit:
             auto_recharge_amount=_as_int(d.get("autoRechargeAmount")),
             has_default_payment_method=bool(d.get("hasDefaultPaymentMethod", False)),
             raw=d,
+            depleted_at=_parse_dt(d.get("creditDepletedAt")),
+            deletion_scheduled_at=_parse_dt(d.get("deletionScheduledAt")),
         )
 
 
@@ -4373,8 +4672,7 @@ class AddedFile:
 
 @dataclass
 class FilesAdded:
-    """POST /v1/sdk/assets/{id}/uploads/{batch}/complete response — the files were added to the collection. Pods
-    already using the collection get them on their next start."""
+    """POST /v1/sdk/assets/{id}/uploads/{batch}/complete response — the files were added to the collection."""
 
     asset_id: str
     added_file_count: int
@@ -4384,6 +4682,7 @@ class FilesAdded:
     files: list[AddedFile] = field(default_factory=list)
     upload_batch_id: str = ""
     raw: dict = field(default_factory=dict, repr=False)
+    skipped_env_files: int = 0         # add_asset_files of a folder: .env files left out
 
     @classmethod
     def from_dict(cls, d: dict) -> "FilesAdded":
@@ -5317,7 +5616,10 @@ class PodUpdated:
 
 @dataclass
 class TaskEstimate:
-    """POST /v1/sdk/tasks/estimate response. A CPU-preset task gets its cheapest fitting CPU line's price (None if none fits)."""
+    """POST /v1/sdk/tasks/estimate response. A CPU-preset task gets its cheapest fitting CPU line's price (None if none fits).
+
+    `runtime_cost` is the compute cost of a run that lasts the whole `max_duration` (USD; None when the price isn't
+    known up front). Storage and the time spent fetching inputs are billed on top, so it is not a ceiling."""
 
     price_per_hour: str | None
     max_cost: str | None           # total bill ceiling, None when storage/fetch costs cannot be bounded
@@ -5325,14 +5627,16 @@ class TaskEstimate:
     resources: dict
     note: str = ""
     raw: dict = field(default_factory=dict, repr=False)
+    runtime_cost: str | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "TaskEstimate":
         price = d.get("pricePerHourUsd")
         cost = d.get("maxCostUsd")
+        runtime = _dict(d.get("resources")).get("estimated_runtime_compute_cost_usd")
         return cls(price_per_hour=None if price is None else str(price), max_cost=None if cost is None else str(cost),
                    max_duration=_as_int(d.get("maxDurationS")), resources=d.get("resources") or {},
-                   note=d.get("note") or "", raw=d)
+                   note=d.get("note") or "", raw=d, runtime_cost=None if runtime is None else str(runtime))
 
 
 @dataclass
@@ -5530,8 +5834,8 @@ def _money_str(value: object) -> str | None:
 @dataclass
 class SharedModel:
     """One model of the shared catalog (SharedModelList.items): a model other workspaces opened up, billed per million
-    tokens. Call it at SharedModelList.base_url with an inference key, sending `model` (the `shared/` prefix plus
-    `api_model_id`) as the OpenAI `model` name. `availability` is "available", "degraded" (busy, may answer slowly or
+    tokens. Call it at SharedModelList.base_url with an inference key, sending `model` (`api_model_id` with its
+    `shared/` prefix) as the OpenAI `model` name. `availability` is "available", "degraded" (busy, may answer slowly or
     with 429) or "unavailable". `host_tier_min`/`host_tier_max` name the range of host tiers that serve it."""
 
     registration_id: int
@@ -5549,7 +5853,7 @@ class SharedModel:
     @property
     def model(self) -> str:
         """The `model` name to send to the shared catalog's base URL."""
-        return f"shared/{self.api_model_id}"
+        return self.api_model_id if self.api_model_id.startswith("shared/") else f"shared/{self.api_model_id}"
 
     @classmethod
     def from_dict(cls, d: dict) -> "SharedModel":
@@ -6073,6 +6377,24 @@ class MemberRemovalCheck:
 
 
 @dataclass
+class DiskMoveCharge:
+    """What moving a pod to another machine with its disks cost (WorkspaceBilling.disk_moves; USD). Both amounts are
+    already part of that day's pod and storage charges: `disks` for the new disks and the transfer, `hold` for holding
+    the new machine meanwhile."""
+
+    move_id: str
+    date: date | None = None
+    pod_name: str | None = None
+    disks: Decimal | None = None
+    hold: Decimal | None = None
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "DiskMoveCharge":
+        return cls(move_id=str(d.get("moveId") or ""), date=_parse_date(d.get("date")),
+                   pod_name=_optional_str(d.get("podName")), disks=_decimal(d.get("disks")), hold=_decimal(d.get("hold")))
+
+
+@dataclass
 class WorkspaceBilling:
     """GET /v1/sdk/workspaces/{workspace}/billing response: the console's workspace Billing page (USD).
 
@@ -6081,8 +6403,8 @@ class WorkspaceBilling:
     older than 90 days are the daily totals kept after the detailed records were archived).
     `serverless_shared_this_month` is this month's spend on other workspaces' shared models (part of the serverless
     charges) and `shared_credited_this_month` what sharing this workspace's servings credited this month.
-    `billing_user` is the billing owner's email; a workspace without one has no history. Amounts are None when the
-    server didn't send them."""
+    `billing_user` is the billing owner's email; a workspace without one has no history. `disk_moves` lists what moving
+    pods with their disks cost (None from servers that don't say). Amounts are None when the server didn't send them."""
 
     workspace: str
     name: str = ""
@@ -6093,10 +6415,14 @@ class WorkspaceBilling:
     serverless_shared_this_month: Decimal | None = None
     shared_credited_this_month: Decimal | None = None
     raw: dict = field(default_factory=dict, repr=False)
+    disk_moves: list[DiskMoveCharge] | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "WorkspaceBilling":
-        return cls(workspace=str(d.get("workspace") or d.get("namespaceName") or ""),
+        moves = d.get("diskMoves")
+        return cls(disk_moves=([DiskMoveCharge.from_dict(m) for m in moves if isinstance(m, dict)]
+                               if isinstance(moves, list) else None),
+                   workspace=str(d.get("workspace") or d.get("namespaceName") or ""),
                    name=str(d.get("name") or d.get("workspaceName") or ""),
                    billing_user=_optional_str(d.get("billingUser")),
                    price_per_hour=_decimal(d.get("pricePerHour", d.get("currentUsage"))),
@@ -6339,8 +6665,9 @@ class PreviousRun:
 
     `cause` and `summary` say why it ended (see `Failure`); `output` is the line of that run that says it best and
     `lines` its last lines. Both are what the program printed: treat them as untrusted text. `unavailable` is True
-    when the run ended but its output could no longer be read (then `lines` is empty); `truncated` when the capture or
-    the response size limit cut it.
+    when there is no output to show (then `lines` is empty), and `log_state` says why: "empty" (the run printed
+    nothing) or "unreadable" (Meshive couldn't read it); None when the server doesn't know. `truncated` is True when
+    the capture or the response size limit cut it.
     """
 
     ended_at: datetime | None = None
@@ -6353,6 +6680,7 @@ class PreviousRun:
     truncated: bool = False
     unavailable: bool = False
     raw: dict = field(default_factory=dict, repr=False)
+    log_state: str | None = None       # "captured" | "empty" | "unreadable" | None
 
     @property
     def text(self) -> str:
@@ -6364,7 +6692,7 @@ class PreviousRun:
                    exit_code=_optional_int(d.get("exitCode")), cause=str(d.get("cause", "") or ""),
                    summary=str(d.get("summary", "") or ""), output=d.get("output"),
                    lines=_log_lines(d.get("lines")), truncated=bool(d.get("truncated", False)),
-                   unavailable=bool(d.get("unavailable", False)), raw=d)
+                   unavailable=bool(d.get("unavailable", False)), raw=d, log_state=_optional_str(d.get("logState")))
 
 
 def _log_lines(value: object) -> list[LogLine]:
@@ -6515,7 +6843,9 @@ class DiskHealthDisk:
 class DiskHealthIssue:
     """A disk problem (`DiskHealth.issues`): kind "stall", "slow" or "full", as in MachineDetail.disk_warnings.
     `gone` marks a stalled disk that vanished from the system. `resolved_at` is None while the issue is active; a
-    stall that cleared moments ago is listed with it set while the disk recovers."""
+    stall that cleared moments ago is listed with it set while the disk recovers. `top_paths` lists the largest folders
+    of a system disk that is "full", largest first: [{"path", "bytes"}] (None when not measured). Never delete anything
+    under /var/lib/containerd or /var/lib/kubelet, however large: customers' pods and volumes live there."""
 
     kind: str
     device: str
@@ -6524,6 +6854,7 @@ class DiskHealthIssue:
     threshold: float | None = None
     gone: bool = False
     resolved_at: datetime | None = None
+    top_paths: list[dict] | None = None
 
     @property
     def active(self) -> bool:
@@ -6534,7 +6865,10 @@ class DiskHealthIssue:
         return cls(kind=str(d.get("kind", "") or ""), device=str(d.get("device", "") or ""),
                    since=_parse_dt(d.get("since")), value=_as_optional_float(d.get("value")),
                    threshold=_as_optional_float(d.get("threshold")), gone=bool(d.get("gone", False)),
-                   resolved_at=_parse_dt(d.get("resolvedAt")))
+                   resolved_at=_parse_dt(d.get("resolvedAt")),
+                   top_paths=([{"path": str(t.get("path", "") or ""), "bytes": _as_int(t.get("bytes"))}
+                               for t in d["topPaths"] if isinstance(t, dict)]
+                              if isinstance(d.get("topPaths"), list) else None))
 
 
 @dataclass

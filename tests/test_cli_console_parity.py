@@ -149,6 +149,11 @@ def test_pod_shows_hardware_disk_price_and_start_command(capsys):
         {"containerPort": 1, "readinessState": "preparing",
          "connectProblem": {"side": "platform", "since": ago(hours=1), "alerted": True}}]}},
      "Restarting doesn't help. The Meshive team has been alerted."),
+    ({"containerRunningAt": ago(hours=1), "template": {"endpoints": [
+        {"containerPort": 8188, "userAlias": "ComfyUI", "readinessState": "ready"},
+        {"containerPort": 6006, "userAlias": "board", "readinessState": "preparing",
+         "connectProblem": {"side": "app", "since": ago(hours=1)}}]}},
+     "\nNothing answers on port 6006 (board). Requests reach the pod, so check its logs"),
     ({"status": "stopped", "stopReasonCode": "system_credit_depleted"}, "deleted for good 7 days after that."),
     ({"lastExit": {"summary": "It ended (exit code 1).", "logState": "empty"}}, "it printed nothing"),
 ])

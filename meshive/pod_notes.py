@@ -88,13 +88,15 @@ def pod_status_notes(pod: Pod) -> list[str]:
         names = _and([f"'{s.user_alias or s.pv_name}'" for s in offline])
         notes.append(f"Its storage {names} is offline{_at(min(s.offline_since for s in offline), 'since')}: files there may not "
                      "open until the storage's machine reconnects. Restarting doesn't help.")
-    problems = [e.connect_problem for e in pod.endpoints if e.connect_problem is not None]
-    platform = [p for p in problems if p.side == "platform"]
-    if platform:
+    blocked = [e for e in pod.endpoints if e.connect_problem is not None and e.connect_problem.side == "platform"]
+    if blocked:
         notes.append("Connections to it are blocked by a problem on Meshive's side, not in the pod. Restarting doesn't help."
-                     + (" The Meshive team has been alerted." if any(p.alerted for p in platform) else ""))
-    if len(platform) < len(problems):
-        notes.append("Requests reach it, but the program in it doesn't answer: check its logs.")
+                     + (" The Meshive team has been alerted." if any(e.connect_problem.alerted for e in blocked) else ""))
+    silent = [f"{e.port} ({e.name})" if e.name else str(e.port) for e in pod.endpoints
+              if e.connect_problem is not None and e.connect_problem.side == "app"]
+    if silent:
+        notes.append(f"Nothing answers on port{'s' if len(silent) > 1 else ''} {_and(silent)}. Requests reach the pod, so check "
+                     "its logs, and whether the program uses another port or listens only on 127.0.0.1.")
     if pod.uploader is not None and pod.uploader.notify and (stopped := _uploads_stopped(pod)):
         notes.append(f"{stopped} Meshive is restarting the uploader. Don't delete the pod or move it to another machine until "
                      "uploads are back.")

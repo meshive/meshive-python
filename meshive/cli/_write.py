@@ -1190,8 +1190,15 @@ def _print_pod_assets(current: PodAssets, color: bool) -> None:
         fmt.render_table(
             ["ID", "ASSET", "ROLE", "FOLDER", "SIZE", "STATUS", "CAN BE REMOVED"],
             [[str(row.connection_id), row.name or row.asset_id, row.role or "-", row.target_dir or "-",
-              fmt.bytes_human(row.size_bytes), row.status, _removal_cell(row)]
+              fmt.bytes_human(row.size_bytes), "active, files missing" if row.files_missing else row.status,
+              _removal_cell(row)]
              for row in current.inputs], enabled=color)
+        for row in current.inputs:
+            # failure_reason is the source's own text.
+            reason = (row.failure_reason or "").rstrip(". ") if row.status == "failed" else ""
+            why = " ".join(filter(None, (f"{reason}." if reason else None, row.failure_help)))
+            if why:
+                print(fmt.paint(fmt.clean(f"{row.name or row.asset_id}: {why}"), "yellow", color))
     else:
         print("No input assets.")
     if current.input_slots:
@@ -1814,6 +1821,7 @@ def cmd_storage_connect(client: Meshive, args: argparse.Namespace, output: str, 
                       ("expires", fmt.relative_time(access.expires_at) if access.expires_at else "-")]
         _kv(pairs)
         if access:
+            print(fmt.clean(connection.files_note))
             print(fmt.paint(_PASSWORD_HINT, "dim", color))
         else:
             print(fmt.paint(f"Not ready yet. Run `meshive storage-connect {args.workspace} {args.storage_name}` "
@@ -2355,6 +2363,9 @@ def _print_task_estimate(est: TaskEstimate, color: bool) -> None:
         full = ("max cost", f"{fmt.money(est.max_cost) if est.max_cost is not None else '-'} (for {est.max_duration}s)")
     disks = ([("disks", f"{fmt.money_hourly(est.disk_price_per_hour)}/hr on top, more if they grow")]
              if est.disk_price_per_hour is not None else [])
+    if est.disk_limit_gb is not None:
+        disks.append(("system disk", f"{est.disk_limit_gb} GiB for installed packages and files outside /outputs and /tmp; "
+                                     "the task fails when it is full"))
     _kv([("estimate", fmt.paint(price, "green", color)), full, *disks,
          ("resources", json.dumps(est.resources))])
     print(fmt.paint(est.note, "dim", color))
@@ -3109,7 +3120,8 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     p.add_argument("--input-asset", action="append", dest="pod_input_asset", metavar="ASSET_ID[=DIR]",
                    help="Attach an Asset Hub asset (repeatable); default place /inputs/<name> or the template's path.")
     p.add_argument("--watch", action="append", metavar="PATH",
-                   help="Upload new files in this folder as assets (repeatable); see `meshive pod-watch`.")
+                   help="Upload new files in this folder as assets (repeatable); not a folder on network storage. See "
+                        "`meshive pod-watch`.")
     p.add_argument("--watch-off", action="append", metavar="PATH",
                    help="Turn off one of the template's watched folders from the start (repeatable), as the console's "
                         "create screen does; `meshive pod-watch --on` turns it back on.")
@@ -3199,7 +3211,8 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     p.add_argument("--estimate", action="store_true", help="Only show the changes and the new price; change nothing.")
     _yes(p)
 
-    for name, help_text in (("pod-stop", "Stop a pod (pod billing stops; storage billing continues)."),
+    for name, help_text in (("pod-stop", "Stop a pod (pod billing stops; storage billing continues), or cancel a start that is "
+                                         "waiting for a machine."),
                             ("pod-start", "Start a stopped pod (billing resumes)."),
                             ("pod-restart", "Restart a pod."),
                             ("pod-delete", "Delete a pod.")):
@@ -3490,7 +3503,8 @@ def add_parsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser
     p.add_argument("workspace", help="Workspace name or ID. Leave it out for your Personal space.")
     p.add_argument("target", help="owner/name or a huggingface.co, civitai.com or direct file URL.")
     p.add_argument("--name", default=None, help="Asset name (default: from the source).")
-    p.add_argument("--type", default=None, choices=["dataset", "model", "adapter", "checkpoint", "config", "file"])
+    p.add_argument("--type", default=None, choices=["dataset", "model", "adapter", "checkpoint", "config", "file"],
+                   help="Default: model, whatever the files are.")
     p.add_argument("--revision", default=None, help="Hugging Face branch, tag or commit (default: main).")
     p.add_argument("--path", action="append", metavar="GLOB", help="Only link matching files (repeatable).")
     p.add_argument("--hf-token", type=fmt.ref, default=None, metavar="NAME", help="Token name or ID from `meshive hf-tokens`.")

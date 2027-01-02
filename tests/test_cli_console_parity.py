@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from meshive import Credit, Pod, PodMetrics, TaskEstimate, UploadedAsset, WatchedFolders
+from meshive import Credit, Pod, PodAssets, PodMetrics, Storage, Task, TaskEstimate, UploadedAsset, WatchedFolders
 from meshive.cli import _write as write_cli
 from meshive.exceptions import MeshiveAPIError
 from meshive.models import MachineDetail, PreviousRun, ResourceAction
@@ -210,3 +210,40 @@ def test_previous_run_header_says_why_there_are_no_lines():
     assert write_cli._previous_run_header(PreviousRun.from_dict({**run_, "logState": "empty"})) == \
         "--- previous run (exit 1: It ended. It printed nothing.) ---"
     assert write_cli._previous_run_header(PreviousRun.from_dict(run_)) == "--- previous run (exit 1: It ended.) ---"
+
+
+def shown(capsys, **over) -> str:
+    cli._print_task(Task.from_dict({"externalId": "task_1", "name": "t", "status": "failed", "pricePerHour": "1", "costSoFar": "0.5",
+                                    "totalCost": "1.2", **over}), False)
+    return capsys.readouterr().out
+
+
+def test_task_says_what_it_waits_for_what_is_refunded_and_why_nothing_was_saved(capsys):
+    out = shown(capsys, status="pulling", startProgress={"stage": "downloading_image", "freeUntilStart": True})
+    assert "Downloading the container image, which can take several minutes for a large one. Nothing is billed until" in out
+    out = shown(capsys, status="running", weInitiatedDelete=True, usesEphemeralLv=True, storageRatePerHour="0.003")
+    assert "stopping\n             Compute is billed until the task exits." in out
+    assert "disks/hr:    $0.003 on top of the costs above" in out
+    assert "refunded:    $0.70" in shown(capsys, refundedAmount="0.7", faultClass="platform")
+    assert "refund:      It failed on Meshive's side" in shown(capsys, faultClass="platform") and "refund" not in shown(capsys)
+    out = shown(capsys, status="succeeded", outputs={"phase": "empty"}, outputInclude=["*.png"])
+    assert "outputs:     no output files matched the output filter; only files that match it are saved" in out
+    over = {"phase": "partially_saved", "filesSaved": 2000, "filesNotSaved": 431, "filesOverLimit": 431, "filesLimit": 2000}
+    assert "The files closest to /outputs were kept: put small files in one archive" in shown(capsys, outputs=over)
+
+
+def test_pod_assets_say_which_files_are_missing(capsys):
+    write_cli._print_pod_assets(PodAssets.from_dict({"inputs": [
+        {"connectionId": 1, "name": "lora", "connectionStatus": "active", "failureCause": "unreachable"},
+        {"connectionId": 2, "name": "vae", "connectionStatus": "failed", "failureCause": "gone", "failureReason": "404"}]}), False)
+    out = capsys.readouterr().out
+    assert "active, files missing" in out
+    assert "lora: Its files weren't downloaded when the pod last started. The source couldn't be reached" in out
+    assert "vae: 404. The files are no longer at the source: use another asset." in out
+
+
+def test_task_estimate_and_storage_lines(capsys):
+    write_cli._print_task_estimate(TaskEstimate.from_dict({"maxDurationS": 3600, "resources": {}, "diskLimitGb": 25}), False)
+    assert "25 GiB for installed packages and files outside /outputs and /tmp" in capsys.readouterr().out
+    cli._print_storage(Storage.from_dict({"pvName": "pv-1", "isPlatformUpdate": True}), False)
+    assert "Meshive is updating the machine this storage is on" in capsys.readouterr().out

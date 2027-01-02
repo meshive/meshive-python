@@ -7,7 +7,7 @@ import pytest
 
 import meshive
 from meshive import (Credit, Pod, PodMetrics, SharedModel, Storage, TaskEstimate, WatchedFolders, pod_deletion_notes,
-                     pod_move_notes, pod_stop_notes)
+                     pod_move_notes, pod_status_notes, pod_stop_notes)
 from meshive.models import DiskHealthIssue, PreviousRun, WorkspaceBilling
 
 
@@ -206,3 +206,80 @@ def test_move_notes_offer_the_way_that_keeps_the_files():
     assert notes[0].startswith("Its local volume 'cache' (10 GiB) stays on the old machine") and "Move everything" in notes[1]
     assert pod_move_notes(pod(status="stopped", rentalType="spot", **DISKS)) == []
     assert pod_move_notes(pod(status="stopped")) == []
+
+
+def test_an_internal_port_is_unchecked_not_still_starting():
+    def state(**d):
+        return meshive.PodEndpoint.from_dict({"containerPort": 9000, **d}).readiness
+    assert state(readinessState="preparing", isExternal=False) == state(isExternal=False) == "unchecked"
+    assert state(readinessState="preparing", isExternal=True) == "preparing" and state(isReady=True) == "ready"
+
+
+def test_folders_the_last_stop_did_not_keep():
+    lost = [{"path": "/a", "reason": "no_room"}, {"path": "/b", "reason": "copy_failed"}, {"path": "/c", "reason": "agent_unreachable"},
+            {"path": "/d", "reason": "tail_missing", "keptAt": "2026-12-20T06:10:00Z"}]
+    stopped = pod(status="stopped", unkeptFolders=lost)
+    assert [f.path for f in stopped.unkept_folders] == ["/a", "/b", "/c", "/d"]
+    assert pod_status_notes(stopped) == [
+        "The last stop didn't keep the files (not enough disk space) in /a. Files uploaded before it are in Assets.",
+        "The last stop didn't keep the files (the copy didn't finish) in /b and /c. Files uploaded before it are in Assets.",
+        "The last stop didn't keep changes made after 2026-12-20 06:10 UTC in /d. Files uploaded before it are in Assets."]
+    assert pod_status_notes(pod(unkeptFolders=lost)) == [] and pod().unkept_folders == []
+    watched = folders(roots=[{"path": "/d", "keepError": "tail_missing", "keptAt": "2026-12-20T06:10:00Z"}]).folders[0]
+    assert watched.keep_error == "tail_missing" and watched.kept_at.hour == 6
+
+
+def task(**over):
+    return meshive.Task.from_dict({"externalId": "task_1", "status": "pulling", **over})
+
+
+def test_a_task_says_why_it_has_not_started():
+    stuck = task(startProgress={"stage": "downloading_image", "problem": "image_not_found", "startBy": "2027-01-02T05:20:00Z",
+                                "freeUntilStart": True}).start_progress
+    assert (stuck.stage, stuck.problem, stuck.free_until_start) == ("downloading_image", "image_not_found", True)
+    assert stuck.message == (
+        "The registry says the container image doesn't exist or is private. Waiting doesn't help: stop the task, check the "
+        "image name and tag, and submit it again. If the code hasn't started by 2027-01-02 05:20 UTC, the task is ended. "
+        "Nothing is billed until the code starts.")
+    assert task(startProgress={"stage": "finding_machine"}).start_progress.message == "Waiting for a machine."
+    assert task().start_progress is None and task(startProgress={"stage": "new"}).start_progress.message == ""
+
+
+def test_a_task_that_is_shutting_down_and_a_refund_on_its_way():
+    assert task(status="running", weInitiatedDelete=True).stopping and not task(status="stopped", weInitiatedDelete=True).stopping
+    failed = {"status": "failed", "faultClass": "platform"}
+    assert task(**failed).refund_note.startswith("It failed on Meshive's side: all of its compute cost is refunded")
+    assert ": up to one hour of its" in task(**failed, containerRunningAt="2027-01-02T05:20:00Z").refund_note
+    assert task(**failed, billingSettledAt="2027-01-02T06:20:00Z").refund_note is None
+    assert task(status="failed", faultClass="user").refund_note is None
+
+
+@pytest.mark.parametrize("row, missing, said", [
+    ({"connectionStatus": "active"}, False, None),
+    ({"connectionStatus": "active", "failureCause": "other"}, True,
+     "Its files weren't downloaded when the pod last started. Restart the pod to download them."),
+    ({"connectionStatus": "active", "failureCause": "gone"}, True,
+     "Its files weren't downloaded when the pod last started. The files are no longer at the source: use another asset. Then "
+     "restart the pod."),
+    ({"connectionStatus": "failed", "failureCause": "auth", "ingestSource": "url_import"}, False,
+     "The saved link is no longer authorized: import the asset again from a new link."),
+    ({"connectionStatus": "failed", "failureCause": "auth", "ingestSource": "hf_import"}, False,
+     "The token its source needs is missing or was revoked: choose another one for the asset in the console, or import it again "
+     "with one."),
+    ({"connectionStatus": "failed", "failureCause": "other"}, False, None)])
+def test_a_missing_input_asset_says_what_it_needs(row, missing, said):
+    found = meshive.PodInputAsset.from_dict(row)
+    assert (found.files_missing, found.failure_help) == (missing, said)
+
+
+def test_evictions_storage_updates_and_the_system_disk_limit():
+    for model in (meshive.PodAlert, meshive.PodHistoryEvent):
+        assert model.from_dict({"evictedBy": "machine"}).evicted_by == "machine" and model.from_dict({}).evicted_by is None
+    assert TaskEstimate.from_dict({"diskLimitGb": 25}).disk_limit_gb == 25 and TaskEstimate.from_dict({}).disk_limit_gb is None
+    assert (Storage.from_dict({"isPlatformUpdate": True}).is_platform_update, Storage.from_dict({}).is_platform_update) == (True, None)
+    gib = 1024 ** 3
+    usage = {"memory": {"usedBytes": gib, "limitBytes": 2 * gib}, "outsideVolume": {"usedBytes": 0.9 * gib, "limitBytes": gib}}
+    assert Storage.from_dict({"connectUsage": usage}).access_warning == (
+        "The open connection uses 0.9 of 1 GiB of space outside the volume. At the limit it restarts, which removes the files "
+        "outside the volume.")
+    assert Storage.from_dict({}).access_warning is None

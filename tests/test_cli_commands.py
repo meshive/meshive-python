@@ -1229,7 +1229,8 @@ def test_task_outputs_line(outputs, expected):
 
 
 @pytest.mark.parametrize("outputs, expected", [
-    (_PARTIAL, "Only 2,000 of 2,431 output files were saved — 431 were over the 2,000-file limit."),
+    (_PARTIAL, "Only 2,000 of 2,431 output files were saved — 431 were over the 2,000-file limit. The files closest to "
+               "/outputs were kept: put small files in one archive, or narrow the output filter, to keep them all."),
     # Some files also failed to upload: the limit isn't the whole reason, so it isn't named.
     ({**_PARTIAL, "filesSaved": 1931, "filesNotSaved": 500}, "Only 1,931 of 2,431 output files were saved."),
     ({"phase": "partially_saved", "filesSaved": 40, "filesNotSaved": 86, "filesOverLimit": 0},
@@ -1256,7 +1257,7 @@ def test_task_shows_the_outputs_status(capsys, monkeypatch):
     assert cli.main(["task", "task_o"]) == 0
     out = capsys.readouterr().out
     assert "outputs:     partly saved to Assets as run[31m outputs (asset_9c22) · 2,000 files · 1.50 GiB\n" in out
-    assert "             Only 2,000 of 2,431 output files were saved — 431 were over the 2,000-file limit.\n" in out
+    assert "             Only 2,000 of 2,431 output files were saved — 431 were over the 2,000-file limit. The files closest" in out
     assert "\x1b" not in out                                  # server text is cleaned
     assert "48 of 126 files" not in out                       # the raw counters give way to the status
     assert "partner" not in out and "provider" not in out   # where a task runs is never printed

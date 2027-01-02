@@ -1448,6 +1448,11 @@ def _connection_ready(connection: StorageConnection, pv_name: str) -> bool:
     return phase == "ready"
 
 
+def _access_mount_path(storage: Storage) -> str | None:
+    """Where the volume is on its access pod: the row of that pod, whose path a rename doesn't change."""
+    return next((p.mount_path for p in storage.linked_pod_details if p.is_downloader and p.mount_path), None)
+
+
 def _connection_expired(deadline: float, pv_name: str, timeout: float, connection: StorageConnection) -> None:
     if time.monotonic() >= deadline:
         raise WaitTimeoutError(
@@ -2353,7 +2358,8 @@ class Meshive(_BaseClient):
         {"/outputs": {"include": ["*.png"]}} changes its patterns and {"/outputs": {"path": "/workspace/results"}} moves
         an output folder — $MESHIVE_SYS_OUTPUT_DIR and its storage follow (get_watched_folders lists them on a running pod).
         Templates without an output folder (for example NIM or vLLM) take watched_folders too, as long as the pod has
-        storage to hold them.
+        a disk of its own or local storage to hold them. Files in a folder on network storage stay there and aren't
+        uploaded as assets.
         Pass the result's transaction_id to wait_for_new_pod to learn right away if the creation fails. The result's
         pod_name (None from older servers) can be read with get_pod from the start, also while it is created.
         Files of a model set or a linked asset are downloaded when the pod starts, not before, and the pod is billed at
@@ -2417,7 +2423,7 @@ class Meshive(_BaseClient):
         return created
 
     def stop_pod(self, pod_name: str, workspace: str | None = None, *, idempotency_key: str | None = None) -> ResourceAction:
-        """Stop a pod (replicas=0). Pod billing stops; its storage and disks stay billed. Files outside its attached
+        """Stop a pod (replicas=0), or cancel the start of one that is waiting for a machine. Pod billing stops; its storage and disks stay billed. Files outside its attached
         storage and its own disks (Pod.scratch_disks, Pod.folder_disks) are erased: installed packages, /root and so on
         (pod_stop_notes). If its machine fills up meanwhile, the pod may have to start on another one, without the files on
         its own disks, so first copy what matters to network storage or Assets."""
@@ -2490,7 +2496,7 @@ class Meshive(_BaseClient):
 
     def start_pod(self, pod_name: str, workspace: str | None = None, *, placement: str | None = None,
                   allow_data_loss: bool = False, idempotency_key: str | None = None) -> ResourceAction:
-        """Start a stopped pod. placement: same_node (its original node) | any_node (any node with capacity) |
+        """Start a stopped pod, or change what a waiting one waits for. placement: same_node (its original node) | any_node (any node with capacity) |
         wait_same_node / wait_any_node (the pod waits until capacity frees up, then starts). The server decides which
         placements exist and refuses an unknown one. Without a placement (the default) the server picks what the web
         console would: wait_any_node for a pod already waiting for any node; any_node, or wait_any_node if no node has
@@ -2955,6 +2961,10 @@ class Meshive(_BaseClient):
             connection = self.get_storage_connection(pv_name, workspace)
         if connection.ready and connection.pod_name:
             connection.ssh = self.ssh_access(connection.pod_name, workspace)
+            try:
+                connection.mount_path = _access_mount_path(self.get_storage(pv_name, workspace))
+            except MeshiveError:
+                pass                    # only where the volume is; the login works without it
         return connection
 
     # --- Writes: serving -----------------------------------------------------------------
@@ -3303,7 +3313,7 @@ class Meshive(_BaseClient):
                      idempotency_key: str | None = None) -> AssetImported:
         """Register an HF repo (`owner/name` or URL), CivitAI URL or direct link as a linked asset (201, ready immediately). A Hugging Face URL
         of a branch, folder or file (/tree/..., /blob/..., /resolve/...) links only that; `revision` and `paths` win over it. Bytes aren't copied, so
-        there's no storage charge — Pods and tasks fetch from the source when they use it. For private/gated sources, pass the id of a token/key saved in the console."""
+        there's no storage charge — Pods and tasks fetch from the source when they use it. `asset_type` is "model" when you leave it out, whatever the files are. For private/gated sources, pass the id of a token/key saved in the console."""
         workspace = self._workspace_or_default(workspace)
         body = _write.asset_import_body(target, name=name, asset_type=asset_type, revision=revision, paths=paths,
                                         hf_token_id=hf_token_id, civitai_key_id=civitai_key_id)
@@ -3327,7 +3337,8 @@ class Meshive(_BaseClient):
     def update_asset(self, asset_id: str, *, workspace: str | None = None, name: str | None = None, asset_type: str | None = None,
                      idempotency_key: str | None = None) -> AssetUpdated:
         """Rename an asset or change its type (dataset, model, adapter, checkpoint, config or file); pass only what
-        changes. Output assets keep their type, and no asset can be made an output. Names are unique among a
+        changes. An output asset can change type too, for example to adapter for a LoRA, and back to "output"; an asset
+        that no pod, task or serving made can't become one. Names are unique among a
         workspace's live assets: a taken one is a ConflictError ('Asset Name Conflict'), possibly held by an asset the
         catalog added (list_assets(include_catalog=True) shows it). Renaming or retyping an asset the catalog added
         makes it show in list_assets. Renaming an asset that collects a pod's watched folder makes the pod's later
@@ -5702,7 +5713,8 @@ class AsyncMeshive(_BaseClient):
         {"/outputs": {"include": ["*.png"]}} changes its patterns and {"/outputs": {"path": "/workspace/results"}} moves
         an output folder — $MESHIVE_SYS_OUTPUT_DIR and its storage follow (get_watched_folders lists them on a running pod).
         Templates without an output folder (for example NIM or vLLM) take watched_folders too, as long as the pod has
-        storage to hold them.
+        a disk of its own or local storage to hold them. Files in a folder on network storage stay there and aren't
+        uploaded as assets.
         Pass the result's transaction_id to wait_for_new_pod to learn right away if the creation fails. The result's
         pod_name (None from older servers) can be read with get_pod from the start, also while it is created.
         Files of a model set or a linked asset are downloaded when the pod starts, not before, and the pod is billed at
@@ -5753,7 +5765,7 @@ class AsyncMeshive(_BaseClient):
         return created
 
     async def stop_pod(self, pod_name: str, workspace: str | None = None, *, idempotency_key: str | None = None) -> ResourceAction:
-        """Stop a pod (replicas=0). Pod billing stops; its storage and disks stay billed. Files outside its attached
+        """Stop a pod (replicas=0), or cancel the start of one that is waiting for a machine. Pod billing stops; its storage and disks stay billed. Files outside its attached
         storage and its own disks (Pod.scratch_disks, Pod.folder_disks) are erased: installed packages, /root and so on
         (pod_stop_notes). If its machine fills up meanwhile, the pod may have to start on another one, without the files on
         its own disks, so first copy what matters to network storage or Assets."""
@@ -5798,7 +5810,7 @@ class AsyncMeshive(_BaseClient):
 
     async def start_pod(self, pod_name: str, workspace: str | None = None, *, placement: str | None = None,
                   allow_data_loss: bool = False, idempotency_key: str | None = None) -> ResourceAction:
-        """Start a stopped pod. placement: same_node (its original node) | any_node (any node with capacity) |
+        """Start a stopped pod, or change what a waiting one waits for. placement: same_node (its original node) | any_node (any node with capacity) |
         wait_same_node / wait_any_node (the pod waits until capacity frees up, then starts). The server decides which
         placements exist and refuses an unknown one. Without a placement (the default) the server picks what the web
         console would: wait_any_node for a pod already waiting for any node; any_node, or wait_any_node if no node has
@@ -6162,6 +6174,10 @@ class AsyncMeshive(_BaseClient):
             connection = await self.get_storage_connection(pv_name, workspace)
         if connection.ready and connection.pod_name:
             connection.ssh = await self.ssh_access(connection.pod_name, workspace)
+            try:
+                connection.mount_path = _access_mount_path(await self.get_storage(pv_name, workspace))
+            except MeshiveError:
+                pass                    # only where the volume is; the login works without it
         return connection
 
     # --- Writes: serving -----------------------------------------------------------------

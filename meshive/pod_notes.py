@@ -107,11 +107,26 @@ def pod_status_notes(pod: Pod) -> list[str]:
     if pod.stop_reason_code == "system_credit_depleted":
         notes.append("It was stopped because the workspace's credit ran out. Unless credit is added, the pod and its storage are "
                      "deleted for good 7 days after that.")
+    if pod.status == "stopped":
+        notes += _unkept_notes(pod)
     gone = [e.key for e in pod.envs or [] if e.secret_ref is not None and e.secret_ref.missing]
     if gone:
         notes.append(f"{_and(gone)} {'points' if len(gone) == 1 else 'point'} at a saved secret that was deleted: the next "
                      "start fails until that variable is changed.")
     return [note for note in notes if note]
+
+
+def _unkept_notes(pod: Pod) -> list[str]:
+    """What the last stop couldn't keep of the saved folders outside the pod's storage; folders with one cause together."""
+    causes: dict[str, list[str]] = {}
+    for folder in pod.unkept_folders:
+        if folder.reason == "tail_missing":
+            lost = f"changes made{_at(folder.kept_at, 'after')}" if folder.kept_at else "some of the changes"
+        else:
+            lost = "the files" + (" (not enough disk space)" if folder.reason == "no_room" else " (the copy didn't finish)")
+        causes.setdefault(lost, []).append(folder.path)
+    return [f"The last stop didn't keep {lost} in {_paths(paths)}. Files uploaded before it are in Assets."
+            for lost, paths in causes.items()]
 
 
 def pod_stop_notes(pod: Pod, *, restart: bool = False) -> list[str]:

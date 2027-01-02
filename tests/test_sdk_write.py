@@ -1226,6 +1226,9 @@ class ConnectServer:
         self.calls.append((request.method, path))
         if path.endswith("/ssh"):
             return httpx.Response(200, json=SSH)
+        if path == "/storages/pv-1":
+            return httpx.Response(200, json={"pvName": "pv-1", "linkedPod": [
+                {"podName": "train-0", "mountPath": "/data"}, {"podName": "acc-0", "mountPath": "/mnt/old name", "isDownloader": True}]})
         status, body = self.phases.pop(0) if len(self.phases) > 1 else self.phases[0]
         return httpx.Response(status, json=body)
 
@@ -1237,7 +1240,8 @@ def test_connect_storage_waits_until_ready_and_gets_ssh(slept):
     server = ConnectServer((200, _conn("preparing", transactionId=31)), (200, _conn("preparing")), (200, ready))
     conn = sync_client(server).connect_storage("pv-1", "ws", interval=2)
     assert server.calls == [("POST", "/storages/pv-1/connect"), ("GET", "/storages/pv-1/connect"),
-                            ("GET", "/storages/pv-1/connect"), ("POST", "/pods/pv-1-access-0/ssh")]
+                            ("GET", "/storages/pv-1/connect"), ("POST", "/pods/pv-1-access-0/ssh"), ("GET", "/storages/pv-1")]
+    assert conn.mount_path == "/mnt/old name" and conn.files_note.startswith("The volume is at /mnt/old name. Save files there:")
     assert slept == [2, 2]
     assert isinstance(conn, StorageConnection) and conn.ready and conn.phase == "ready" and conn.encrypted is True
     assert (conn.pod_name, conn.transaction_id, conn.auto_lock_minutes, conn.remaining_seconds) == \
@@ -1249,7 +1253,7 @@ def test_connect_storage_waits_until_ready_and_gets_ssh(slept):
 def test_connect_storage_ready_at_once_and_plain_storage(slept):
     server = ConnectServer((200, {**_conn("ready", podName="acc-0"), "encrypted": False}))
     conn = sync_client(server).connect_storage("pv-1", "ws")
-    assert server.calls == [("POST", "/storages/pv-1/connect"), ("POST", "/pods/acc-0/ssh")] and slept == []
+    assert server.calls == [("POST", "/storages/pv-1/connect"), ("POST", "/pods/acc-0/ssh"), ("GET", "/storages/pv-1")] and slept == []
     assert conn.encrypted is False and conn.auto_lock_minutes is None and conn.ssh.password == "pw-123"
 
 
@@ -1268,6 +1272,10 @@ def test_connect_storage_error_phase(slept):
     with pytest.raises(StorageConnectionError, match="could not be opened for SSH access") as err:
         sync_client(server).connect_storage("pv-1", "ws")
     assert err.value.pv_name == "pv-1" and err.value.connection.phase == "error"
+    why = {**_conn("error"), "code": "storage_update", "message": "Meshive is updating this storage."}
+    with pytest.raises(StorageConnectionError, match=r"Meshive is updating this storage\.$") as said:
+        sync_client(ConnectServer((200, why))).connect_storage("pv-1", "ws")
+    assert said.value.connection.code == "storage_update"
     assert not any(path.endswith("/ssh") for _, path in server.calls)
     with pytest.raises(StorageConnectionError):
         sync_client(ConnectServer((200, _conn("error")))).connect_storage("pv-1", "ws", wait=False)
@@ -2367,8 +2375,7 @@ def test_asset_update_body_shape_and_local_checks():
     assert _write.asset_update_body(name="x", asset_type="dataset") == {"name": "x", "assetType": "dataset"}
     with pytest.raises(ValueError, match="name or asset_type"):
         _write.asset_update_body()
-    with pytest.raises(ValueError, match="output"):
-        _write.asset_update_body(asset_type="Output")
+    assert _write.asset_update_body(asset_type="Output") == {"assetType": "output"}     # the server decides which may
     for bad in ("", "   ", 3):
         with pytest.raises(ValueError, match="name"):
             _write.asset_update_body(name=bad)

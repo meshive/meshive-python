@@ -846,7 +846,9 @@ def _print_pod(pod: Pod, color: bool, show_secrets: bool = False) -> None:
         # (anyone with the URL). A server that doesn't report locks has none, so its public ports are Unlocked.
         rows = [[e.name or "-", str(e.port), _access_label(e), e.external_url or e.internal_url or "-",
                  e.readiness] for e in pod.endpoints]
-        colors = [[None, None, None, None, "green" if e.readiness == "ready" else "yellow"] for e in pod.endpoints]
+        # Nobody checks an internal port, so "unchecked" is no sign of trouble.
+        colors = [[None, None, None, None, {"ready": "green", "unchecked": "dim"}.get(e.readiness, "yellow")]
+                  for e in pod.endpoints]
         fmt.render_table(["ENDPOINT", "PORT", "ACCESS", "URL", "STATE"], rows, aligns=["l", "r", "l", "l", "l"],
                          colors=colors, enabled=color)
         # A locked port that lets preflight requests through says so below the table, keeping the table as wide as
@@ -955,6 +957,8 @@ def _print_storage(s: Storage, color: bool) -> None:
     else:
         print("size mode: fixed")
     print(f"price/hr:  {fmt.money_hourly(s.price_per_hour)}")
+    if s.access_warning:
+        print(fmt.paint(s.access_warning, "yellow", color))
     pod_labels = ([p.user_alias or p.pod_name for p in s.linked_pod_details]
                   if s.linked_pod_details else s.linked_pods)
     print(f"pods:      {fmt.clean(', '.join(pod_labels)) if pod_labels else '-'}")
@@ -963,6 +967,9 @@ def _print_storage(s: Storage, color: bool) -> None:
     if s.is_moving:
         print(fmt.paint("Moving to another machine with its pod: it can't be opened, edited or deleted until that ends.",
                         "yellow", color))
+    if s.is_platform_update:
+        print(fmt.paint("Meshive is updating the machine this storage is on, for up to about 3 hours. It isn't billed "
+                        "meanwhile, and can't be opened or resized.", "yellow", color))
     if s.is_maintenance:
         # The volume isn't billed during the window; price/hr above stays the list price (server value).
         print(fmt.paint("⚠ host maintenance: not billed while the window is open", "yellow", color))
@@ -1502,7 +1509,8 @@ def _task_outputs_partial_note(o: TaskOutputsStatus) -> str | None:
     note = f"Only {fmt.count(saved)} of {fmt.count(saved + not_saved)} output files were saved"
     over = o.files_over_limit or 0
     if over > 0 and over == not_saved and o.files_limit is not None:
-        return f"{note} — {fmt.count(over)} were over the {fmt.count(o.files_limit)}-file limit."
+        return (f"{note} — {fmt.count(over)} were over the {fmt.count(o.files_limit)}-file limit. The files closest to /outputs "
+                "were kept: put small files in one archive, or narrow the output filter, to keep them all.")
     return f"{note}."
 
 
@@ -1579,6 +1587,11 @@ def _task_outputs_cell(o: TaskOutputsStatus | None) -> tuple[str, str | None]:
     return text, color
 
 
+def _task_status(t: Task) -> str:
+    """A task that was asked to stop is still "running" to the server, and billed, until it exits."""
+    return "stopping" if t.stopping else t.status
+
+
 def _print_tasks(tasks: list[Task], color: bool) -> None:
     if not tasks:
         print("No tasks.")
@@ -1589,7 +1602,7 @@ def _print_tasks(tasks: list[Task], color: bool) -> None:
     colors = []
     for t in tasks:
         outputs, outputs_color = _task_outputs_cell(t.outputs)
-        rows.append([t.name or "-", t.task_id, fmt.status_cell(t.status), *([outputs] if with_outputs else []),
+        rows.append([t.name or "-", t.task_id, fmt.status_cell(_task_status(t)), *([outputs] if with_outputs else []),
                      _task_gpu(t), fmt.money(t.cost_so_far), fmt.relative_time(t.created_at)])
         colors.append([None, None, fmt.status_color(t.status), *([outputs_color] if with_outputs else []),
                        None, None, "dim"])
@@ -1609,7 +1622,12 @@ def _print_task(t: Task, color: bool) -> None:
     print(f"name:        {fmt.clean(t.name or '-')}")
     print(f"id:          {fmt.clean(t.task_id)}")   # lookup key
     print(f"workspace:   {fmt.clean(t.namespace_name)}")
-    print(f"status:      {fmt.paint(fmt.clean(fmt.status_cell(t.status)), fmt.status_color(t.status), color)}")
+    print(f"status:      {fmt.paint(fmt.clean(fmt.status_cell(_task_status(t))), fmt.status_color(t.status), color)}")
+    if t.stopping:
+        print(fmt.paint("             Compute is billed until the task exits.", "yellow", color))
+    elif t.start_progress is not None:
+        print(fmt.paint(f"             {fmt.clean(t.start_progress.message)}",
+                        "yellow" if t.start_progress.problem else "dim", color))
     print(f"pod:         {fmt.clean(t.pod_name or '-')}")
     print(f"image:       {fmt.clean(t.image or '-')}")
     if t.project is not None and t.project.repo:
@@ -1621,6 +1639,12 @@ def _print_task(t: Task, color: bool) -> None:
     print(f"price/hr:    {fmt.money_hourly(t.price_per_hour)}")
     print(f"cost so far: {fmt.money(t.cost_so_far)}")
     print(f"total cost:  {fmt.money(t.total_cost)}")
+    if t.disk_billed_separately and t.storage_rate_per_hour is not None:
+        print(f"disks/hr:    {fmt.money_hourly(t.storage_rate_per_hour)} on top of the costs above, until the outputs are saved")
+    if _positive(_as_optional_float(t.refunded_amount)):
+        print(f"refunded:    {fmt.money(t.refunded_amount)}")
+    elif t.refund_note:
+        print(fmt.paint(f"refund:      {t.refund_note}", "dim", color))
     print(f"created:     {when(t.created_at)}")
     print(f"started:     {when(t.container_running_at)}")
     print(f"finished:    {when(t.finished_at)}")
@@ -1632,6 +1656,8 @@ def _print_task(t: Task, color: bool) -> None:
         print(fmt.paint(fmt.clean(f"failed on:   input asset {t.failed_asset_id}"), "red", color))
     if t.outputs is not None:
         line = _task_outputs_line(t.outputs)
+        if line and t.outputs.phase == "empty" and t.output_include:
+            line += " matched the output filter; only files that match it are saved"
         if line:
             print(fmt.paint(fmt.clean(f"outputs:     {line}"), "red" if t.outputs.phase == "not_saved" else None,
                             color))

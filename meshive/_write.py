@@ -894,13 +894,11 @@ MAX_ASSET_FILE_DELETE = 1000   # the server's per-call limit on files to delete
 
 
 def asset_update_body(*, name: str | None = None, asset_type: str | None = None) -> dict[str, Any]:
-    """Body for renaming or retyping an asset: only what changes, at least one of the two. No asset can be made an
-    output (outputs only come from a task or a pod's watched folder), so asset_type="output" is refused here."""
+    """Body for renaming or retyping an asset: only what changes, at least one of the two. The server decides which assets
+    can be an output: the ones a task, a serving or a pod's watched folder made."""
     if name is None and asset_type is None:
         raise ValueError("pass name or asset_type (or both)")
     kind = _require_str(asset_type, "asset_type").lower() if asset_type is not None else None
-    if kind == "output":
-        raise ValueError("asset_type can't be 'output': output assets only come from tasks and pods")
     return _drop_none({"name": _require_str(name, "name") if name is not None else None, "assetType": kind})
 
 

@@ -47,8 +47,8 @@ class StorageConnectionError(MeshiveError):
     `connection` is the StorageConnection as last read."""
 
     def __init__(self, pv_name: str, connection: object = None):
-        super().__init__(f"Storage {pv_name} could not be opened for SSH access (phase: error). "
-                         "Try connecting again in a moment.")
+        why = getattr(connection, "message", None) or "Try connecting again in a moment."
+        super().__init__(f"Storage {pv_name} could not be opened for SSH access (phase: error). {why}")
         self.pv_name = pv_name
         self.connection = connection
 

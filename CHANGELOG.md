@@ -49,6 +49,18 @@ pip install -U meshive
 - `DiskHealthIssue.top_paths`: the largest folders of a machine's full system disk. `meshive machine` lists them and says
   which folders must never be deleted.
 - `meshive pods` and `meshive pod` show what a pod's disks cost per hour, also while it is stopped.
+- **Why a task hasn't started yet.** `Task.start_progress` has the `stage`, the `problem` (an image that doesn't exist never
+  starts, however long you wait), `start_by`, `free_until_start` and a `message`. `Task.stopping` is True while a task that
+  was asked to stop is still running, and billed. `meshive task` shows both.
+- `Task.refund_note` and `billing_settled_at`: a task that failed on Meshive's side is refunded by itself once billing
+  settles. `meshive task` shows the refund, and what the task's own disks cost on top.
+- `TaskEstimate.disk_limit_gb`: the system disk a task has for installed packages and other files.
+- `PodInputAsset.files_missing` and `failure_help`: an asset that is attached but whose files weren't downloaded, and what
+  a failed download needs. `meshive pod-assets` prints it.
+- `Pod.unkept_folders`, `WatchedFolder.keep_error` and `kept_at`: saved folders the last stop couldn't keep, and why.
+- `PodAlert.evicted_by` and `PodHistoryEvent.evicted_by`: whether the pod filled its own system disk or its machine ran low.
+- `Storage.is_platform_update`, `Storage.access_warning`, and on `StorageConnection` `code`, `message`, `mount_path` and
+  `files_note`: why a storage can't be opened, and where its files are once it is. `StorageConnectionError` says the reason.
 
 ### Changed
 
@@ -56,6 +68,10 @@ pip install -U meshive
   aren't encrypted and every member can read them. `.env.example` and a file you name yourself are still uploaded.
   `skipped_env_files` counts them, and `UploadedAsset.tool_folders` lists the git history and virtual environments that
   went along.
+- **`PodEndpoint.readiness` is `"unchecked"` for an internal port.** It was always `"preparing"`, because nobody checks
+  those ports: code that waited for `"ready"` never finished.
+- An asset a pod, a task or a serving made can change type (`update_asset`), and `asset_type="output"` is no longer refused
+  before it is sent: the server decides which assets can be an output.
 
 ### Fixed
 
